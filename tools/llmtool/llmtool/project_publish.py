@@ -387,6 +387,42 @@ def merge_project_pull_request(target, *, number, task_number, repository, base,
     return ProjectMerge(number, head, merged['sha'])
 
 
+def require_open_pull_request(target, *, number, repository, target_branch, head):
+    """Read the open pull request and refuse unless it is still the recorded one.
+
+    Only a GET is made; nothing on GitHub changes.  A pull request that is not
+    open, or whose head or base is not from the target's branch and repository,
+    is ``PROJECT_MERGE_PULL_REQUEST_REFUSED``; another base branch is
+    ``PROJECT_TARGET_BRANCH_MISMATCH``; another head is
+    ``PROJECT_MERGE_HEAD_MOVED``; an unreadable answer is
+    ``PROJECT_MERGE_UNCLEAR``.
+    """
+    if type(target) is not ProjectTarget or not _commit(head):
+        _stop(_runner.INPUT_INVALID)
+    slug = target.slug
+    if not _pr_number(number) or type(repository) is not str or repository != slug:
+        _stop(MERGE_PULL_REQUEST_REFUSED)
+    if type(target_branch) is not str or not target_branch:
+        _stop(TARGET_BRANCH_MISMATCH)
+    path = f'repos/{slug}/pulls/{number}'
+    status, pull = _gh_json(['api', path, '--method', 'GET'])
+    if status != 0 or type(pull) is not dict or pull.get('number') != number:
+        _stop(MERGE_UNCLEAR)
+    pull_base, pull_head = pull.get('base'), pull.get('head')
+    if type(pull_base) is not dict or type(pull_head) is not dict:
+        _stop(MERGE_UNCLEAR)
+    if (pull.get('state') != 'open' or pull.get('merged') is True or
+            not _same_repository(pull_head, slug) or pull_head.get('ref') != target.branch):
+        _stop(MERGE_PULL_REQUEST_REFUSED)
+    if not _same_repository(pull_base, slug) or pull_base.get('ref') != target_branch:
+        _stop(TARGET_BRANCH_MISMATCH)
+    if pull_head.get('sha') != head:
+        _stop(MERGE_HEAD_MOVED)
+
+
+read_open_pull_request = require_open_pull_request
+
+
 def read_merged_pull_request(slug, number):
     """Read one pull request; None while it is open, GitHub's answer once merged.
 

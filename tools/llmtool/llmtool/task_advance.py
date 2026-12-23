@@ -6528,11 +6528,30 @@ def _advance_project_merge(project, record, store, guard, plan, dispatch, repair
     if project.declared_checks is None:
         return _advance_refused(task_id, PROJECT_DECLARED_CHECKS_REFUSED)
     if not plan and any(check.mode == 'remote' for check in project.declared_checks.checks):
-        from . import project_check_store, project_remote_checks
+        from . import project_check_store, project_remote_checks, remote_check_runner
+        guard()
+        executor = (record.get('completion') or {}).get('executor_task_id')
+        if type(executor) is not str:
+            return _advance_refused(task_id, 'D6_BINDING_UNAVAILABLE')
+        d6 = _d6_snapshot(record, executor, project=project)
+        if d6.get('state') == 'D6_BINDING_UNAVAILABLE':
+            return _advance_refused(task_id, d6['code'])
+        try:
+            project_publish.require_open_pull_request(
+                _project_target(project, d6['root'], d6['common_dir'], d6['branch']),
+                number=number, repository=project.slug,
+                target_branch=project.target_branch, head=head)
+        except project_publish.ProjectGitError as exc:
+            return _advance_refused(task_id, exc.code)
+
+        def guarded_remote_run(**kwargs):
+            guard()
+            return remote_check_runner.run_remote_check(**kwargs)
+
         try:
             remote = project_remote_checks.run_project_remote_checks(
                 project.key, task_id, head, project.trust_digest,
-                project.declared_checks.checks)
+                project.declared_checks.checks, run=guarded_remote_run)
         except Exception:
             remote = None
         if remote is None or remote.decision is None:

@@ -78,6 +78,7 @@ class RemoteChecksOpenTests(base._Base):
     def allow_merge(self):
         self.api.side_effect = [
             self.pull(self.fx.start), self.pull(self.fx.start),
+            self.pull(self.fx.start),
             (0, {'merged': True, 'sha': self.fx.main_head})]
 
     def run_step(self):
@@ -104,11 +105,11 @@ class RemoteChecksOpenTests(base._Base):
 
         def call(*args, **kwargs):
             kwargs.setdefault('read_setting', read_setting)
-            kwargs.setdefault('run', run)
             return real(*args, **kwargs)
 
         with mock.patch.object(project_remote_checks, 'run_project_remote_checks',
-                               side_effect=call):
+                               side_effect=call), \
+                mock.patch.object(remote_check_runner, 'run_remote_check', run):
             yield read_setting, run
 
     def test_only_remote_checks_pass_at_the_published_commit_and_merge(self):
@@ -145,6 +146,7 @@ class RemoteChecksOpenTests(base._Base):
             self.assertEqual(again['step'], 'DISPATCH_REVIEW')
             self.assertEqual(run.call_count, 1)
             self.record['published_pr']['head_sha'] = self.fx.main_head
+            self.api.return_value = self.pull(self.fx.main_head)
             third = self.run_step()
             self.assertEqual(third['step'], 'DISPATCH_REVIEW')
             self.assertEqual(run.call_count, 2)
@@ -268,4 +270,79 @@ class RemoteChecksOpenTests(base._Base):
             self.assertEqual(run.call_count, 0)
             self.assertEqual(read_setting.call_count, 0)
             self.assertEqual(self.states, [])
+
+    def test_closed_task_refuses_before_the_host_is_asked(self):
+        self.declared(REMOTE)
+
+        class Closed(Exception):
+            task_store_error_code = 'TASK_LINEAGE_ENDED'
+
+        def refuse(_task_id):
+            raise Closed()
+
+        self.store_double.check_external_action = refuse
+        with self.host() as (read_setting, run):
+            result = self.run_step()
+        self.assertEqual(result['codes'], ['TASK_LINEAGE_ENDED'])
+        self.assertEqual(read_setting.call_count, 0)
+        self.assertEqual(run.call_count, 0)
+        self.assertEqual(self.states, [])
+
+    def test_task_continued_between_two_checks_stops_before_the_second(self):
+        second = {'name': 'device-two', 'mode': 'remote',
+                  'command': ['make', 'device-two']}
+        self.declared(REMOTE, second)
+        started = [False]
+
+        class Continued(Exception):
+            task_store_error_code = 'TASK_ADVANCE_CONTINUED'
+
+        def guard(_task_id):
+            if started[0]:
+                raise Continued()
+
+        def first(**kwargs):
+            started[0] = True
+            return _remote_result()
+
+        self.store_double.check_external_action = guard
+        self.api.return_value = self.pull(self.fx.start)
+        with self.host(runs=first) as (_, run):
+            result = self.run_step()
+        self.assertEqual(result['codes'], ['TASK_ADVANCE_CONTINUED'])
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(self.states, [])
+        record = store.load_project_remote_check_record(*self.keys())
+        self.assertIsNone(record.decision)
+        self.assertEqual(len(record.entries), 1)
+
+    def assert_open_pull_request_refused(self, answer, code):
+        self.declared(REMOTE)
+        self.api.side_effect = [self.pull(self.fx.start), answer]
+        with self.host() as (read_setting, run):
+            result = self.run_step()
+        self.assertEqual(result['codes'], [code])
+        self.assertEqual(read_setting.call_count, 0)
+        self.assertEqual(run.call_count, 0)
+        self.assertEqual(self.states, [])
+
+    def test_open_pull_request_with_another_head_stops_before_the_host(self):
+        self.assert_open_pull_request_refused(
+            self.pull(self.fx.main_head), 'PROJECT_MERGE_HEAD_MOVED')
+
+    def test_open_pull_request_with_another_base_stops_before_the_host(self):
+        answer = self.pull(self.fx.start, base={
+            'repo': {'full_name': base.SLUG}, 'ref': 'other'})
+        self.assert_open_pull_request_refused(
+            answer, 'PROJECT_TARGET_BRANCH_MISMATCH')
+
+    def test_open_pull_request_from_another_repository_stops_before_the_host(self):
+        answer = self.pull(self.fx.start, head={
+            'repo': {'full_name': 'example-org/other-repo'},
+            'ref': 'task', 'sha': self.fx.start})
+        self.assert_open_pull_request_refused(
+            answer, 'PROJECT_MERGE_PULL_REQUEST_REFUSED')
+
+    def test_unreadable_open_pull_request_answer_stops_before_the_host(self):
+        self.assert_open_pull_request_refused((1, None), 'PROJECT_MERGE_UNCLEAR')
 
