@@ -363,3 +363,31 @@ def check_planned_remote_checks(raw: bytes,
                 'entries': resolved}
     except _Refused as exc:
         return {'ok': False, 'code': exc.code, 'entries': None}
+
+
+def check_remote_check_setting_readonly(
+        path: str | Path | None = None, *,
+        catalogue_path: str | Path | None = None) -> dict[str, Any]:
+    """Read and check the setting without writing anything.
+
+    Reads the setting bytes afresh and judges them with
+    ``check_planned_remote_checks`` against the catalogue checked read-only,
+    so the place-id history is never recorded or written. Returns
+    ``{'ok', 'code', 'entries'}``; a missing file gives
+    ``REMOTE_CHECK_SETTING_NOT_SET`` with empty entries.
+    """
+    try:
+        checked_setting = _checked_path(
+            default_path() if path is None else path)
+        raw = _read_bytes(checked_setting)
+        if raw is None:
+            return {'ok': True, 'code': REMOTE_CHECK_SETTING_NOT_SET,
+                    'entries': {}}
+        checked_catalogue = (
+            Path(checked_setting).with_name(CATALOGUE_NAME)
+            if catalogue_path is None else catalogue_path
+        )
+        catalogue = place_catalogue.check_catalogue_readonly(checked_catalogue)
+        return check_planned_remote_checks(raw, catalogue)
+    except _Refused as exc:
+        return {'ok': False, 'code': exc.code, 'entries': None}

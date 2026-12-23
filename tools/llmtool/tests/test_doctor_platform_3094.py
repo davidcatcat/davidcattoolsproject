@@ -61,6 +61,9 @@ class DoctorPlatformComponentTests(unittest.TestCase):
                 'project_registry', 'PROJECT_REGISTRY_ABSENT', 'SKIPPED'),
             '_check_github_identity': doctor._component(
                 'github_identity', 'OWNER_ANCHORS_MISSING', 'SKIPPED'),
+            '_check_remote_checks': doctor._component(
+                'remote_checks', 'REMOTE_CHECK_SETTING_NOT_SET', 'SKIPPED', {
+                    'projects': []}),
         }
         for name, component in components.items():
             stack.enter_context(patch.object(doctor, name, return_value=component))
@@ -107,11 +110,12 @@ class DoctorPlatformComponentTests(unittest.TestCase):
         text, degraded, overall, any_fail, store_error = self.json_report('darwin', 'arm64')
         payload = json.loads(text)
         by_name = {item['name']: item for item in payload['components']}
-        self.assertEqual(len(payload['components']), 11)
+        self.assertEqual(len(payload['components']), 12)
         self.assertEqual(by_name['platform'], targeted)
         self.assertEqual(by_name['github_identity']['name'], 'github_identity')
+        self.assertEqual(by_name['remote_checks']['name'], 'remote_checks')
         self.assertEqual(payload['summary'],
-                         {'pass': 7, 'fail': 0, 'not_run': 1, 'skipped': 3})
+                         {'pass': 7, 'fail': 0, 'not_run': 1, 'skipped': 4})
         self.assertEqual(payload['overall'], 'ready')
         self.assertFalse(degraded)
         self.assertFalse(any_fail)
@@ -128,11 +132,12 @@ class DoctorPlatformComponentTests(unittest.TestCase):
         text, degraded, overall, any_fail, store_error = self.json_report('win32', 'AMD64')
         payload = json.loads(text)
         by_name = {item['name']: item for item in payload['components']}
-        self.assertEqual(len(payload['components']), 11)
+        self.assertEqual(len(payload['components']), 12)
         self.assertEqual(by_name['platform'], unsupported)
         self.assertEqual(by_name['github_identity']['name'], 'github_identity')
+        self.assertEqual(by_name['remote_checks']['name'], 'remote_checks')
         self.assertEqual(payload['summary'],
-                         {'pass': 6, 'fail': 1, 'not_run': 1, 'skipped': 3})
+                         {'pass': 6, 'fail': 1, 'not_run': 1, 'skipped': 4})
         self.assertEqual(payload['overall'], 'not-ready')
         self.assertFalse(degraded)
         self.assertTrue(any_fail)

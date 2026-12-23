@@ -162,7 +162,17 @@ on another host, one more line tells how that host answered. With the option
 `--json` it prints one JSON report with `overall`, `degraded`, a list of
 components, and a `summary`; each component has a name, a fixed code, a
 status, whether it is required or optional, and a remedy where there is one.
-The status is one of `PASS`, `FAIL`, `NOT_RUN`, and `SKIPPED`. The exit status
+The status is one of `PASS`, `FAIL`, `NOT_RUN`, and `SKIPPED`. The JSON report
+and readiness result also carry the optional component `remote_checks` after
+`github_identity`: it is `SKIPPED` with `REMOTE_CHECK_SETTING_NOT_SET` when
+`remote-checks.json` is absent, `PASS` when the file and every entry pass the
+setting's own checks against `places.json` (its details list only the keys of
+the projects that have an entry), and `FAIL` with the setting's own refusal
+code or `REMOTE_CHECKS_CHECK_FAILED` for an unexpected error (`doctor.py`
+`_check_remote_checks`, `remote_check_setting.py`
+`check_remote_check_setting_readonly`, `check_planned_remote_checks`). It never
+shows a host, user, place id or path, starts no program, contacts no host and
+writes nothing, including no record of place ids. The exit status
 is `1`, among other cases, when the stored metadata is damaged or the store
 cannot be read; with the option `--strict` it is also `1` when the readiness
 is not ready. A ready report proves neither a sign-in nor that a model
@@ -788,6 +798,19 @@ optional component `github_identity` with fixed codes and never a login
 
 The `github_identity` component does not prove that the sign-in works
 (`github_identity_readiness.py`); running project registration (Step 6) does.
+
+**Check the remote-checks setting with `doctor`:** `llmtool doctor --json` and
+its readiness result also report the optional component `remote_checks` after
+`github_identity` (`doctor.py` `_check_remote_checks`,
+`remote_check_setting.py` `check_remote_check_setting_readonly`). Without
+`<home>/.config/llmtool/remote-checks.json` it is `SKIPPED` with
+`REMOTE_CHECK_SETTING_NOT_SET`. When the file and every entry pass the
+setting's own checks against `places.json` it is `PASS`, and its details list
+only the keys of the projects that have an entry. Any mistake is `FAIL` with
+the setting's own refusal code and a short remedy, and an unexpected error is
+`FAIL` with `REMOTE_CHECKS_CHECK_FAILED`. It never shows a host, user, place id
+or path, starts no program, contacts no host and writes nothing, also not the
+record of place ids; its failure is not a required failure.
 
 **Sign out:** run `gh auth logout` with the same variable:
 

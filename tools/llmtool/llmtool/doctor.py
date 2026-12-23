@@ -27,6 +27,7 @@ ROLES_OK = 'ok'
 ROLES_FAILED = 'failed'
 ROLES_UNAVAILABLE = 'unavailable'
 DOCTOR_ROLES_REPORT_FAILED = 'DOCTOR_ROLES_REPORT_FAILED'
+REMOTE_CHECKS_CHECK_FAILED = 'REMOTE_CHECKS_CHECK_FAILED'
 
 COMPONENT_STATUSES = frozenset(('PASS', 'FAIL', 'NOT_RUN', 'SKIPPED'))
 COMPONENT_REQUIREDNESS = frozenset(('required', 'optional'))
@@ -42,6 +43,7 @@ _COMPONENT_REQUIREDNESS = {
     'provider_probe': 'optional',
     'project_registry': 'optional',
     'github_identity': 'optional',
+    'remote_checks': 'optional',
     'config': 'required',
     'diagnostics_store': 'required',
 }
@@ -152,6 +154,7 @@ _COMPONENT_DEFAULT_REMEDIATIONS = {
     'dispatch_policy': 'Check worker-dispatch.json and repository configuration.',
     'project_registry': 'Check project registry and trust file permissions, JSON syntax, and schema.',
     'github_identity': 'Check the owner anchors file and AI GitHub configuration directory permissions and ownership.',
+    'remote_checks': 'Check remote-checks.json and places.json permissions, fields, and place entries.',
     'diagnostics_store': 'Check diagnostics store accessibility and permissions.',
 }
 _AGENT_CLI_NAMES = ('claude', 'codex', 'agy', 'opencode')
@@ -1438,6 +1441,39 @@ def _check_github_identity(scope=None):
     return _component('github_identity', 'GITHUB_IDENTITY_CHECK_FAILED', 'FAIL', details)
 
 
+def _check_remote_checks(scope=None):
+    """Report the remote-checks setting read-only with fixed codes only."""
+    from . import remote_check_setting
+
+    home = Path.home() if scope is None else Path(scope.home)
+    try:
+        path = remote_check_setting.setting_path(home)
+        catalogue_path = path.with_name(remote_check_setting.CATALOGUE_NAME)
+        result = remote_check_setting.check_remote_check_setting_readonly(
+            path, catalogue_path=catalogue_path)
+        if (type(result) is not dict or type(result.get('ok')) is not bool or
+                type(result.get('code')) is not str or
+                _FIXED_LINE_CODE.fullmatch(result['code']) is None):
+            raise ValueError('invalid remote checks setting result')
+        code = result['code']
+        if result['ok']:
+            if code == remote_check_setting.REMOTE_CHECK_SETTING_NOT_SET:
+                return _component('remote_checks', code, 'SKIPPED',
+                                  {'projects': []})
+            entries = result.get('entries')
+            if (code != remote_check_setting.REMOTE_CHECK_SETTING_OK or
+                    type(entries) is not dict or
+                    any(type(key) is not str for key in entries)):
+                raise ValueError('invalid remote checks setting result')
+            return _component('remote_checks', code, 'PASS',
+                              {'projects': sorted(entries)})
+        if code not in remote_check_setting.REFUSAL_CODES:
+            raise ValueError('invalid remote checks setting result')
+        return _component('remote_checks', code, 'FAIL')
+    except Exception:
+        return _component('remote_checks', REMOTE_CHECKS_CHECK_FAILED, 'FAIL')
+
+
 def collect_doctor_components(scope=None):
     """Collect read-only readiness checks for all doctor components."""
     scoped = () if scope is None else (scope,)
@@ -1453,6 +1489,7 @@ def collect_doctor_components(scope=None):
         _check_provider_probe(),
         _check_project_registry(*scoped),
         _check_github_identity(*scoped),
+        _check_remote_checks(*scoped),
     ]
 
 
