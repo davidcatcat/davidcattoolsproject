@@ -6605,7 +6605,9 @@ def _advance_project_merge(project, record, store, guard, plan, dispatch, repair
     """Record a merge found on GitHub, else decide locally and merge.
 
     A pull request that is not merged is claimed and merged only at the
-    published project head. With the formal review off, the security gate is
+    published project head. One that conflicts with the target branch at that
+    head stops first: no check, review, repair or merge is started and nothing
+    is recorded. With the formal review off, the security gate is
     asked first; with it on, the start of that review asks the same gate. With
     both, a security FAIL at the published head starts the one repair of the
     pull request, whatever its checks on GitHub say.
@@ -6620,9 +6622,16 @@ def _advance_project_merge(project, record, store, guard, plan, dispatch, repair
     if prior is not None and (prior['pr'] != number or prior['head_sha'] != head):
         return _advance_refused(task_id, 'MERGE_CONFLICTING_PR')
     try:
-        pull = project_publish.read_merged_pull_request(project.slug, number)
+        pull = project_publish.read_merged_pull_request(project.slug, number, head=head)
     except project_publish.ProjectGitError as exc:
-        return _advance_refused(task_id, exc.code)
+        refused = _advance_refused(task_id, exc.code)
+        if exc.code == project_publish.PULL_REQUEST_CONFLICT:
+            refused['message'] = (
+                f"Pull request #{number} conflicts with the project's target branch "
+                f'{project.target_branch}. llmtool does not resolve a conflict. Make a new '
+                'Task from the present target branch; after that this pull request can be '
+                'closed.')
+        return refused
     if pull is not None:
         return _record_found_project_merge(project, record, store, guard, plan, pull)
     if prior is not None and prior['state'] != 'UNKNOWN':
@@ -13096,6 +13105,7 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
             # #3270, #3280: the stop names its next step, as the real advance does.
             planned['next'] = result['next']
         if (('MERGE_PR_CONFLICT' in planned['codes'] or
+                'PROJECT_PULL_REQUEST_CONFLICT' in planned['codes'] or
                 NOT_TESTED_AUTO_MERGE_FORBIDDEN in planned['codes'] or
                 formal_review_setting.SECURITY_REVIEW_REQUIRED in planned['codes']) and
                 type(result.get('message')) is str):
