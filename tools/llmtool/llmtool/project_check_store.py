@@ -9,8 +9,10 @@ exception text are ever accepted or written.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import errno
+import fcntl
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -26,10 +28,12 @@ from llmtool.local_check_runner import (
 )
 from llmtool.merge_gate_decision import is_full_commit_head
 from llmtool.project_key import ProjectKeyError, check_key
+from llmtool.remote_check_runner import REMOTE_EXECUTION_MODE
 from llmtool.user_config_paths import UserConfigDirError, user_config_dir
 
 PROJECT_CHECK_RECORDS_DIRNAME = "project-check-records"
 PROJECT_CHECK_RECORD_FILENAME = "record.json"
+PROJECT_REMOTE_CHECK_RECORD_FILENAME = "remote-record.json"
 MAX_RECORD_BYTES = 65536
 RECORD_SCHEMA = 1
 
@@ -236,6 +240,23 @@ def outcome_from_result(result: object) -> str:
     if type(result) is not LocalCheckResult:
         raise ProjectCheckStoreError(PROJECT_CHECK_OUTCOME_INVALID)
     if result.execution_mode != LOCAL_EXECUTION_MODE:
+        raise ProjectCheckStoreError(PROJECT_CHECK_OUTCOME_INVALID)
+    if result.status == STATUS_EXITED:
+        if type(result.exit_code) is not int:
+            raise ProjectCheckStoreError(PROJECT_CHECK_OUTCOME_INVALID)
+        return OUTCOME_PASS if result.exit_code == 0 else OUTCOME_FAIL
+    if result.status == STATUS_TIMEOUT:
+        if result.exit_code is not None:
+            raise ProjectCheckStoreError(PROJECT_CHECK_OUTCOME_INVALID)
+        return OUTCOME_NOT_FINISHED
+    raise ProjectCheckStoreError(PROJECT_CHECK_OUTCOME_INVALID)
+
+
+def remote_outcome_from_result(result: object) -> str:
+    """Map a remote runner result to a fixed stored outcome word."""
+    if type(result) is not LocalCheckResult:
+        raise ProjectCheckStoreError(PROJECT_CHECK_OUTCOME_INVALID)
+    if result.execution_mode != REMOTE_EXECUTION_MODE:
         raise ProjectCheckStoreError(PROJECT_CHECK_OUTCOME_INVALID)
     if result.status == STATUS_EXITED:
         if type(result.exit_code) is not int:
@@ -678,13 +699,14 @@ def _load_validated(
     task: str,
     head: str,
     trust_digest: str,
+    filename: str = PROJECT_CHECK_RECORD_FILENAME,
 ) -> Optional[ProjectCheckRecord]:
     trust_dir = _check_existing_storage_tree(
         config_dir, project, task, head, trust_digest
     )
     if trust_dir is None:
         return None
-    target = trust_dir / PROJECT_CHECK_RECORD_FILENAME
+    target = trust_dir / filename
     raw = _read_record_bytes(target)
     if raw is None:
         return None
@@ -801,6 +823,7 @@ def _load_for_update(
     validated_trust: str,
     env: Optional[Mapping[str, str]],
     home: Optional[Union[str, os.PathLike[str]]],
+    filename: str = PROJECT_CHECK_RECORD_FILENAME,
 ) -> tuple[Path, ProjectCheckRecord, Path]:
     config_dir = _resolve_config_dir(env=env, home=home)
     record = _load_validated(
@@ -809,6 +832,7 @@ def _load_for_update(
         validated_task,
         validated_head,
         validated_trust,
+        filename,
     )
     if record is None:
         raise ProjectCheckStoreError(PROJECT_CHECK_NOT_CLAIMED)
@@ -820,7 +844,7 @@ def _load_for_update(
         validated_trust,
     ):
         trust_dir = trust_dir / part
-    return config_dir, record, trust_dir / PROJECT_CHECK_RECORD_FILENAME
+    return config_dir, record, trust_dir / filename
 
 
 def _write_update(target: Path, record: ProjectCheckRecord) -> None:
@@ -994,6 +1018,404 @@ def save_project_check_decision(
     return updated
 
 
+def _validated_record_keys(
+    project: str,
+    task: str,
+    head: str,
+    trust_digest: str,
+) -> tuple[str, str, str, str]:
+    return (
+        _validate_project(project),
+        _validate_task(task),
+        _validate_head(head),
+        _validate_trust_digest(trust_digest),
+    )
+
+
+def project_remote_check_record_path(
+    project: str,
+    task: str,
+    head: str,
+    trust_digest: str,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    home: Optional[Union[str, os.PathLike[str]]] = None,
+) -> Path:
+    """Return the path for one stored remote check record (no I/O)."""
+    validated_project, validated_task, validated_head, validated_trust = (
+        _validated_record_keys(project, task, head, trust_digest)
+    )
+    config_dir = _resolve_config_dir(env=env, home=home)
+    trust_dir = config_dir
+    for part in _record_directory_parts(
+        validated_project, validated_task, validated_head, validated_trust
+    ):
+        trust_dir = trust_dir / part
+    return trust_dir / PROJECT_REMOTE_CHECK_RECORD_FILENAME
+
+
+@contextmanager
+def lock_project_remote_check_record(
+    project: str,
+    task: str,
+    head: str,
+    trust_digest: str,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    home: Optional[Union[str, os.PathLike[str]]] = None,
+):
+    """Hold an exclusive lock on one remote record directory until exit.
+
+    The lock is tied to an open directory descriptor, so a killed process
+    releases it and a later call can proceed without a stale marker.
+    """
+    validated_project, validated_task, validated_head, validated_trust = (
+        _validated_record_keys(project, task, head, trust_digest)
+    )
+    config_dir = _resolve_config_dir(env=env, home=home)
+    trust_dir = _ensure_storage_tree(
+        config_dir,
+        validated_project,
+        validated_task,
+        validated_head,
+        validated_trust,
+    )
+    descriptor = None
+    try:
+        descriptor = os.open(trust_dir, _dir_open_flags())
+        info = os.fstat(descriptor)
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or stat.S_IMODE(info.st_mode) != 0o700
+            or info.st_uid != os.geteuid()
+        ):
+            raise ProjectCheckStoreError(PROJECT_CHECK_DIRECTORY_UNSAFE)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        except OSError:
+            raise ProjectCheckStoreError(PROJECT_CHECK_DIRECTORY_UNSAFE) from None
+    except ProjectCheckStoreError:
+        if descriptor is not None:
+            os.close(descriptor)
+        raise
+    except OSError as exc:
+        if descriptor is not None:
+            os.close(descriptor)
+        _raise_directory_open_error(trust_dir, exc)
+    try:
+        yield
+    finally:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(descriptor)
+
+
+def load_project_remote_check_record(
+    project: str,
+    task: str,
+    head: str,
+    trust_digest: str,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    home: Optional[Union[str, os.PathLike[str]]] = None,
+) -> Optional[ProjectCheckRecord]:
+    """Load the remote record, or ``None`` when none exists."""
+    validated_project, validated_task, validated_head, validated_trust = (
+        _validated_record_keys(project, task, head, trust_digest)
+    )
+    config_dir = _resolve_config_dir(env=env, home=home)
+    return _load_validated(
+        config_dir,
+        validated_project,
+        validated_task,
+        validated_head,
+        validated_trust,
+        PROJECT_REMOTE_CHECK_RECORD_FILENAME,
+    )
+
+
+def _claim_remote_existing(
+    config_dir: Path,
+    project: str,
+    task: str,
+    head: str,
+    trust_digest: str,
+    checks: tuple[str, ...],
+    record: ProjectCheckRecord,
+) -> ProjectCheckClaim:
+    if record.checks != checks:
+        raise ProjectCheckStoreError(PROJECT_CHECK_MISMATCHED)
+    if record.decision in (
+        DECISION_PASSED,
+        DECISION_FAILED,
+        DECISION_NOT_FINISHED,
+    ):
+        return ProjectCheckClaim(CLAIM_REUSE, record.decision)
+    entries = record.entries
+    if entries and entries[-1].outcome == OUTCOME_REFUSED:
+        entries = entries[:-1]
+    if record.decision is not None or entries != record.entries:
+        trust_dir = config_dir
+        for part in _record_directory_parts(project, task, head, trust_digest):
+            trust_dir = trust_dir / part
+        target = trust_dir / PROJECT_REMOTE_CHECK_RECORD_FILENAME
+        updated = ProjectCheckRecord(
+            project=record.project,
+            task=record.task,
+            head=record.head,
+            trust_digest=record.trust_digest,
+            checks=record.checks,
+            entries=entries,
+            decision=None,
+        )
+        _write_update(target, updated)
+    return ProjectCheckClaim(CLAIM_RUN)
+
+
+def claim_project_remote_check_record(
+    project: str,
+    task: str,
+    head: str,
+    trust_digest: str,
+    check_names: object,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    home: Optional[Union[str, os.PathLike[str]]] = None,
+) -> ProjectCheckClaim:
+    """Claim the remote record; a refusal tail is cleared for a retry."""
+    validated_project, validated_task, validated_head, validated_trust = (
+        _validated_record_keys(project, task, head, trust_digest)
+    )
+    validated_checks = _validate_check_names(check_names)
+    config_dir = _resolve_config_dir(env=env, home=home)
+
+    existing = _load_validated(
+        config_dir,
+        validated_project,
+        validated_task,
+        validated_head,
+        validated_trust,
+        PROJECT_REMOTE_CHECK_RECORD_FILENAME,
+    )
+    if existing is not None:
+        return _claim_remote_existing(
+            config_dir,
+            validated_project,
+            validated_task,
+            validated_head,
+            validated_trust,
+            validated_checks,
+            existing,
+        )
+
+    trust_dir = _ensure_storage_tree(
+        config_dir,
+        validated_project,
+        validated_task,
+        validated_head,
+        validated_trust,
+    )
+    target = trust_dir / PROJECT_REMOTE_CHECK_RECORD_FILENAME
+    record = ProjectCheckRecord(
+        project=validated_project,
+        task=validated_task,
+        head=validated_head,
+        trust_digest=validated_trust,
+        checks=validated_checks,
+        entries=(),
+        decision=None,
+    )
+    raw = _serialize_checked(record)
+    try:
+        _write_atomic(target, raw, create_only=True)
+    except _RecordAlreadyExists:
+        existing = _load_validated(
+            config_dir,
+            validated_project,
+            validated_task,
+            validated_head,
+            validated_trust,
+            PROJECT_REMOTE_CHECK_RECORD_FILENAME,
+        )
+        if existing is None:
+            raise ProjectCheckStoreError(PROJECT_CHECK_WRITE_FAILED) from None
+        return _claim_remote_existing(
+            config_dir,
+            validated_project,
+            validated_task,
+            validated_head,
+            validated_trust,
+            validated_checks,
+            existing,
+        )
+    return ProjectCheckClaim(CLAIM_RUN)
+
+
+def save_project_remote_check_outcome(
+    project: str,
+    task: str,
+    head: str,
+    trust_digest: str,
+    check_name: str,
+    outcome: str,
+    *,
+    refusal: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    home: Optional[Union[str, os.PathLike[str]]] = None,
+) -> ProjectCheckRecord:
+    """Save the next remote check outcome or refusal in declaration order."""
+    validated_project, validated_task, validated_head, validated_trust = (
+        _validated_record_keys(project, task, head, trust_digest)
+    )
+    validated_check = _validate_check_name(check_name)
+    validated_outcome, validated_refusal = _validate_outcome(outcome, refusal)
+
+    _config_dir, record, target = _load_for_update(
+        validated_project,
+        validated_task,
+        validated_head,
+        validated_trust,
+        env,
+        home,
+        PROJECT_REMOTE_CHECK_RECORD_FILENAME,
+    )
+    if record.decision is not None:
+        raise ProjectCheckStoreError(PROJECT_CHECK_COMPLETE)
+    if record.entries and record.entries[-1].outcome != OUTCOME_PASS:
+        raise ProjectCheckStoreError(PROJECT_CHECK_ORDER_INVALID)
+    index = len(record.entries)
+    if index >= len(record.checks):
+        raise ProjectCheckStoreError(PROJECT_CHECK_ORDER_INVALID)
+    if record.checks[index] != validated_check:
+        raise ProjectCheckStoreError(PROJECT_CHECK_ORDER_INVALID)
+
+    entries = record.entries + (
+        ProjectCheckEntry(
+            check=validated_check,
+            outcome=validated_outcome,
+            refusal=validated_refusal,
+        ),
+    )
+    updated = ProjectCheckRecord(
+        project=record.project,
+        task=record.task,
+        head=record.head,
+        trust_digest=record.trust_digest,
+        checks=record.checks,
+        entries=entries,
+        decision=None,
+    )
+    _write_update(target, updated)
+    return updated
+
+
+def save_project_remote_check_result(
+    project: str,
+    task: str,
+    head: str,
+    trust_digest: str,
+    check_name: str,
+    result: object,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    home: Optional[Union[str, os.PathLike[str]]] = None,
+) -> ProjectCheckRecord:
+    """Save the fixed outcome of one remote runner result in order."""
+    validated_project, validated_task, validated_head, validated_trust = (
+        _validated_record_keys(project, task, head, trust_digest)
+    )
+    validated_check = _validate_check_name(check_name)
+    validated_outcome = remote_outcome_from_result(result)
+    return save_project_remote_check_outcome(
+        validated_project,
+        validated_task,
+        validated_head,
+        validated_trust,
+        validated_check,
+        validated_outcome,
+        env=env,
+        home=home,
+    )
+
+
+def save_project_remote_check_refusal(
+    project: str,
+    task: str,
+    head: str,
+    trust_digest: str,
+    check_name: str,
+    refusal_code: str,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    home: Optional[Union[str, os.PathLike[str]]] = None,
+) -> ProjectCheckRecord:
+    """Save one remote check's fixed refusal code in declaration order."""
+    validated_project, validated_task, validated_head, validated_trust = (
+        _validated_record_keys(project, task, head, trust_digest)
+    )
+    validated_check = _validate_check_name(check_name)
+    validated_outcome, validated_refusal = _validate_outcome(
+        OUTCOME_REFUSED, refusal_code
+    )
+    return save_project_remote_check_outcome(
+        validated_project,
+        validated_task,
+        validated_head,
+        validated_trust,
+        validated_check,
+        validated_outcome,
+        refusal=validated_refusal,
+        env=env,
+        home=home,
+    )
+
+
+def save_project_remote_check_decision(
+    project: str,
+    task: str,
+    head: str,
+    trust_digest: str,
+    decision: str,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    home: Optional[Union[str, os.PathLike[str]]] = None,
+) -> ProjectCheckRecord:
+    """Save the overall remote decision after validating saved entries."""
+    validated_project, validated_task, validated_head, validated_trust = (
+        _validated_record_keys(project, task, head, trust_digest)
+    )
+    validated_decision = _validate_decision(decision)
+
+    _config_dir, record, target = _load_for_update(
+        validated_project,
+        validated_task,
+        validated_head,
+        validated_trust,
+        env,
+        home,
+        PROJECT_REMOTE_CHECK_RECORD_FILENAME,
+    )
+    if record.decision is not None:
+        raise ProjectCheckStoreError(PROJECT_CHECK_COMPLETE)
+    if not _entries_follow_checks(
+        record.checks, record.entries, validated_decision
+    ):
+        raise ProjectCheckStoreError(PROJECT_CHECK_DECISION_INVALID)
+    updated = ProjectCheckRecord(
+        project=record.project,
+        task=record.task,
+        head=record.head,
+        trust_digest=record.trust_digest,
+        checks=record.checks,
+        entries=record.entries,
+        decision=validated_decision,
+    )
+    _write_update(target, updated)
+    return updated
+
+
 __all__ = [
     "CLAIM_BLOCK",
     "CLAIM_REUSE",
@@ -1033,16 +1455,26 @@ __all__ = [
     "PROJECT_CHECK_TRUST_INVALID",
     "PROJECT_CHECK_UNREADABLE",
     "PROJECT_CHECK_WRITE_FAILED",
+    "PROJECT_REMOTE_CHECK_RECORD_FILENAME",
     "ProjectCheckClaim",
     "ProjectCheckEntry",
     "ProjectCheckRecord",
     "ProjectCheckStoreError",
     "claim_project_check_record",
+    "claim_project_remote_check_record",
     "load_project_check_record",
+    "load_project_remote_check_record",
+    "lock_project_remote_check_record",
     "outcome_from_result",
     "project_check_record_path",
+    "project_remote_check_record_path",
+    "remote_outcome_from_result",
     "save_project_check_decision",
     "save_project_check_outcome",
     "save_project_check_refusal",
     "save_project_check_result",
+    "save_project_remote_check_decision",
+    "save_project_remote_check_outcome",
+    "save_project_remote_check_refusal",
+    "save_project_remote_check_result",
 ]
