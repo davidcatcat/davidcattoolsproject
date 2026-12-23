@@ -5,7 +5,9 @@ per-user configuration directory: ``places.json`` or ``deployment.json``.
 This module plans those files without writing anything, including the place
 endpoint binding history file.  The files' own checks judge the planned
 bytes, and the deployment is checked against the planned or present
-catalogue.
+catalogue.  A deployment section that turns commands on for the Claude
+Developer at a local place is refused here, because no start there would be
+allowed; the reader of a file that is already there is not changed.
 """
 
 from __future__ import annotations
@@ -44,6 +46,10 @@ USER_CONFIG_PLAN_DEPLOYMENT_DIR_MISMATCH = DIR_MISMATCH_CODE
 USER_CONFIG_PLAN_EXTRA_DIR_MISMATCH = DIR_MISMATCH_CODE
 USER_CONFIG_PLAN_LOCAL_SETTINGS_DIR_MISMATCH = DIR_MISMATCH_CODE
 
+#: The section turns commands on for the Claude Developer at a local place.
+LOCAL_COMMANDS_CODE = 'DEPLOYMENT_LOCAL_COMMANDS_UNAVAILABLE'
+_CLAUDE_DEVELOPER = 'claude-developer'
+
 #: Refusal codes the place and deployment checks can return.
 REFUSAL_CODES = (
     frozenset(_places_module.REFUSAL_CODES)
@@ -59,6 +65,7 @@ REFUSAL_CODES = (
         'DEPLOYMENT_READ_ONLY_COMMANDS',
         'DEPLOYMENT_LOCAL_ACK_REQUIRED',
         'DEPLOYMENT_TOO_LARGE',
+        LOCAL_COMMANDS_CODE,
     ))
 )
 
@@ -117,6 +124,13 @@ def _planned_file(name, planned, current, current_mode):
         (), False)
 
 
+def _local_claude_commands(setting, places):
+    """Whether ``setting`` turns Claude Developer commands on at a local place."""
+    assignment = setting.roles.get(_CLAUDE_DEVELOPER)
+    return assignment is not None and any(
+        places[name]['kind'] == 'local' for name in assignment.commands)
+
+
 def plan_extra_files(directory, document):
     """Plan the optional files named by present sections, catalogue first.
 
@@ -150,6 +164,8 @@ def plan_extra_files(directory, document):
             planned, catalogue_result['places'])
         if not result['ok']:
             raise _error(result['code'])
+        if _local_claude_commands(result['setting'], catalogue_result['places']):
+            raise _error(LOCAL_COMMANDS_CODE)
         current, current_mode = _read_current(directory, DEPLOYMENT_FILE)
         files.append(_planned_file(
             DEPLOYMENT_FILE, planned, current, current_mode))
@@ -170,6 +186,7 @@ __all__ = [
     'DEPLOYMENT_KEY',
     'DIR_MISMATCH_CODE',
     'EXTRA_PLANNED_FILES',
+    'LOCAL_COMMANDS_CODE',
     'PLACES_FILE',
     'PLACES_KEY',
     'REFUSAL_CODES',

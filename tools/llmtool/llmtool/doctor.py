@@ -856,6 +856,29 @@ def _render_remote_lines(host_entries, needs_proof, probe_fn, line_fn):
     return '\n'.join(lines)
 
 
+def _local_claude_line(path):
+    """The line for a refused first place on the user's own machine, else None.
+
+    The selection itself says whether its first place is a local one. A
+    setting that cannot be read, a remote first place and a local place
+    without a refusal give None. No host is asked.
+    """
+    from . import developer_place_selection
+
+    try:
+        selection = developer_place_selection.select('claude', path)
+        if selection.error or selection.view is None:
+            return None
+        if selection.view.places[selection.names[0]]['kind'] != 'local':
+            return None
+        code = selection.first.refusal
+    except Exception:
+        return None
+    if type(code) is not str or _FIXED_LINE_CODE.fullmatch(code) is None:
+        return None
+    return 'local_claude_developer=refused code=' + code
+
+
 def remote_claude_line(route_setting_path=None, *, transport=None, account_resolver=None):
     """Return the remote Claude CLI doctor line, or None for the Mac.
 
@@ -877,6 +900,9 @@ def remote_claude_line(route_setting_path=None, *, transport=None, account_resol
     named hosts are still probed as on main and each line carries the fixed
     per-run proof words (REMOTE_COMMANDS_PROOF_NOTE). Every other refusal is
     shown with no host call.
+
+    When the refused first place is the user's own machine, the line is the
+    ``local_claude_developer=`` one (_local_claude_line) instead.
     """
     from .developer_routes import claude as claude_route
 
@@ -891,6 +917,9 @@ def remote_claude_line(route_setting_path=None, *, transport=None, account_resol
         return None
     if (route != claude_route.CLAUDE_ROUTE_REMOTE or type(host_entries) is not tuple or
             not host_entries or any(type(entry) is not dict for entry in host_entries)):
+        local_line = _local_claude_line(path) if refusal is not None else None
+        if local_line is not None:
+            return local_line
         return _remote_line(refusal if refusal is not None
                             else claude_route.CLAUDE_ROUTE_SETTING_UNREADABLE)
     return _render_remote_lines(
@@ -988,8 +1017,9 @@ def doctor_output(*, remote=True, route_setting_path=None, remote_transport=None
     Returns the rendered report and whether diagnostics metadata is degraded.
     With ``remote`` (the text report) a remote Claude route selection adds one
     ``remote_claude_cli=`` line (remote_claude_line), one per named host when
-    the setting names several; no setting or the Mac adds nothing. The line
-    never changes ``overall`` or the exit status. A
+    the setting names several; no setting or the Mac adds nothing, except that
+    a refused place on the user's own machine adds one
+    ``local_claude_developer=`` line. The line never changes ``overall`` or the exit status. A
     ``scope`` (readiness for a supplied home) never adds the line; its project
     configuration is the one in the supplied home, not in the process's
     working directory.

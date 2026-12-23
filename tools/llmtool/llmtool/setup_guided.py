@@ -253,8 +253,10 @@ def build_input_document(answers):
         document['deployment'] = {
             'roles': {
                 'claude-developer': {
+                    # No commands entry: the plan refuses one here, because
+                    # the user's own machine cannot confine this role's
+                    # commands and the Developer would never start.
                     'places': ['local'],
-                    'commands': {'local': 'on'},
                 },
             },
             'tests': {
