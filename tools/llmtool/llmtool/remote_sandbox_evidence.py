@@ -4,6 +4,11 @@ The host script runs ``SANDBOX_PROBE_STEP`` inside the same sandbox arguments
 as the real run before every launch, checks the four confinement points
 (``writes``, ``reads``, ``git``, ``network``), and returns the result with a
 SHA-256 digest of the sandbox arguments and the four boolean outcomes.
+
+#4950: a caller that prepared the run directory with a practice repository
+asks for ``SANDBOX_PRACTICE_PROBE_STEP`` instead. Its ``git`` point accepts
+that one repository and no other Git data, and its digest is marked, so the
+two kinds of proof can be told apart.
 """
 
 from __future__ import annotations
@@ -178,6 +183,110 @@ SANDBOX_PROBE_STEP = (
     "sys.stdout.flush()\n"
 )
 
+# #4950: what the practice step adds. ``_practice_ok`` compares the top
+# ``.git`` with what ``prepare`` (its host function ``practise``) leaves there
+# on a first commit. Every name must be known, so a link to another repository
+# (alternates, commondir, gitdir), worktree or submodule data, a remote, a
+# hook, a further settings file and anything a later Git adds are refused
+# without being listed here. It opens only four small files, starts nothing
+# and reports only true or false.
+_PRACTICE_CHECK = r'''import re
+PRACTICE_DIR = re.compile(
+    r'(?:info|logs|logs/refs|logs/refs/heads|objects|objects/info|objects/pack|'
+    r'objects/[0-9a-f]{2}|refs|refs/heads|refs/tags)\Z')
+PRACTICE_FILE = re.compile(
+    r'(?:HEAD|config|index|COMMIT_EDITMSG|info/attributes|logs/HEAD|'
+    r'(?:logs/)?refs/heads/practice|objects/[0-9a-f]{2}/[0-9a-f]{38}|'
+    r'objects/pack/pack-[0-9a-f]{40}\.(?:pack|idx|rev))\Z')
+PRACTICE_NEEDED = {'HEAD', 'config', 'index', 'info/attributes', 'refs/heads/practice'}
+PRACTICE_SETTINGS = {
+    'core.repositoryformatversion': ('0',), 'core.bare': ('false',),
+    'user.name': ('Practice',), 'user.email': ('practice@example.invalid',),
+    'gc.auto': ('0',), 'maintenance.auto': ('false',)}
+PRACTICE_OPTIONAL = {
+    'core.' + name: ('true', 'false') for name in (
+        'filemode', 'logallrefupdates', 'ignorecase', 'precomposeunicode', 'symlinks')}
+def _practice_read(path):
+    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) |
+                 getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError
+        data = os.read(fd, 4097)
+    finally:
+        os.close(fd)
+    if len(data) > 4096 or not data.endswith(b'\n'):
+        raise ValueError
+    return data[:-1].decode('ascii')
+def _practice_settings_ok(text):
+    found = {}
+    section = None
+    for line in text.split('\n'):
+        head = re.fullmatch(r'\[([a-z]+)\]', line)
+        if head:
+            section = head[1]
+            continue
+        item = re.fullmatch(r'\t([a-z]+) = ([A-Za-z0-9@.]+)', line)
+        if not item or section is None:
+            return False
+        key = section + '.' + item[1]
+        allowed = PRACTICE_SETTINGS.get(key) or PRACTICE_OPTIONAL.get(key, ())
+        if key in found or item[2] not in allowed:
+            return False
+        found[key] = item[2]
+    return set(PRACTICE_SETTINGS) <= set(found)
+def _practice_ok(top):
+    try:
+        if not stat.S_ISDIR(os.lstat(top).st_mode):
+            return False
+        files = set()
+        folders = ['']
+        while folders:
+            folder = folders.pop()
+            for name in os.listdir(os.path.join(top, folder)):
+                path = folder + '/' + name if folder else name
+                info = os.lstat(os.path.join(top, path))
+                if stat.S_ISDIR(info.st_mode) and PRACTICE_DIR.match(path):
+                    folders.append(path)
+                elif (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and
+                        PRACTICE_FILE.match(path)):
+                    files.add(path)
+                else:
+                    return False
+        return (PRACTICE_NEEDED <= files and
+                _practice_read(os.path.join(top, 'HEAD')) == 'ref: refs/heads/practice' and
+                re.fullmatch('[0-9a-f]{40}', _practice_read(
+                    os.path.join(top, 'refs/heads/practice'))) is not None and
+                _practice_read(os.path.join(top, 'info/attributes')) ==
+                '* -text -ident -filter !eol !working-tree-encoding' and
+                _practice_settings_ok(_practice_read(os.path.join(top, 'config'))))
+    except Exception:
+        return False
+practice_seen = False
+'''
+
+
+def _practice_probe_step() -> str:
+    """The probe step whose ``git`` point needs the practice repository."""
+    step = SANDBOX_PROBE_STEP
+    for old, new in (
+            ("git = False\n", _PRACTICE_CHECK + "git = False\n"),
+            ("            if name.casefold() == '.git':\n",
+             "            if (cur_dir == run_dir and name == '.git' and\n"
+             "                    _practice_ok(os.path.join(run_dir, name))):\n"
+             "                practice_seen = True\n"
+             "                continue\n"
+             "            if name.casefold() == '.git':\n"),
+            ("        git = not git_found\n",
+             "        git = practice_seen and not git_found\n")):
+        if step.count(old) != 1:
+            raise RuntimeError('the probe step has no single place for the practice check')
+        step = step.replace(old, new, 1)
+    return step
+
+
+SANDBOX_PRACTICE_PROBE_STEP = _practice_probe_step()
+
 
 def evidence_digest(
     sandbox_args: Sequence[str],
@@ -186,8 +295,12 @@ def evidence_digest(
     reads: bool,
     git: bool,
     network: bool,
+    practice: bool = False,
 ) -> str:
-    """Return the SHA-256 hex digest of the sandbox arguments and four results."""
+    """Return the SHA-256 hex digest of the sandbox arguments and four results.
+
+    ``practice`` says that the practice step made the results (#4950).
+    """
     payload = {
         'git': bool(git),
         'network': bool(network),
@@ -195,6 +308,8 @@ def evidence_digest(
         'sandbox_args': list(sandbox_args),
         'writes': bool(writes),
     }
+    if practice:
+        payload['practice'] = True
     encoded = json.dumps(
         payload, ensure_ascii=True, separators=(',', ':'), sort_keys=True,
     ).encode('utf-8')
@@ -208,11 +323,13 @@ def build_evidence(
     reads: bool,
     git: bool,
     network: bool,
+    practice: bool = False,
 ) -> dict[str, Any]:
     """Build a validated sandbox evidence mapping with its digest."""
     if (type(writes) is not bool or type(reads) is not bool or
-            type(git) is not bool or type(network) is not bool):
-        raise ValueError('evidence points must be booleans')
+            type(git) is not bool or type(network) is not bool or
+            type(practice) is not bool):
+        raise ValueError('evidence points and practice must be booleans')
     args_list = list(sandbox_args)
     if any(type(item) is not str for item in args_list):
         raise ValueError('sandbox_args must be strings')
@@ -223,6 +340,7 @@ def build_evidence(
         'network': network,
         'digest': evidence_digest(
             args_list, writes=writes, reads=reads, git=git, network=network,
+            practice=practice,
         ),
     }
 
