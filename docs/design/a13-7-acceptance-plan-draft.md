@@ -67,7 +67,7 @@ Covers: several AIs; Developer on a remote host with several hosts and places
 and the full-host setting; GitHub test back end; a second project, isolation
 and equal Issue numbers (with R1's project). Also includes **the removal of a
 project from the list**, plus cross-project, full-host and review refusals
-(tried once here).
+(tried once here). Run sheet: [A13.7 R2 run sheet](../guides/a13-r2-run-sheet.md).
 
 ### What must be there before
 
