@@ -6,7 +6,8 @@ on main `bbe337ac`. It answers the three questions of the Task in the form of
 `tools/llmtool/llmtool/`. **UNKNOWN** means the deciding code or page was not in
 the read set. This page changes no code, no setting and no other page, and
 decides nothing for the Owner. For the current state of what still stops R1,
-R2 and R3, see [Stops now, 2026-12-23](#stops-now-2026-12-23).
+R2 and R3, see
+[State after the last pieces for R1, 2026-12-23](#state-after-the-last-pieces-for-r1-2026-12-23).
 
 State sources for the step tables below are the page named in the command
 column and the stops in section 3; a `ready` state rests on the command and
@@ -402,6 +403,10 @@ Where it differs from the text above, this section applies.
 
 ## Stops now, 2026-12-23
 
+Most of the stops listed below have since been merged; for the current state,
+see
+[State after the last pieces for R1, 2026-12-23](#state-after-the-last-pieces-for-r1-2026-12-23).
+
 This section updates [State on main, 2026-12-23](#state-on-main-2026-12-23)
 against this Task's source (`58a4cca3`),
 [A13.4 own-checkout needs](a13-4-own-checkout-needs-2793.md) and
@@ -596,6 +601,80 @@ Point 1 of the list of what is missing for R3 in [Stops now, 2026-12-23](#stops-
 What remains open from that point: `setup` (`user_config_places_plan.py` `plan_extra_files`) does not write `remote-checks.json`, and `doctor` (`doctor.py` `collect_doctor_components`) does not report on `remote-checks.json`. The user writes `remote-checks.json` by hand with mode `0600`.
 
 Points 2 to 5 of the list of what is missing for R3 stay.
+
+Where it differs from the text above, this section applies.
+
+## State after the last pieces for R1, 2026-12-23
+
+Source: `main` after pull request 4989, merge `de7f43f6`.
+
+### R1
+
+**Merged from `Still missing for R1` in [Stops now, 2026-12-23](#stops-now-2026-12-23):**
+
+1. **Verified-package detector (`card_source.py` `running_source()`):** merged by
+   pull request 4893, merge `58a4cca3`.
+2. **Developer role cards built from the installed package
+   (`own_repository_cards.py` and `skill_manifest.py`):** merged by pull
+   request 4895, merge `d86c908d`.
+3. **Card-delivery pin and receipt (`skill_ledger.py` and
+   `task_submission_cli.py`):** merged by pull request 4908, merge `e6491035`,
+   pull request 4947, merge `43f45f73`, and pull request 4975, merge `75d8b4fe`.
+4. **Reviewer and Debug cards and rules (`build_tree.py`,
+   `own_repository_rules.py`, `skill_manifest.py`, `review_dispatch.py`
+   `_review_rules()`, `high_debug.py` `_debug_rules()`):** merged by pull
+   request 4892, merge `074982cd`, and pull request 4948, merge `ebdf9322`.
+5. **Same-AI security review in a user's own project
+   (`formal_review_setting.py` `security_gate_code()`, `review_dispatch.py`
+   `_select_reviewer()`):** merged by pull request 4894, merge `96c0c547`,
+   and pull request 4963, merge `6776beac`.
+6. **GitHub account check (A13.3 piece 5):** merged by pull request 4881,
+   merge `0b324c11`.
+7. **Manual GitHub merge detection (`task_advance.py`):** merged by pull
+   request 4934, merge `64fe97be`.
+
+**Also merged (not on that list):**
+
+- **Worktree script of the package:** pull request 4942, merge `2281256c`.
+- **Record of the result:** pull request 4946, merge `935bd6ad`.
+- **Binding of the Developer's session:** pull request 4936, merge `fbb63808`,
+  and pull request 4981, merge `d1c62133`.
+- **Security question at the merge of a user's project:** pull request 4985,
+  merge `c613f7e1`.
+- **Account folder in setup:** pull request 4989, merge `de7f43f6`.
+
+**State and what remains for R1:**
+
+No stop in the code is known for R1. That is not a result, because push, pull
+request, review and merge from an installed copy have not been run anywhere, and
+R1 is the run that shows them.
+
+What a person must provide for R1 remains as listed in point 2 of
+`Still missing for R1` in [Stops now, 2026-12-23](#stops-now-2026-12-23) (a
+clean supported machine, a different user home, an authorized external
+repository with GitHub sign-in, and the user's `claude` CLI and account), and
+Claude as Developer on the user's own machine needs macOS
+(`write_boundary.py` `for_platform()`).
+
+One limit remains for R1: a change of a rule file waits for its security
+review, and the repair after a failed security review is not on that `main`.
+
+### R2
+
+- **Point 2** of the R2 list in
+  [Stops now, 2026-12-23](#stops-now-2026-12-23) is merged by pull request
+  4881, merge `0b324c11`.
+- Of **point 3**, the Codex Developer in setup is merged by pull request 4928,
+  merge `72c733c0`.
+- **Points 4 to 6** stay.
+
+### R3
+
+- Of **point 2** of the R3 list in
+  [Stops now, 2026-12-23](#stops-now-2026-12-23), the fixed links for the home
+  LLM (`gw-agent`) are gone by pull request 4930, merge `68af49a4`, and the
+  rest of point 2 stays.
+- **Points 3 to 5** stay.
 
 Where it differs from the text above, this section applies.
 
