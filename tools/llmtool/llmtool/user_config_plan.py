@@ -12,7 +12,9 @@ optional boolean ``single_ai_mode``, the user setting
 ``single-ai-mode.json``.  A present ``single_ai_mode`` field requires the
 configuration directory to be the home's ``.config/llmtool`` (the only
 directory the setting reader uses), or the plan refuses with
-``USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH``:
+``USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH``.  The optional text
+``formal_review`` plans ``formal-review.json`` under the same directory rule,
+with ``USER_CONFIG_PLAN_FORMAL_REVIEW_DIR_MISMATCH``:
 
 * ``worker-dispatch.json``, the per-user worker dispatch policy.  When it is
   absent the plan creates the all-paused policy of
@@ -31,6 +33,10 @@ directory the setting reader uses), or the plan refuses with
 * ``single-ai-mode.json``, only when ``single_ai_mode`` is present in the
   input: the exact JSON object holding that boolean.  Existing bytes equal
   to the planned bytes are kept; any other present file is replaced.
+* ``formal-review.json``, only when ``formal_review`` is present in the
+  input: the exact JSON object holding that text, one of the two values of
+  ``formal_review_setting``, judged by that module's reader before the plan is
+  returned.  It is kept or replaced as ``single-ai-mode.json`` is.
 
 Existing files are judged by their real loaders, never by a copy of their
 rules here:
@@ -78,11 +84,11 @@ import json
 import os
 from pathlib import Path
 import threading
-from types import MappingProxyType
+from types import FunctionType, MappingProxyType
 from typing import Mapping, NamedTuple
 
 from . import config_override, policy_template, resource_locator, reviewer_setting, worker_dispatch
-from . import user_config_places_plan
+from . import formal_review_setting, user_config_places_plan
 from .config_override import (
     INVALID_ENV_CODE,
     USER_OVERRIDE_INVALID_CODE,
@@ -104,6 +110,10 @@ POLICY_FILE = 'worker-dispatch.json'
 ROUTES_FILE = 'developer-routes.json'
 SINGLE_AI_MODE_FILE = 'single-ai-mode.json'
 SINGLE_AI_MODE_KEY = 'single_ai_mode'
+FORMAL_REVIEW_FILE = Path(formal_review_setting.SETTING_RELATIVE).name
+FORMAL_REVIEW_KEY = formal_review_setting.SETTING_KEY
+FORMAL_REVIEW_VALUES = (formal_review_setting.VALUE_REQUIRED,
+                        formal_review_setting.VALUE_NOT_REQUIRED)
 REVIEWERS_FILE = 'reviewers.json'
 REVIEWERS_KEY = 'reviewers'
 PLACES_KEY = user_config_places_plan.PLACES_KEY
@@ -132,6 +142,8 @@ USER_CONFIG_PLAN_DIR_INVALID = 'USER_CONFIG_PLAN_DIR_INVALID'
 USER_CONFIG_PLAN_ROUTE_ABSENT = 'USER_CONFIG_PLAN_ROUTE_ABSENT'
 USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH = (
     'USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH')
+USER_CONFIG_PLAN_FORMAL_REVIEW_DIR_MISMATCH = (
+    'USER_CONFIG_PLAN_FORMAL_REVIEW_DIR_MISMATCH')
 USER_CONFIG_PLAN_REVIEWERS_DIR_MISMATCH = (
     'USER_CONFIG_PLAN_REVIEWERS_DIR_MISMATCH')
 USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH = (
@@ -154,6 +166,7 @@ OWN_CODES = frozenset((
     USER_CONFIG_PLAN_DIR_INVALID,
     USER_CONFIG_PLAN_ROUTE_ABSENT,
     USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH,
+    USER_CONFIG_PLAN_FORMAL_REVIEW_DIR_MISMATCH,
     USER_CONFIG_PLAN_REVIEWERS_DIR_MISMATCH,
     USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH,
 ))
@@ -423,13 +436,16 @@ def _check_reviewers_input(value):
 
 
 def _check_document(document):
-    """Check the base declaration and the optional sections and boolean field."""
+    """Check the base declaration and the optional sections and fields."""
     if type(document) is not dict:
         raise _input_invalid()
     base = {}
     for name, value in document.items():
         if name == SINGLE_AI_MODE_KEY:
             if type(value) is not bool:
+                raise _input_invalid()
+        elif name == FORMAL_REVIEW_KEY:
+            if type(value) is not str or value not in FORMAL_REVIEW_VALUES:
                 raise _input_invalid()
         elif name == REVIEWERS_KEY:
             _check_reviewers_input(value)
@@ -812,6 +828,33 @@ def _plan_single_ai_mode(directory, enabled):
         directory, SINGLE_AI_MODE_FILE, planned, SINGLE_AI_MODE_KEY)
 
 
+# -- formal review user setting ----------------------------------------------
+
+def _formal_review_reader_answer(raw):
+    """Return what ``formal_review_setting.required`` answers for ``raw``.
+
+    The reader opens only a regular file by its path, so neither a pipe nor a
+    descriptor path can carry the bytes, and the plan writes no file.  The
+    reader's own code therefore runs in a private copy of its namespace where
+    only the file access returns ``raw``; the reader module is not changed.
+    """
+    reader = formal_review_setting.required
+    namespace = dict(reader.__globals__)
+    namespace['_read_bytes'] = lambda _path: raw
+    return FunctionType(reader.__code__, namespace, reader.__name__,
+                        reader.__defaults__)(FORMAL_REVIEW_FILE)
+
+
+def _plan_formal_review(directory, value):
+    """Plan ``formal-review.json`` after judging its bytes with the reader."""
+    planned = _planner_bytes({FORMAL_REVIEW_KEY: value})
+    expected = value != formal_review_setting.VALUE_NOT_REQUIRED
+    if _formal_review_reader_answer(planned) is not expected:
+        raise _input_invalid()
+    return _plan_optional_setting_file(
+        directory, FORMAL_REVIEW_FILE, planned, FORMAL_REVIEW_KEY)
+
+
 # -- reviewers user setting --------------------------------------------------
 
 def _reviewer_reader_check(raw):
@@ -891,11 +934,14 @@ def _render(config_dir_from, files, digest):
 def _build_plan(input_bytes, document, env, home):
     directory, config_dir_from = _resolve_directory(env, home)
     has_single_ai_mode = SINGLE_AI_MODE_KEY in document
+    has_formal_review = FORMAL_REVIEW_KEY in document
     has_reviewers = REVIEWERS_KEY in document
     has_places = PLACES_KEY in document
     has_deployment = DEPLOYMENT_KEY in document
     if has_single_ai_mode and not _is_home_config_dir(directory, home):
         raise UserConfigPlanError(USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH)
+    if has_formal_review and not _is_home_config_dir(directory, home):
+        raise UserConfigPlanError(USER_CONFIG_PLAN_FORMAL_REVIEW_DIR_MISMATCH)
     if has_reviewers and not _is_home_config_dir(directory, home):
         raise UserConfigPlanError(USER_CONFIG_PLAN_REVIEWERS_DIR_MISMATCH)
     if (has_places or has_deployment) and not _is_home_config_dir(directory, home):
@@ -908,6 +954,9 @@ def _build_plan(input_bytes, document, env, home):
     if has_single_ai_mode:
         files.append(_plan_single_ai_mode(
             directory, document[SINGLE_AI_MODE_KEY]))
+    if has_formal_review:
+        files.append(_plan_formal_review(
+            directory, document[FORMAL_REVIEW_KEY]))
     if has_reviewers:
         files.append(_plan_reviewers(directory, document[REVIEWERS_KEY]))
     if has_places or has_deployment:
@@ -970,6 +1019,9 @@ __all__ = [
     'PASSTHROUGH_CODES',
     'DEPLOYMENT_FILE',
     'DEPLOYMENT_KEY',
+    'FORMAL_REVIEW_FILE',
+    'FORMAL_REVIEW_KEY',
+    'FORMAL_REVIEW_VALUES',
     'PLACES_FILE',
     'PLACES_KEY',
     'PLAN_FORMAT_VERSION',
@@ -981,6 +1033,7 @@ __all__ = [
     'REVIEWERS_KEY',
     'SINGLE_AI_MODE_FILE',
     'SINGLE_AI_MODE_KEY',
+    'USER_CONFIG_PLAN_FORMAL_REVIEW_DIR_MISMATCH',
     'USER_CONFIG_PLAN_REVIEWERS_DIR_MISMATCH',
     'USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH',
     'USER_CONFIG_PLAN_PLACES_DIR_MISMATCH',

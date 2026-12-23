@@ -22,6 +22,10 @@ A file the reader refuses is never replaced.  Before the confirmation the
 route and role values that the plan sets or changes are shown by field name
 and new value, taken from the plan itself.
 
+The last question asks whether a pull request needs a formal review.  Enter
+always answers that it is required; when ``formal-review.json`` exists, the
+value its reader gives now is shown before the question.
+
 No sign-in, credential or token is asked for or written.  A step that needs
 one is shown as a prerequisite for the user to do.
 """
@@ -32,7 +36,7 @@ import json
 import os
 import sys
 
-from . import setup_plan, user_config_plan
+from . import formal_review_setting, setup_plan, user_config_plan
 from .developer_routes import registry_default_model
 
 SETUP_GUIDED_TTY_REQUIRED = 'SETUP_GUIDED_TTY_REQUIRED'
@@ -62,6 +66,15 @@ REMOTE_HOST_PROMPT = 'SSH host for exact-head tests'
 LOCAL_RISK_PROMPT = (
     'Confirm running exact-head tests on this local machine carries risk '
     '(yes/no)')
+FORMAL_REVIEW_NOTE = (
+    'A formal review is a second AI reading a pull request before it is '
+    'merged. While it is required, a Task without one stops at the merge, so '
+    'a user with only one AI may want to answer no. Automatic checks and a '
+    'needed security review are not changed by this answer.')
+FORMAL_REVIEW_PRESENT_NOTE = 'Present value in your settings: {}'
+FORMAL_REVIEW_PROMPT = (
+    'Must every pull request have a formal review? '
+    '(yes = required, no = not_required)')
 CONFIRM_PROMPT = 'Apply this plan? Type yes to apply'
 
 DEFAULT_REPOSITORY = 'example/project'
@@ -70,6 +83,7 @@ DEFAULT_TESTS_LOCATION = 'hosted'
 DEFAULT_REMOTE_HOST = 'build.example'
 DEFAULT_LOCAL_RISK = 'no'
 DEFAULT_CHOOSE_ROUTES = 'no'
+DEFAULT_FORMAL_REVIEW = 'yes'
 DEFAULT_AGY_ROUTE = {
     'default_model': 'gemini-3-pro',
     'default_effort': 'high',
@@ -99,6 +113,7 @@ DEFAULT_ANSWERS = {
     'tests_location': DEFAULT_TESTS_LOCATION,
     'remote_host': DEFAULT_REMOTE_HOST,
     'local_risk_acknowledged': DEFAULT_LOCAL_RISK,
+    'formal_review': formal_review_setting.VALUE_REQUIRED,
 }
 
 class _GuidedStop(Exception):
@@ -149,6 +164,7 @@ def build_input_document(answers):
                 'developer_routes', {'agy': DEFAULT_AGY_ROUTE}).items()
         },
         'single_ai_mode': single_ai_mode,
+        user_config_plan.FORMAL_REVIEW_KEY: merged['formal_review'],
     }
     kept_roles = merged.get('kept_roles', {})
     roles = {role: {'default_model': model}
@@ -422,6 +438,28 @@ def _ask_tests_location(answers, *, stdin, stdout, stderr, build_plan, env,
     raise _GuidedStop(SETUP_GUIDED_ATTEMPTS_EXHAUSTED)
 
 
+def _ask_formal_review(answers, *, stdin, stdout, stderr, build_plan, env,
+                       home):
+    """Ask whether a formal review is needed; Enter means required."""
+    stdout.write(FORMAL_REVIEW_NOTE + '\n')
+    path = formal_review_setting.setting_path(home)
+    if os.path.lexists(path):
+        stdout.write(FORMAL_REVIEW_PRESENT_NOTE.format(
+            formal_review_setting.VALUE_REQUIRED
+            if formal_review_setting.required(path)
+            else formal_review_setting.VALUE_NOT_REQUIRED) + '\n')
+    needed = _ask_yes_no(FORMAL_REVIEW_PROMPT, DEFAULT_FORMAL_REVIEW,
+                         stdin=stdin, stdout=stdout, stderr=stderr)
+    answers['formal_review'] = (
+        formal_review_setting.VALUE_REQUIRED if needed
+        else formal_review_setting.VALUE_NOT_REQUIRED)
+    plan, raw, refusal = _plan_for(
+        answers, build_plan=build_plan, env=env, home=home)
+    if refusal is not None:
+        raise _GuidedStop(refusal)
+    return plan, raw
+
+
 def run_guided_setup(*, env=None, home=None, stdin=None, stdout=None,
                      stderr=None, build_plan=None):
     """Run guided setup at a terminal and return exit status (0 or 1)."""
@@ -467,6 +505,9 @@ def run_guided_setup(*, env=None, home=None, stdin=None, stdout=None,
                 answers, current, stdin=stdin, stdout=stdout, stderr=stderr,
                 build_plan=build_plan, env=env, home=home)
         plan, raw = _ask_tests_location(
+            answers, stdin=stdin, stdout=stdout, stderr=stderr,
+            build_plan=build_plan, env=env, home=home)
+        plan, raw = _ask_formal_review(
             answers, stdin=stdin, stdout=stdout, stderr=stderr,
             build_plan=build_plan, env=env, home=home)
         # Rebuild once from the final validated answers through the same
