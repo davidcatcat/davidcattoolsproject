@@ -185,3 +185,9 @@ Where it differs from sections 1 to 4 above, this section applies.
    - **Tests pinning present refusal:** `UNKNOWN` (test files not in read scope).
    - **Waits for:** Piece 5 and Piece 6.
    - **Sensitive path (`tools/llmtool/sensitive-paths.json`):** `docs/guides/**` is not in `sensitive-paths.json`.
+
+## Correction of the plan, 2026-12-23
+
+Piece 3 of section 6 is corrected: remote checks do not run with the local checks before the push. Local checks still run before the push as now. Remote checks run after the pull request has the exact commit and before the merge, because the user's host takes the commit from the repository on GitHub (`tools/llmtool/llmtool/remote_run_dir.py` · `prepare()`), so it can only have a commit that is already pushed.
+
+`tools/llmtool/llmtool/project_remote_checks.py` · `run_project_remote_checks()` runs each declared `remote` check in declaration order at that exact commit through `tools/llmtool/llmtool/remote_check_runner.py` · `run_remote_check()`, using the host and repository path from `tools/llmtool/llmtool/remote_check_setting.py` · `read_remote_check_setting()`. Their results have a record of their own in `tools/llmtool/llmtool/project_check_store.py` beside the record of the local checks, bound to the project, Task, exact commit and trust digest; the record of the local checks keeps its name, form and meaning. A passing, failed or timed-out check is final for that commit, and the first check that does not pass stops the row. A setting that is missing or refuses, an unreachable host or an unusable answer refuses with the refusing module's fixed code, counts nothing as passed, and may be tried again; no other host, the own machine or GitHub stands in. The merge decision has to read both records, the record of the local checks and the record of the remote checks, before it allows the merge.
