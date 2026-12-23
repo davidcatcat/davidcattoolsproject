@@ -61,6 +61,15 @@ name the sign-in folder, never its content (never a password, token, or key);
 never put credentials in `developer-routes.json` or `config.yaml`. `doctor`
 does not check local AI sign-ins. See [AI program sign-in](./ai-program-sign-in.md).
 
+Claude as Developer needs its own private account folder, named in
+`config.yaml`, and one sign-in by you for that folder. `setup` can write the
+name of the folder, but makes no folder and signs in nowhere. On your own
+machine Claude as Developer runs on macOS only, where llmtool has its write
+protection for it; on Linux the start is refused with
+`BLOCKED_WRITE_ISOLATION`. No real run with Claude as Developer in an
+installed copy is recorded; the [AI program sign-in](./ai-program-sign-in.md)
+page has the steps.
+
 ## What data goes to AI programs you allow
 
 As far as the read files show, text or files given to a command that calls a
@@ -96,8 +105,9 @@ files.
   and install metadata.
 - Per-user configuration: `<home>/.config/llmtool`, or
   `$XDG_CONFIG_HOME/llmtool` when absolute, holding files such as
-  `developer-routes.json`, `worker-dispatch.json`, `config.yaml` (optional,
-  hand-written), `owner-anchors.json`, `registry.json`, and `lifecycle-backups`;
+  `developer-routes.json`, `worker-dispatch.json`, `config.yaml` (optional;
+  `setup` can create it when it is absent and never changes one that is
+  there), `owner-anchors.json`, `registry.json`, and `lifecycle-backups`;
   `llmtool uninstall-report` lists project, consent, acceptance, and Task data
   folders.
 - Task and runtime state: `<home>/.local/state/llmtool` (chat history:
