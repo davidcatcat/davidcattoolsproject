@@ -484,22 +484,61 @@ def _valid_branch(canonical_root, branch):
     return result.returncode == 0
 
 
+def _own_llmtool_import_paths():
+    """Import paths of the llmtool copy holding this script.
+
+    Returns ``(paths, packed)``. In a source checkout the package root beside
+    the script is ``tools/llmtool``. In a packed copy the script lies inside
+    the package itself (``python/llmtool/scripts``), so the package root is
+    the ``python`` folder above it, with the vendored PyYAML folder beside
+    the package when that folder is there.
+    """
+    beside = Path(__file__).resolve().parents[1]
+    if (beside / "llmtool" / "__init__.py").is_file():
+        return [str(beside)], False
+    if beside.name == "llmtool" and (beside / "__init__.py").is_file():
+        root = beside.parent
+        paths = [str(root)]
+        vendor = root / "_vendor"
+        if vendor.is_dir():
+            paths.append(str(vendor))
+        return paths, True
+    return [str(beside)], False
+
+
+def _put_import_paths_first(paths):
+    for path in reversed(paths):
+        while path in sys.path:
+            sys.path.remove(path)
+        sys.path.insert(0, path)
+
+
 def _llmtool_modules(names, code):
     """The merged llmtool modules ``names``, or stop with ``code``.
 
-    An installed llmtool is used first. Otherwise the package beside this
-    script (``tools/llmtool``) is appended to the end of ``sys.path``, so it
-    never shadows an installed module.
+    In a packed copy the llmtool and vendored PyYAML of that copy are put
+    first on ``sys.path`` before loading, so another installed llmtool is
+    never used in their place. In a source checkout an installed llmtool is
+    used first; otherwise the package beside this script (``tools/llmtool``)
+    is appended to the end of ``sys.path``, so it never shadows an installed
+    module.
     """
     import importlib
 
     def load():
         return tuple(importlib.import_module("llmtool." + name) for name in names)
 
+    paths, packed = _own_llmtool_import_paths()
+    if packed:
+        _put_import_paths_first(paths)
+        try:
+            return load()
+        except ImportError:
+            _stop(code)
     try:
         return load()
     except ImportError:
-        package_root = str(Path(__file__).resolve().parents[1])
+        package_root = paths[0]
         if package_root not in sys.path:
             sys.path.append(package_root)
         try:
@@ -698,7 +737,8 @@ def _running_copy_is_installed():
     """
     try:
         dispatch, = _llmtool_modules(("worker_dispatch",), D6_PROJECT_CONTEXT_INVALID)
-        beside = Path(__file__).resolve().parents[1] / "llmtool" / "worker_dispatch.py"
+        paths, _packed = _own_llmtool_import_paths()
+        beside = Path(paths[0]) / "llmtool" / "worker_dispatch.py"
         if os.path.lexists(beside) and not os.path.samefile(beside, dispatch.__file__):
             return False
         return dispatch._installed_layout() is True
@@ -2007,16 +2047,28 @@ def _now():
 def _repair_policy():
     """The llmtool policy loader module (#2281 L7).
 
-    An installed llmtool is used first. Otherwise the package beside this
-    script (``tools/llmtool``) is appended to the end of ``sys.path``, so it
-    never shadows an installed module. If neither is importable the lease
-    length is unknown and the lifecycle refuses POLICY_INVALID.
+    In a packed copy the llmtool and vendored PyYAML of that copy are put
+    first on ``sys.path`` before loading, so another installed llmtool is
+    never used in their place. In a source checkout an installed llmtool is
+    used first; otherwise the package beside this script (``tools/llmtool``)
+    is appended to the end of ``sys.path``, so it never shadows an installed
+    module. If neither is importable the lease length is unknown and the
+    lifecycle refuses POLICY_INVALID.
     """
+    paths, packed = _own_llmtool_import_paths()
+    if packed:
+        _put_import_paths_first(paths)
+        try:
+            from llmtool import repair_policy
+            from llmtool.errors import LLMToolError
+        except ImportError:
+            _stop("POLICY_INVALID")
+        return repair_policy, LLMToolError
     try:
         from llmtool import repair_policy
         from llmtool.errors import LLMToolError
     except ImportError:
-        package_root = str(Path(__file__).resolve().parents[1])
+        package_root = paths[0]
         if package_root not in sys.path:
             sys.path.append(package_root)
         try:

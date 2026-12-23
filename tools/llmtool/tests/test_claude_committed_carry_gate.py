@@ -24,7 +24,7 @@ class CommittedCarryGateTests(unittest.TestCase):
         workers = dict.fromkeys(wd.WORKERS, {'dispatch': 'ALLOWED', 'decided_by': 'Owner',
             'decided_at': '2026-11-12', 'reason': 'test', 'evidence': REF})
         workers['gw-agent'] = {'dispatch': 'PAUSED', 'decided_by': 'PM', 'reason': 'test',
-            'decided_at': '2026-11-12', 'evidence': wd._GW_AGENT_PAUSED_REF}
+            'decided_at': '2026-11-12', 'evidence': REF.replace('/289', '/120')}
         (root / 'p.json').write_text(json.dumps({'schema_version': 1, 'workers': workers}))
         policy = patch.object(wd, '_POLICY_PATH', root / 'p.json')
         policy.start()

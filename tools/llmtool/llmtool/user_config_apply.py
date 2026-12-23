@@ -14,7 +14,9 @@ digest checks as the two base files.
 Writes go through ``project_atomic_write.write_project_file`` (an exclusive
 0600 temporary file in the destination directory, synced and renamed), so
 each target holds either its old bytes or its planned bytes.  A file the plan
-reports as ``keep`` is never touched and no progress file is kept.  The lock
+reports as ``keep`` is never touched and no progress file is kept.  ``config.yaml`` is only ever
+created: it is linked into place, so a file that appeared since the plan makes
+the apply refuse and stays as it is.  The lock
 is ``project_registry_lock.acquire_registry_lock`` on the per-user
 configuration directory; when that directory or one of its parents is
 absent, each is created exclusively as an owner-only (0700) directory first.
@@ -30,6 +32,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import secrets
 import stat
 
 from . import project_atomic_write, project_registry_lock, user_config_places_plan, user_config_plan
@@ -172,11 +175,13 @@ def _check_target(directory, name):
 
     The name is one of the plan's fixed file names, the directory itself is a
     real (non-symlink) directory, the target's parent resolves to it and the
-    target, when present, is a regular non-symlink file.  Nothing is written.
+    target, when present, is a regular non-symlink file.  A present
+    ``config.yaml`` always refuses.  Nothing is written.
     """
     if (name not in user_config_plan.PLANNED_FILES and
             name not in (user_config_plan.SINGLE_AI_MODE_FILE,
-                         user_config_plan.REVIEWERS_FILE) and
+                         user_config_plan.REVIEWERS_FILE,
+                         user_config_plan.CODEX_FILE) and
             not user_config_places_plan.is_planned_file_name(name)):
         raise _refuse()
     base = os.path.realpath(os.fspath(directory))
@@ -191,8 +196,19 @@ def _check_target(directory, name):
         return
     except OSError:
         raise _refuse() from None
-    if not stat.S_ISREG(info.st_mode):
+    if not stat.S_ISREG(info.st_mode) or name == user_config_plan.CODEX_FILE:
+        # A present config.yaml is the user's own and is never replaced.
         raise _refuse()
+
+
+def _create_only(path, raw):
+    """Write ``raw`` to ``path`` atomically; a present ``path`` refuses."""
+    temporary = path.with_name('.config.' + secrets.token_hex(12))
+    project_atomic_write.write_project_file(temporary, raw)
+    try:
+        os.link(temporary, path)
+    finally:
+        os.unlink(temporary)
 
 
 def _write_plan(directory, plan):
@@ -217,8 +233,9 @@ def _write_plan(directory, plan):
             outcome = 'updated'
         else:
             raise _refuse()
-        project_atomic_write.write_project_file(
-            Path(directory) / item.name, item.planned_bytes)
+        write = (_create_only if item.name == user_config_plan.CODEX_FILE
+                 else project_atomic_write.write_project_file)
+        write(Path(directory) / item.name, item.planned_bytes)
         results.append(AppliedFile(item.name, outcome))
     return UserConfigApplyResult(tuple(results), plan.plan_digest)
 

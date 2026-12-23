@@ -89,7 +89,8 @@ def _write_allowed_policy(path):
                 'dispatch': 'PAUSED', 'decided_by': 'PM',
                 'decided_at': '2026-12-03',
                 'reason': 'Synthetic test policy.',
-                'evidence': worker_dispatch._GW_AGENT_PAUSED_REF,
+                'evidence': worker_dispatch._gw_agent_refs(
+                    _TEST_REPOSITORY['slug'])[0],
             }
         else:
             workers[worker] = {

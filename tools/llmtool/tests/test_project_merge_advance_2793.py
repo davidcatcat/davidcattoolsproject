@@ -24,7 +24,9 @@ class ProjectMergeAdvanceTests(base._Base):
         self.enterContext(self.stand_ins())
         self.review = self.enterContext(mock.patch.object(
             formal_review_setting, 'required', return_value=False))
-        self.api = self.enterContext(mock.patch.object(project_publish, '_gh_json'))
+        # GitHub answers that the pull request is open unless a test says otherwise.
+        self.api = self.enterContext(mock.patch.object(
+            project_publish, '_gh_json', return_value=self.pull(self.fx.start)))
         for name in ('_fast_forward_after_merge', '_record_own_merge_event',
                      '_ended_task_worktrees', '_lineage_after_merge'):
             self.enterContext(mock.patch.object(task_advance, name,
@@ -49,15 +51,25 @@ class ProjectMergeAdvanceTests(base._Base):
         self.assert_nothing_unprotected()
         return result
 
-    def pull(self, head):
+    def pull(self, sha, **changes):
         repo = {'full_name': base.SLUG}
-        return 0, {'number': 17, 'state': 'open', 'merged': False,
-                   'head': {'repo': repo, 'ref': 'task', 'sha': head},
-                   'base': {'repo': repo, 'ref': 'main'}}
+        return 0, dict({'number': 17, 'state': 'open', 'merged': False,
+                        'head': {'repo': repo, 'ref': 'task', 'sha': sha},
+                        'base': {'repo': repo, 'ref': 'main'}}, **changes)
+
+    def merged_pull(self, sha=None, **changes):
+        return self.pull(sha or self.fx.start, **dict(
+            dict(state='closed', merged=True, merge_commit_sha=self.fx.main_head), **changes))
+
+    def assert_only_read(self):
+        """GitHub was asked for the pull request and for nothing else."""
+        self.assertTrue(self.api.call_args_list)
+        self.assertEqual(set(map(str, self.api.call_args_list)), {str(mock.call(
+            ['api', f'repos/{base.SLUG}/pulls/17', '--method', 'GET']))})
 
     def test_exact_head_merge_and_terminal_replay(self):
         self.passed()
-        self.api.side_effect = [self.pull(self.fx.start),
+        self.api.side_effect = [self.pull(self.fx.start), self.pull(self.fx.start),
                                 (0, {'merged': True, 'sha': self.fx.main_head})]
         result = self.run_step()
         self.assertEqual(result['codes'], [])
@@ -65,6 +77,7 @@ class ProjectMergeAdvanceTests(base._Base):
                                             'merge_sha': self.fx.main_head})
         path = f'repos/{base.SLUG}/pulls/17'
         self.assertEqual(self.api.call_args_list, [
+            mock.call(['api', path, '--method', 'GET']),
             mock.call(['api', path, '--method', 'GET']),
             mock.call(['api', path + '/merge', '--method', 'PUT',
                        '-f', 'merge_method=squash', '-f', 'sha=' + self.fx.start])])
@@ -75,14 +88,14 @@ class ProjectMergeAdvanceTests(base._Base):
         with mock.patch.object(task_advance, '_load_project') as load:
             self.assertEqual(self.run_step()['codes'], ['PROJECT_MERGE_DONE'])
             load.assert_not_called()
-        self.assertEqual(self.api.call_count, 2)
+        self.assertEqual(self.api.call_count, 3)
         self.review.assert_called_once()
 
-    def test_invalid_record_stops_before_worktree_or_api(self):
+    def test_invalid_record_stops_before_worktree_or_merge(self):
         with mock.patch.object(task_advance, '_d6_snapshot') as snapshot:
             self.assertEqual(self.run_step()['codes'], ['PROJECT_MERGE_RECORD_INVALID'])
             snapshot.assert_not_called()
-        self.api.assert_not_called()
+        self.assert_only_read()
         self.assertEqual(self.states, [])
 
     def formal(self, head=None, word='PASS'):
@@ -119,7 +132,7 @@ class ProjectMergeAdvanceTests(base._Base):
             dispatch.assert_called_once()
             self.assertEqual(dispatch.call_args.kwargs['version'], 2)
             self.assertEqual(dispatch.call_args.kwargs['pr_number'], 17)
-        self.api.assert_not_called()
+        self.assert_only_read()
         self.assertEqual(self.states, [])
 
     def test_first_dispatch_and_permission_refusal(self):
@@ -133,12 +146,12 @@ class ProjectMergeAdvanceTests(base._Base):
             self.assertEqual(self.run_step()['step'], 'DISPATCH_REVIEW')
             dispatch.assert_called_once()
             self.assertEqual(dispatch.call_args.kwargs['version'], 1)
-        self.api.assert_not_called()
+        self.assert_only_read()
 
     def test_fail_stops_without_merge(self):
         self.formal(self.fx.start, 'FAIL')
         self.assertEqual(self.run_step()['codes'], ['PROJECT_FORMAL_REVIEW_FAILED'])
-        self.api.assert_not_called()
+        self.assert_only_read()
         self.assertEqual(self.states, [])
 
     @contextlib.contextmanager
@@ -159,7 +172,7 @@ class ProjectMergeAdvanceTests(base._Base):
         self.assertEqual(first['message'], (
             'This project has no checks, so llmtool does not merge pull request #17. '
             'You can merge it on GitHub.'))
-        self.api.assert_not_called()
+        self.assert_only_read()
         self.assertEqual(self.states, [])
         self.assertNotIn('merge_attempt', self.record)
         return first
@@ -184,7 +197,7 @@ class ProjectMergeAdvanceTests(base._Base):
 
     def test_posted_formal_pass_merges_published_head(self):
         text = self.formal(self.fx.start)
-        self.api.side_effect = [self.pull(self.fx.start),
+        self.api.side_effect = [self.pull(self.fx.start), self.pull(self.fx.start),
                                 (0, {'merged': True, 'sha': self.fx.main_head})]
         with self.posted(text):
             self.assertEqual(self.run_step()['step'], 'PROJECT_MERGED')
@@ -196,13 +209,105 @@ class ProjectMergeAdvanceTests(base._Base):
         changed = mock.Mock(trust_digest='c' * 64)
         with mock.patch.object(task_advance, '_load_project', side_effect=[self.project, changed]):
             self.assertEqual(self.run_step()['codes'], ['PROJECT_MERGE_TRUST_CHANGED'])
-        self.api.assert_not_called()
+        self.assert_only_read()
         self.assertEqual(self.states, [])
 
     def test_merge_refusal_stops_without_success_record(self):
         self.passed()
-        self.api.side_effect = [self.pull(self.fx.main_head)]
+        self.api.side_effect = [self.pull(self.fx.main_head)] * 2
         self.assertEqual(self.run_step()['codes'], ['PROJECT_MERGE_HEAD_MOVED'])
-        self.assertEqual(self.api.call_count, 1)
+        self.assert_only_read()
         self.assertEqual(self.states, ['CLAIMED', 'UNKNOWN'])
         self.assertNotIn('publish_operations', self.record)
+
+    def no_checks(self):
+        self.project.declared_checks = task_advance._declared_checks({'checks': []})
+
+    def assert_found(self, result):
+        """The merge is recorded as found, and the next advance is finished."""
+        self.assertEqual((result['step'], result['codes'], result['next']),
+                         ('PROJECT_MERGE_FOUND', [], 'PROJECT_MERGE_DONE'))
+        self.assertEqual(result['result'], {
+            'pr': 17, 'head': self.fx.start, 'merge_sha': self.fx.main_head,
+            'merge_found_on_github': True})
+        self.assertEqual(result['message'], (
+            'Pull request #17 is already merged on GitHub. This command found the merge '
+            'and did not make it. It confirms no check and no review.'))
+        self.assertEqual(self.record['merge_attempt']['state'], 'MERGED')
+        operation, = self.record['publish_operations']
+        self.assertEqual((operation['outcome'], operation['expected_head'],
+                          operation['observed_head']),
+                         ('PROJECT_MERGE_FOUND', self.fx.start, self.fx.main_head))
+        self.assert_only_read()
+        calls = self.api.call_count
+        self.assertEqual(self.run_step()['codes'], ['PROJECT_MERGE_DONE'])
+        self.assertEqual(self.api.call_count, calls)
+
+    def test_merge_by_hand_without_checks_finishes_with_read_permission_only(self):
+        self.no_checks()
+        self.project.permissions = dict.fromkeys(self.project.permissions, False)
+        self.assert_not_tested_refusal()
+        self.api.return_value = self.merged_pull()
+        planned = task_advance.plan_advance(task_id=base.TASK_ID, store=self.store_double)
+        self.assertEqual((planned['step'], planned['codes']), ('PROJECT_MERGE_FOUND', []))
+        self.assertEqual(self.states, [])
+        self.assert_found(self.run_step())
+        self.assertEqual(self.states, ['CLAIMED', 'MERGED'])
+
+    def test_lost_record_of_a_merge_is_completed(self):
+        for state, writes in (('UNKNOWN', ['CLAIMED', 'MERGED']), ('CLAIMED', ['MERGED'])):
+            with self.subTest(state=state):
+                self.states.clear()
+                self.record.pop('publish_operations', None)
+                self.record['merge_attempt'] = dict(
+                    pr=17, head_sha=self.fx.start, state=state,
+                    claimed_at='2026-12-19T00:00:00.000000+00:00')
+                self.api.return_value = self.merged_pull()
+                self.assert_found(self.run_step())
+                self.assertEqual(self.states, writes)
+
+    def test_open_pull_request_with_a_claim_keeps_its_refusal(self):
+        self.record['merge_attempt'] = dict(
+            pr=17, head_sha=self.fx.start, state='CLAIMED',
+            claimed_at='2026-12-19T00:00:00.000000+00:00')
+        self.assertEqual(self.run_step()['codes'], ['MERGE_ALREADY_CLAIMED'])
+        self.assertEqual(self.states, [])
+
+    def test_no_other_answer_finishes_the_task(self):
+        self.no_checks()
+        repo, other = {'full_name': base.SLUG}, {'full_name': 'example-org/other-repo'}
+        start = self.fx.start
+        cases = (
+            (self.merged_pull(self.fx.main_head), 'PROJECT_FOUND_MERGE_HEAD_MISMATCH'),
+            (self.merged_pull(base=dict(repo=repo, ref='release')),
+             'PROJECT_TARGET_BRANCH_MISMATCH'),
+            (self.merged_pull(base=dict(repo=other, ref='main')),
+             'PROJECT_MERGE_PULL_REQUEST_REFUSED'),
+            (self.merged_pull(head=dict(repo=other, ref='task', sha=start)),
+             'PROJECT_MERGE_PULL_REQUEST_REFUSED'),
+            (self.merged_pull(head=dict(repo=repo, ref='other', sha=start)),
+             'PROJECT_MERGE_PULL_REQUEST_REFUSED'),
+            (self.merged_pull(merge_commit_sha=None), 'PROJECT_FOUND_MERGE_COMMIT_INVALID'),
+            (self.merged_pull(merged=False), 'PROJECT_PULL_REQUEST_CLOSED'),
+            (self.merged_pull(number=18), 'PROJECT_PULL_REQUEST_UNREADABLE'),
+            (self.merged_pull(state='open'), 'PROJECT_PULL_REQUEST_UNREADABLE'),
+            ((1, None), 'PROJECT_PULL_REQUEST_UNREADABLE'),
+        )
+        for answer, code in cases:
+            with self.subTest(code=code, answer=answer):
+                self.api.return_value = answer
+                self.assertEqual(self.run_step()['codes'], [code])
+                planned = task_advance.plan_advance(task_id=base.TASK_ID,
+                                                    store=self.store_double)
+                self.assertEqual(planned['codes'], [code])
+        self.assert_only_read()
+        self.assertEqual(self.states, [])
+        self.assertNotIn('merge_attempt', self.record)
+        self.assertNotIn('publish_operations', self.record)
+
+    def test_found_merge_rereads_the_registration(self):
+        self.api.return_value = self.merged_pull()
+        changed = mock.Mock(trust_digest='c' * 64)
+        with mock.patch.object(task_advance, '_load_project', side_effect=[self.project, changed]):
+            self.assertEqual(self.run_step()['codes'], ['PROJECT_MERGE_TRUST_CHANGED'])
+        self.assertEqual(self.states, [])

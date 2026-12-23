@@ -453,6 +453,31 @@ class MergeTests(_Base):
                 self.assertIn(f'sha={self.fx.head}', calls[1]['argv'])
                 self.assert_private_calls(calls)
 
+    def test_read_for_a_found_merge_is_one_get(self):
+        closed = {'state': 'closed', 'merge_commit_sha': self.fx.main_head}
+        cases = (
+            (self.pull(), None),
+            (self.pull(merged=True, **closed),
+             publish.ProjectMerge(PR_NUMBER, self.fx.head, self.fx.main_head)),
+            (self.pull(**closed), 'PROJECT_PULL_REQUEST_CLOSED'),
+            (('not json', 0), 'PROJECT_PULL_REQUEST_UNREADABLE'),
+            (subprocess.TimeoutExpired('gh', 30), 'PROJECT_PULL_REQUEST_UNREADABLE'),
+        )
+        for answer, expected in cases:
+            with self.subTest(expected=expected), self.gh([answer]) as calls:
+                try:
+                    result = publish.read_merged_pull_request(SLUG, PR_NUMBER)
+                    if result is not None:
+                        result = publish.require_found_merge(
+                            self.fx.target(), result, number=PR_NUMBER,
+                            target_branch='main', head=self.fx.head)
+                except runner.ProjectGitError as error:
+                    result = error.code
+                self.assertEqual(result, expected)
+                self.assertEqual([call['argv'][1:] for call in calls], [
+                    ['api', f'repos/{SLUG}/pulls/{PR_NUMBER}', '--method', 'GET']])
+                self.assert_private_calls(calls)
+
     def test_only_advance_calls_merge(self):
         package = Path(publish.__file__).resolve().parent
         callers = [path.name for path in sorted(package.rglob('*.py'))

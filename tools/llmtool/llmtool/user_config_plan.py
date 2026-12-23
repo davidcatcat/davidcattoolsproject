@@ -31,6 +31,9 @@ directory the setting reader uses), or the plan refuses with
 * ``single-ai-mode.json``, only when ``single_ai_mode`` is present in the
   input: the exact JSON object holding that boolean.  Existing bytes equal
   to the planned bytes are kept; any other present file is replaced.
+* ``config.yaml``, only when ``codex_developer`` is present in the input and
+  the file is absent: the profile of the Codex Developer
+  (``user_config_codex_plan``).  A present file is never changed.
 
 Existing files are judged by their real loaders, never by a copy of their
 rules here:
@@ -53,8 +56,9 @@ rules here:
 Every planned file is checked by the same loader before a plan is returned:
 the planned policy by ``_parse_policy`` and the planned routes override by
 ``load_route_config``.  The loader reads a path, so the bytes are passed to it
-through an in-memory pipe; no file is written for the check.  The pipe does
-not apply the per-user readers' size caps, so planned bytes are also held to
+through an in-memory pipe; no file is written for the check (only the
+reader of ``config.yaml`` needs a regular file and gets an unnamed temporary
+one).  The pipe does not apply the per-user readers' size caps, so planned bytes are also held to
 those readers' own bounds: ``worker_dispatch.MAX_POLICY_BYTES`` for the
 policy and ``resource_locator.MAX_RESOURCE_BYTES`` (``USER_OVERRIDE_INVALID``)
 for the routes override.
@@ -82,7 +86,7 @@ from types import MappingProxyType
 from typing import Mapping, NamedTuple
 
 from . import config_override, policy_template, resource_locator, reviewer_setting, worker_dispatch
-from . import user_config_places_plan
+from . import user_config_codex_plan, user_config_places_plan
 from .config_override import (
     INVALID_ENV_CODE,
     USER_OVERRIDE_INVALID_CODE,
@@ -110,6 +114,8 @@ PLACES_KEY = user_config_places_plan.PLACES_KEY
 DEPLOYMENT_KEY = user_config_places_plan.DEPLOYMENT_KEY
 PLACES_FILE = user_config_places_plan.PLACES_FILE
 DEPLOYMENT_FILE = user_config_places_plan.DEPLOYMENT_FILE
+CODEX_KEY = user_config_codex_plan.CODEX_KEY
+CODEX_FILE = user_config_codex_plan.CODEX_FILE
 PLANNED_FILES = (POLICY_FILE, ROUTES_FILE)
 
 #: Environment variable name reported when XDG_CONFIG_HOME is not set (the
@@ -144,6 +150,8 @@ USER_CONFIG_PLAN_EXTRA_DIR_MISMATCH = (
     user_config_places_plan.USER_CONFIG_PLAN_EXTRA_DIR_MISMATCH)
 USER_CONFIG_PLAN_LOCAL_SETTINGS_DIR_MISMATCH = (
     user_config_places_plan.USER_CONFIG_PLAN_LOCAL_SETTINGS_DIR_MISMATCH)
+USER_CONFIG_PLAN_CODEX_ENTRY_BY_HAND = (
+    user_config_codex_plan.CODEX_ENTRY_BY_HAND_CODE)
 
 OWN_CODES = frozenset((
     USER_CONFIG_PLAN_FAILED,
@@ -156,6 +164,7 @@ OWN_CODES = frozenset((
     USER_CONFIG_PLAN_SINGLE_AI_MODE_DIR_MISMATCH,
     USER_CONFIG_PLAN_REVIEWERS_DIR_MISMATCH,
     USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH,
+    USER_CONFIG_PLAN_CODEX_ENTRY_BY_HAND,
 ))
 
 # Codes of the readers and loaders this module calls.
@@ -186,10 +195,13 @@ _FEED_JOIN_SECONDS = 10
 
 
 class UserConfigPlanError(ValueError):
-    """A plan refusal carrying one fixed ``code`` and no value or path."""
+    """A plan refusal carrying one fixed ``code`` and no value or path.
 
-    def __init__(self, code):
-        super().__init__(code)
+    ``text`` is an optional fixed sentence in general words.
+    """
+
+    def __init__(self, code, text=None):
+        super().__init__(code if text is None else code + ': ' + text)
         self.code = code
 
 
@@ -293,6 +305,13 @@ INPUT_DECLARATION = _object({
     }),
     'roles': _object(ROLE_MODELS_DECLARATION, required=False),
 })
+
+#: The optional Codex Developer section, checked beside the base declaration
+#: like the other optional sections.
+CODEX_DECLARATION = _object({
+    'model': Field(STRING),
+    'effort': Field(STRING),
+}, required=False)
 
 
 def _input_invalid():
@@ -433,6 +452,8 @@ def _check_document(document):
                 raise _input_invalid()
         elif name == REVIEWERS_KEY:
             _check_reviewers_input(value)
+        elif name == CODEX_KEY:
+            _check_value(value, CODEX_DECLARATION)
         elif name in (PLACES_KEY, DEPLOYMENT_KEY):
             continue
         else:
@@ -912,6 +933,9 @@ def _build_plan(input_bytes, document, env, home):
         files.append(_plan_reviewers(directory, document[REVIEWERS_KEY]))
     if has_places or has_deployment:
         files.extend(user_config_places_plan.plan_extra_files(directory, document))
+    if CODEX_KEY in document:
+        files.append(user_config_codex_plan.plan_codex_file(
+            directory, document[CODEX_KEY]))
     files = tuple(files)
     digest = _plan_digest(
         COMMAND, PLAN_FORMAT_VERSION, _sha256(input_bytes),
@@ -962,6 +986,8 @@ def build_user_config_plan(input_bytes, *, env, home):
 
 
 __all__ = [
+    'CODEX_FILE',
+    'CODEX_KEY',
     'COMMAND',
     'GW_AGENT_PROFILE_DECLARATION',
     'INPUT_DECLARATION',
@@ -981,6 +1007,7 @@ __all__ = [
     'REVIEWERS_KEY',
     'SINGLE_AI_MODE_FILE',
     'SINGLE_AI_MODE_KEY',
+    'USER_CONFIG_PLAN_CODEX_ENTRY_BY_HAND',
     'USER_CONFIG_PLAN_REVIEWERS_DIR_MISMATCH',
     'USER_CONFIG_PLAN_PLACES_DEPLOYMENT_DIR_MISMATCH',
     'USER_CONFIG_PLAN_PLACES_DIR_MISMATCH',
