@@ -30,13 +30,13 @@ EXPECTED_CHECK_RUNS_ON = (
     "'macos-15' || 'macos-15-intel' }}"
 )
 EXPECTED_CHECK_IF = (
-    "always() && "
+    "${{ !cancelled() && "
     "vars.HOSTED_CI_ENABLED == 'true' && "
     "(github.event_name != 'pull_request' || "
     "contains(github.event.pull_request.labels.*.name, 'mac-ci')) && "
     "(github.event.action != 'labeled' || "
     "github.event.label.name == 'mac-ci' || "
-    "github.event.label.name == 'mac-ci-intel')"
+    "github.event.label.name == 'mac-ci-intel') }}"
 )
 
 

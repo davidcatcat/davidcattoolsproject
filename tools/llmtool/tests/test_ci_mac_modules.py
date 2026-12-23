@@ -999,8 +999,11 @@ class CanonicalStepStructureTests(unittest.TestCase):
         check_job = jobs.get("check", {})
         self.assertIn("if", select_job)
         check_if = check_job.get("if", "")
-        self.assertTrue(check_if.startswith("always() && "))
-        self.assertEqual(select_job.get("if"), check_if.removeprefix("always() && "))
+        # A cancelled run frees its place in the queue; a failed one still reports.
+        self.assertTrue(check_if.startswith("${{ !cancelled() && "))
+        self.assertTrue(check_if.endswith(" }}"))
+        self.assertEqual(select_job.get("if"),
+                         check_if.removeprefix("${{ !cancelled() && ").removesuffix(" }}"))
         self.assertEqual(shards_job.get("needs"), "select")
         needs = check_job.get("needs")
         if isinstance(needs, list):
