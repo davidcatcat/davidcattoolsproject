@@ -12,9 +12,11 @@ Checked against the code of this Task's source:
   - `TRUST_MISSING` (when `<home>/.config/llmtool/trust.json` is absent) or `TRUST_CANONICAL_ROOT_INVALID` (when `llmtool`'s own checkout is absent); or
   - `CLAUDE_SKILL_PIN_FAILED`, `OPENCODE_SKILL_PIN_FAILED`, or `AGY_SKILL_PIN_FAILED` if `read_card_main_sha()` fails.
 - **Formal review rules also require `llmtool`'s own checkout when formal review is on.** `review_dispatch.py` `_review_rules()` refuses with `REVIEW_RULES_MAIN_UNREADABLE`, `REVIEW_RULES_CARD_MISSING`, `REVIEW_RULES_NOT_UTF8`, or `REVIEW_RULES_TOO_LARGE` when `llmtool`'s own checkout or `main` commit cannot be read (other internal `review_dispatch.py` behaviour is `UNKNOWN`).
-- **No real run of these steps with an installed copy is recorded yet.**
+- **Creating the worktree (step 6) is refused in an installed copy with `TRUST_MISSING`.** The packed script `d6_worktree_lifecycle.py` does not find the modules of its own package; the repair is in work.
+- **Publishing (step 8) is refused in an installed copy with `PUBLISH_RESULT_RECORD_FAILED`.** The recording of the result in `task_advance.py` looks for the same script in the place of a checkout; this was read in the code and not run, and the repair is in work.
+- **No real run of these steps with an installed copy is recorded yet;** a walk with stand-in programs on a Linux host on 2026-12-23 went from the installation to the recorded Task (step 4) and stopped at the worktree (step 6).
 
-*(Remove this section once role cards, their delivery record, and review rules no longer require `llmtool`'s own checkout.)*
+*(Remove this section once all the points in it are repaired.)*
 
 ---
 
@@ -111,6 +113,7 @@ Replace `<developer-route>` with the Worker ID for the route (for example `claud
 - `D6_BASE_UNAVAILABLE` (with hint `the main branch of the project has to be fetched first`) — run step 5 again and pass the fetched `<main-commit>`.
 - `PROJECT_WORKTREE_TIMEOUT` or `PROJECT_WORKTREE_FAILED` — check `llmtool doctor` and `llmtool project list`.
 - `LLMTOOL_ARTIFACT_*` — the installed `llmtool` package failed verification; reinstall the package (see [Section 10](./a13-project-refusals.md#10-a-changed-or-incomplete-installation)).
+- `TRUST_MISSING` — the current stop of an installed copy, described in [What does not work yet in an installed copy](#what-does-not-work-yet-in-an-installed-copy).
 
 ## 7. Start the Developer from inside the new worktree
 
