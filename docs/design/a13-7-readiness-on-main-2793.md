@@ -642,6 +642,13 @@ Source: `main` after pull request 4995, merge `cced47ef`.
 - **Security question at the merge of a user's project:** pull request 4985,
   merge `c613f7e1`.
 - **Account folder in setup:** pull request 4989, merge `de7f43f6`.
+- **Guided setup for the Claude account folder:** pull request 5002.
+- **First publish when `main` moved during the Task:** pull request 5004.
+- **Pull request conflicting with `main`:** pull request 5013 (stops with
+  `PROJECT_PULL_REQUEST_CONFLICT`).
+- **Claude Developer account folder in `doctor`:** pull request 5016 (`doctor.py`
+  `collect_doctor_components()` and `_check_claude_developer_account()` report it
+  as the optional component `claude_developer_account`).
 
 **State and what remains for R1:**
 
@@ -663,12 +670,22 @@ or Claude as Developer on macOS. This is no real run, and R1 stays the first
 one (see [the installed-copy check guide](../guides/a13-installed-copy-check.md)
 for the walk itself).
 
-What a person must provide for R1 remains as listed in point 2 of
-`Still missing for R1` in [Stops now, 2026-12-23](#stops-now-2026-12-23) (a
-clean supported machine, a different user home, an authorized external
-repository with GitHub sign-in, and the user's `claude` CLI and account), and
-Claude as Developer on the user's own machine needs macOS
-(`write_boundary.py` `for_platform()`).
+A second walk with an installed copy ran on 2026-12-23, on macOS on an Intel
+Mac, in a separate ordinary account without llmtool files, with
+`installed_copy_walk.py` and the options `--route claude` and `--until-push`
+and with the PyYAML archive. Done were build, the bundled PyYAML,
+installation, setup, allowing the Worker, registration, consent, the recorded
+Task, the worktree, the start of Claude as Developer under llmtool's write
+protection, and the commit with its record; then came the wanted stop
+`PROJECT_PERMISSION_DENIED`. The AI, the session of the PM and GitHub were
+stand-ins, no real Claude and no sign-in took part, and push, pull request,
+review, merge and a local check of the project are still not shown. This is
+also no real run, and R1 stays the first one.
+
+What a person must still provide for R1 is the external repository, and the
+sign-ins of `claude` and of GitHub in that account; the machine and the account
+are there (and Claude as Developer on the user's own machine needs macOS,
+`write_boundary.py` `for_platform()`).
 
 One limit remains for R1: the repair after a failed security review in a user's
 own project is merged now (pull request 4995, merge `cced47ef`; llmtool starts
@@ -693,7 +710,9 @@ stops with `PROJECT_REPAIR_CHAIN_UNSUPPORTED`.
   rest of point 2 stays.
 - Writing `remote-checks.json` from the `remote_checks` section of the setup
   input file (`user_config_places_plan.py` `plan_extra_files`) is merged by
-  pull request 5001, merge `eef3678b` (`doctor` still does not report on it).
+  pull request 5001, merge `eef3678b`, and pull request 5003 added the optional
+  component `remote_checks` to `doctor` (`doctor.py`
+  `collect_doctor_components()`).
 - **Points 3 to 5** stay.
 
 Where it differs from the text above, this section applies.
