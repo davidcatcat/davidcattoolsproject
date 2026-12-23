@@ -32,7 +32,7 @@ Example:
 }
 ```
 
-Without the file, or with any other content, the formal review is required. A security review that is needed stays needed with either value.
+Without the file, or with any other content, the formal review is required. A security review that is needed stays needed with either value. Setup can write this file when the user answers its question on the formal review in the guided form, or gives `formal_review` in the input for the user settings.
 
 ## single-ai-mode.json: a Reviewer of the same AI family as the author
 
@@ -75,7 +75,7 @@ Example:
 }
 ```
 
-The reader `read_remote_check_setting` in `remote_check_setting.py` reads the file afresh on each call. It asks for a regular file owned by you with mode `0600`, refuses a symbolic link, refuses a file that changes between opening and reading, and limits its size. A mistake in any entry refuses the whole file with a fixed code. Without the file, or with no entry for the named project, the setting is not set: there is no default host or path, and it is not permission to run the check elsewhere. On `main`, llmtool reads this file and does not run remote checks of a project yet.
+The reader `read_remote_check_setting` in `remote_check_setting.py` reads the file afresh on each call. It asks for a regular file owned by you with mode `0600`, refuses a symbolic link, refuses a file that changes between opening and reading, and limits its size. A mistake in any entry refuses the whole file with a fixed code. Without the file, or with no entry for the named project, the setting is not set: there is no default host or path, and it is not permission to run the check elsewhere. Local checks run before the push, as before. The step `llmtool task advance` with the Task's id runs the remote checks a project declares in the merge step: after the pull request has the recorded commit, and before a review and the merge. Before that it makes sure the pull request is open and is at exactly the recorded commit. When the setting is not set, the host cannot be reached, or a check fails or runs out of time, the step stops with a fixed code and the name of the check, and nothing is merged. After a refusal the next `task advance` may try again; a failed check stays failed for that commit. The host does not shield itself from a check: the check runs with everything the login user may read and write there. Automatic tests show this; no real run on a user's host is recorded.
 
 ## worker-dispatch.json: which Workers may run
 
