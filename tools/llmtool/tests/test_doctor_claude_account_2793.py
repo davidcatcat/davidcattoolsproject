@@ -5,6 +5,7 @@ environment, shows no folder or account name, starts no program and writes
 nothing. A failure is optional and does not stop the report.
 """
 
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -14,7 +15,7 @@ from unittest import mock
 
 import yaml
 
-from llmtool import doctor, worker_dispatch
+from llmtool import doctor, role_config, worker_dispatch
 
 
 class DoctorClaudeDeveloperAccountTests(unittest.TestCase):
@@ -39,6 +40,16 @@ class DoctorClaudeDeveloperAccountTests(unittest.TestCase):
             'XDG_STATE_HOME': str(self.home / '.local/state'),
         }
         self.scope = doctor._Scope(str(self.home), self.environ)
+        environment = mock.patch.dict(os.environ, self.environ, clear=True)
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def process_env(self, environ, *, same_config):
+        values = dict(environ)
+        if not same_config:
+            values['XDG_CONFIG_HOME'] = str(self.base / 'process-config')
+            values['XDG_STATE_HOME'] = str(self.base / 'process-state')
+        return mock.patch.dict(os.environ, values, clear=True)
 
     def write_user_config(self, document, home=None):
         config_dir = ((self.home if home is None else home) / '.config/llmtool')
@@ -177,22 +188,104 @@ class DoctorClaudeDeveloperAccountTests(unittest.TestCase):
 
     def test_unexpected_error_is_one_fixed_fail_and_report_continues(self):
         self.write_user_config(self.account_document())
-        with self.allowed(), \
-                mock.patch('llmtool.role_config.resolve_role',
-                           side_effect=RuntimeError('synthetic failure ' + str(self.base))):
-            result = doctor._check_claude_developer_account(self.scope)
-            components = doctor.collect_doctor_components(scope=self.scope)
-        self.assertEqual((result['name'], result['code'], result['status']),
-                         ('claude_developer_account',
-                          'CLAUDE_DEVELOPER_ACCOUNT_CHECK_FAILED', 'FAIL'))
-        self.assertEqual(result['requiredness'], 'optional')
-        self.assertTrue(result['remediation'].strip())
-        self.assert_no_private_values(result, 'synthetic failure')
-        found = [item for item in components
-                 if item['name'] == 'claude_developer_account']
-        self.assertEqual(len(found), 1)
-        self.assertEqual(found[0]['code'], 'CLAUDE_DEVELOPER_ACCOUNT_CHECK_FAILED')
-        self.assertGreater(len(components), 1)
+        failure = 'synthetic failure ' + str(self.base)
+        for way in ('resolve_role', 'scoped_file'):
+            with self.subTest(way=way):
+                first_way = way == 'resolve_role'
+                validate = (
+                    nullcontext() if first_way else
+                    mock.patch('llmtool.role_config.validate_role_config',
+                               side_effect=RuntimeError(failure)))
+                with self.process_env(self.environ, same_config=first_way), \
+                        self.allowed(), \
+                        mock.patch('llmtool.role_config.resolve_role',
+                                   side_effect=RuntimeError(failure)
+                                   ) as resolve_role_mock, \
+                        validate:
+                    result = doctor._check_claude_developer_account(self.scope)
+                    components = doctor.collect_doctor_components(scope=self.scope)
+                    self.assertEqual(resolve_role_mock.called, first_way)
+                self.assertEqual((result['name'], result['code'], result['status']),
+                                 ('claude_developer_account',
+                                  'CLAUDE_DEVELOPER_ACCOUNT_CHECK_FAILED', 'FAIL'))
+                self.assertEqual(result['requiredness'], 'optional')
+                self.assertTrue(result['remediation'].strip())
+                self.assert_no_private_values(result, 'synthetic failure')
+                found = [item for item in components
+                         if item['name'] == 'claude_developer_account']
+                self.assertEqual(len(found), 1)
+                self.assertEqual(found[0]['code'],
+                                 'CLAUDE_DEVELOPER_ACCOUNT_CHECK_FAILED')
+                self.assertGreater(len(components), 1)
+
+    def test_both_ways_agree_on_the_same_files_and_environment(self):
+        missing = self.base / 'absent-folder'
+        second = self.base / 'second-private-folder'
+        second.mkdir(mode=0o700)
+        second.chmod(0o700)
+
+        def two_accounts():
+            document = self.base_document()
+            document['accounts'] = {
+                self.account_name: {
+                    'kind': 'claude', 'config_dir': str(self.folder)},
+                'second-account': {
+                    'kind': 'claude', 'config_dir': str(second)},
+            }
+            document['roles'] = {
+                'claude-developer': {'account': self.account_name},
+            }
+            return document
+
+        unknown_in_file = self.base_document()
+        unknown_in_file['roles'] = {
+            'claude-developer': {'account': 'absent-account'},
+        }
+        cases = [
+            ('private folder', self.account_document(), {}, 0o700,
+             'CLAUDE_DEVELOPER_ACCOUNT_OK', 'PASS'),
+            ('no account', self.base_document(), {}, 0o700,
+             'CLAUDE_DEVELOPER_ACCOUNT_UNCONFIGURED', 'FAIL'),
+            ('missing folder', self.account_document(missing), {}, 0o700,
+             'CLAUDE_DEVELOPER_ACCOUNT_UNCONFIGURED', 'FAIL'),
+            ('non-private folder', self.account_document(), {}, 0o770,
+             'CLAUDE_DEVELOPER_ACCOUNT_UNCONFIGURED', 'FAIL'),
+            ('unknown account in file', unknown_in_file, {}, 0o700,
+             'ROLE_CONFIG_INVALID', 'FAIL'),
+            ('unknown account override', self.account_document(), {
+                'LLMTOOL_ROLE_CLAUDE_DEVELOPER_ACCOUNT': 'absent-account',
+            }, 0o700, 'ROLE_CONFIG_OVERRIDE_INVALID', 'FAIL'),
+            ('provider and account override conflict', self.account_document(), {
+                'LLMTOOL_ROLE_CLAUDE_DEVELOPER_PROVIDER': 'codex',
+            }, 0o700, 'ROLE_CONFIG_OVERRIDE_INVALID', 'FAIL'),
+            ('good account override', two_accounts(), {
+                'LLMTOOL_ROLE_CLAUDE_DEVELOPER_ACCOUNT': 'second-account',
+            }, 0o700, 'CLAUDE_DEVELOPER_ACCOUNT_OK', 'PASS'),
+        ]
+        for label, document, env_updates, mode, code, status in cases:
+            with self.subTest(case=label):
+                self.write_user_config(document)
+                self.folder.chmod(mode)
+                environ = dict(self.environ, **env_updates)
+                scope = doctor._Scope(str(self.home), environ)
+                try:
+                    with self.allowed():
+                        with self.process_env(environ, same_config=True), \
+                                mock.patch(
+                                    'llmtool.role_config.resolve_role',
+                                    wraps=role_config.resolve_role) as first:
+                            one = doctor._check_claude_developer_account(scope)
+                        with self.process_env(environ, same_config=False), \
+                                mock.patch(
+                                    'llmtool.role_config.resolve_role',
+                                    wraps=role_config.resolve_role) as second_mock:
+                            two = doctor._check_claude_developer_account(scope)
+                    self.assertTrue(first.called)
+                    self.assertFalse(second_mock.called)
+                finally:
+                    self.folder.chmod(0o700)
+                self.assertEqual((one['code'], one['status']), (code, status))
+                self.assertEqual((two['code'], two['status']), (code, status))
 
     def test_given_home_files_are_read(self):
         other = self.base / 'other-home'
