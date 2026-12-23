@@ -16,7 +16,9 @@ from unittest.mock import patch
 
 import llmtool
 from llmtool import (
-    cli, lifecycle_inventory, setup_data_dirs, source_freshness, uninstall_report)
+    cli, external_write_consent_store, lifecycle_inventory,
+    manual_acceptance_store, project_paths, setup_data_dirs,
+    source_freshness, uninstall_report)
 from llmtool.user_config_paths import (
     CODE_XDG_CONFIG_HOME_NOT_ABSOLUTE, XDG_CONFIG_HOME_ENV, UserConfigDirError)
 
@@ -115,6 +117,24 @@ class UninstallReportTests(unittest.TestCase):
                 for name in (*lifecycle_inventory.PER_USER_FILES,
                              lifecycle_inventory.TRUST_FILE)]
 
+    def _records_paths(self):
+        projects = (Path(project_paths.registry_paths(str(self.home), 'default')[1].parent)
+                    / 'projects')
+        return {
+            'projects': projects,
+            'consents': (self._config_dir()
+                         / external_write_consent_store.CONSENT_DIRECTORY),
+            'acceptances': (self._config_dir()
+                            / manual_acceptance_store.ACCEPTANCES_DIRNAME),
+        }
+
+    def _expected_record_lines(self, states=None):
+        states = states or {}
+        paths = self._records_paths()
+        return ['records %s: %s (%s)' % (
+                    name, paths[name], states.get(name, 'absent'))
+                for name in ('projects', 'consents', 'acceptances')]
+
     def test_source_checkout_with_missing_directories(self):
         self._use_package(self.source_package)
         self.assertIsNone(source_freshness.install_state())
@@ -127,6 +147,7 @@ class UninstallReportTests(unittest.TestCase):
             'install state: source checkout',
             *self._expected_directory_lines(),
             *self._expected_file_lines(),
+            *self._expected_record_lines(),
             'install metadata: absent (looked at %s, %s)' % candidates,
             uninstall_report.CLOSING_LINE,
         ])
@@ -177,12 +198,67 @@ class UninstallReportTests(unittest.TestCase):
             li.SINGLE_AI_MODE_FILE: 'refused',
         })
         file_end = 6 + len(expected_file_lines)
+        records_end = file_end + 3
         self.assertEqual(lines[6:file_end], expected_file_lines)
-        self.assertTrue(lines[file_end].startswith('install metadata: '))
-        self.assertEqual(lines[file_end + 1:], [uninstall_report.CLOSING_LINE])
+        self.assertEqual(lines[file_end:records_end], self._expected_record_lines())
+        self.assertTrue(lines[records_end].startswith('install metadata: '))
+        self.assertEqual(lines[records_end + 1:], [uninstall_report.CLOSING_LINE])
         # No file content and no value other than the integer version is printed.
         self.assertNotIn(marker, out)
         self.assertNotIn('schema version 7', out)
+
+    def test_records_lines_absent_and_present_without_entry_names_or_content(self):
+        self._use_package(self.source_package)
+        paths = self._records_paths()
+        code, out, err = self._run()
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(
+            [line for line in out.splitlines() if line.startswith('records ')],
+            self._expected_record_lines())
+
+        content_marker = 'synthetic-record-content-marker'
+        project_key = 'synthetic-project-key-marker'
+        for name, path in paths.items():
+            path.mkdir(parents=True, mode=0o700)
+            if name == 'projects':
+                (path / project_key).mkdir()
+                (path / project_key / 'trust.json').write_text(content_marker)
+                (path / 'other-entry').write_text(content_marker)
+            elif name == 'consents':
+                (path / (project_key + '.json')).write_text(content_marker)
+            else:
+                (path / project_key).mkdir()
+        code, out, err = self._run()
+        self.assertEqual((code, err), (0, ''))
+        states = {
+            'projects': 'present, 2 entries',
+            'consents': 'present, 1 entry',
+            'acceptances': 'present, 1 entry',
+        }
+        self.assertEqual(
+            [line for line in out.splitlines() if line.startswith('records ')],
+            self._expected_record_lines(states))
+        for secret in (content_marker, project_key, 'other-entry'):
+            self.assertNotIn(secret, out)
+
+    def test_records_link_and_file_are_refused_without_following(self):
+        self._use_package(self.source_package)
+        paths = self._records_paths()
+        paths['consents'].parent.mkdir(parents=True)
+        outside = self.base / 'outside-records'
+        outside.mkdir()
+        content_marker = 'synthetic-outside-content-marker'
+        (outside / 'outside-entry').write_text(content_marker)
+        paths['projects'].symlink_to(outside, target_is_directory=True)
+        paths['consents'].write_text(content_marker)
+        code, out, err = self._run()
+        self.assertEqual((code, err), (0, ''))
+        states = {'projects': 'refused', 'consents': 'refused'}
+        self.assertEqual(
+            [line for line in out.splitlines() if line.startswith('records ')],
+            self._expected_record_lines(states))
+        for secret in (content_marker, str(outside), 'outside-entry'):
+            self.assertNotIn(secret, out)
 
     def test_inventory_failure_prints_one_fixed_code(self):
         self._use_package(self.source_package)
