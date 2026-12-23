@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import importlib
 from pathlib import Path
+import stat
 
 from . import config_override, resource_locator
 from .config_override import USER_OVERRIDE_INVALID_CODE, ConfigOverrideError
@@ -73,7 +74,7 @@ def _error(code):
 
 
 def _read_current(directory, name):
-    """Return the current file bytes, or ``None`` when absent.
+    """Return ``(raw, mode)`` of the current file, or ``(None, None)``.
 
     The directory and file follow the same per-user override resolver rules
     as the other optional setting file.  Nothing is written.
@@ -81,7 +82,7 @@ def _read_current(directory, name):
     limit = resource_locator.MAX_RESOURCE_BYTES
     path = config_override._check_user_override(directory, name, limit)
     if path is None:
-        return None
+        return None, None
     try:
         raw = resource_locator._read_regular_file(
             path, USER_OVERRIDE_INVALID_CODE, limit)
@@ -89,7 +90,11 @@ def _read_current(directory, name):
         raise ConfigOverrideError(error.code) from None
     if raw is None:
         raise ConfigOverrideError(USER_OVERRIDE_INVALID_CODE)
-    return raw
+    try:
+        mode = stat.S_IMODE(path.lstat().st_mode)
+    except OSError:
+        raise ConfigOverrideError(USER_OVERRIDE_INVALID_CODE) from None
+    return raw, mode
 
 
 def _document_bytes(document):
@@ -97,13 +102,13 @@ def _document_bytes(document):
     return user_config_plan._planner_bytes(document)
 
 
-def _planned_file(name, planned, current):
+def _planned_file(name, planned, current, current_mode):
     from . import user_config_plan
     digest = user_config_plan._sha256
     if current is None:
         return user_config_plan.PlannedFile(
             name, 'absent', 'create', None, digest(planned), planned)
-    if current == planned:
+    if current == planned and current_mode == 0o600:
         current_digest = digest(current)
         return user_config_plan.PlannedFile(
             name, 'present', 'keep', current_digest, current_digest, current)
@@ -125,13 +130,13 @@ def plan_extra_files(directory, document):
     places_result = None
     if PLACES_KEY in document:
         planned = _document_bytes(document[PLACES_KEY])
-        current = _read_current(directory, PLACES_FILE)
+        current, current_mode = _read_current(directory, PLACES_FILE)
         result = _places_module.check_planned_catalogue(
             str(path_base / PLACES_FILE), planned, previous=current)
         if not result['ok']:
             raise _error(result['code'])
         places_result = result
-        files.append(_planned_file(PLACES_FILE, planned, current))
+        files.append(_planned_file(PLACES_FILE, planned, current, current_mode))
     catalogue_result = places_result
     if (catalogue_result is None and
             (DEPLOYMENT_KEY in document or REMOTE_CHECKS_KEY in document)):
@@ -145,16 +150,18 @@ def plan_extra_files(directory, document):
             planned, catalogue_result['places'])
         if not result['ok']:
             raise _error(result['code'])
-        current = _read_current(directory, DEPLOYMENT_FILE)
-        files.append(_planned_file(DEPLOYMENT_FILE, planned, current))
+        current, current_mode = _read_current(directory, DEPLOYMENT_FILE)
+        files.append(_planned_file(
+            DEPLOYMENT_FILE, planned, current, current_mode))
     if REMOTE_CHECKS_KEY in document:
         planned = _document_bytes(document[REMOTE_CHECKS_KEY])
         result = _remote_checks_module.check_planned_remote_checks(
             planned, catalogue_result)
         if not result['ok']:
             raise _error(result['code'])
-        current = _read_current(directory, REMOTE_CHECKS_FILE)
-        files.append(_planned_file(REMOTE_CHECKS_FILE, planned, current))
+        current, current_mode = _read_current(directory, REMOTE_CHECKS_FILE)
+        files.append(_planned_file(
+            REMOTE_CHECKS_FILE, planned, current, current_mode))
     return tuple(files)
 
 
