@@ -3381,6 +3381,18 @@ def cli_test_gate_refusal(*, store, task_id, executor_task, pr_number, version):
             return None
     except Exception:
         return REVIEW_REMOTE_TEST_REQUIRED
+    selected = os.environ.get(trust.PROJECT_ENV)
+    recorded = record.get('project_id') if type(record) is dict else None
+    if selected is not None or recorded is not None:
+        if type(selected) is not str or not selected or selected != recorded:
+            return REVIEW_REMOTE_TEST_REQUIRED
+        try:
+            allowed = _project_head_passes_test_gate(selected, task_id, head)
+        except _GateInputReadFailed:
+            return REVIEW_REMOTE_TEST_INPUT_UNREADABLE
+        except Exception:
+            return REVIEW_REMOTE_TEST_REQUIRED
+        return None if allowed else REVIEW_REMOTE_TEST_REQUIRED
     try:
         allowed = _head_passes_test_gate(store, record, pr_number, head)
     except _GateInputReadFailed:
@@ -3388,6 +3400,46 @@ def cli_test_gate_refusal(*, store, task_id, executor_task, pr_number, version):
     except Exception:
         return REVIEW_REMOTE_TEST_REQUIRED
     return None if allowed else REVIEW_REMOTE_TEST_REQUIRED
+
+
+def _project_head_passes_test_gate(project_key, task_id, head):
+    """Check the private project check record for a project Task at exact head."""
+    from . import project_check_store, project_checks, task_advance
+    try:
+        project = task_advance._load_project(project_key)
+    except task_advance._ProjectModeRefused as exc:
+        if exc.code == task_advance.PROJECT_MODE_MISMATCH:
+            return False
+        raise _GateInputReadFailed() from None
+    except Exception:
+        raise _GateInputReadFailed() from None
+    if type(project) is not task_advance.ProjectMode or project.key != project_key:
+        return False
+    declared = project.declared_checks
+    if declared is None or type(project.trust_digest) is not str:
+        raise _GateInputReadFailed()
+    if declared.status == project_checks.NOT_TESTED and not declared.checks:
+        return False
+    expected_checks = tuple(
+        check.name for check in declared.checks
+        if check.mode in ('local', 'remote'))
+    if not expected_checks:
+        return False
+    try:
+        check_record = project_check_store.load_project_check_record(
+            project.key, task_id, head, project.trust_digest)
+    except Exception:
+        raise _GateInputReadFailed() from None
+    if check_record is None:
+        return False
+    if (not check_record.complete or
+            check_record.decision != project_check_store.DECISION_PASSED or
+            check_record.checks != expected_checks or
+            len(check_record.entries) != len(expected_checks)):
+        return False
+    return all(
+        entry.check == name and entry.outcome == project_check_store.OUTCOME_PASS
+        for entry, name in zip(check_record.entries, expected_checks))
 
 
 def cli_test_gate_allows(*, store, task_id, executor_task, pr_number, version,

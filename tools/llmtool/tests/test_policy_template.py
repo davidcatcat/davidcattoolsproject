@@ -41,13 +41,11 @@ class PolicyTemplateTests(unittest.TestCase):
         self.assertEqual(entry['dispatch'], 'PAUSED')
         self.assertEqual(entry['decided_by'], 'Owner')
         self.assertEqual(entry['evidence'], EVIDENCE)
-        self.assertNotEqual(entry['evidence'], worker_dispatch._GW_AGENT_PAUSED_REF)
-        self.assertNotEqual(entry['evidence'], worker_dispatch._GW_AGENT_OWNER_REF)
+        self.assertNotIn(entry['evidence'], worker_dispatch._gw_agent_refs(REPOSITORY['slug']))
 
     def test_generated_document_has_no_owner_value_and_no_fixed_issue_reference(self):
         raw = json.dumps(self.build())
-        for forbidden in (worker_dispatch._GW_AGENT_PAUSED_REF,
-                          worker_dispatch._GW_AGENT_OWNER_REF):
+        for forbidden in worker_dispatch._gw_agent_refs(REPOSITORY['slug']):
             self.assertNotIn(forbidden, raw)
         self.assertNotIn('issues/120', raw)
         self.assertNotIn('owner_assignments', raw)
