@@ -52,6 +52,15 @@ END_NO_RESULT = 'NO_RESULT'      # no tool_result in the stream
 ENDS = (END_SUCCEEDED, END_FAILED, END_ENDED, END_NO_RESULT)
 COMMANDS_INVALID = 'DEVELOPER_COMMANDS_INVALID'
 
+# #4950: two optional facts next to developer.commands. Neither holds a text.
+# The run had a practice repository: only True; absent without one.
+PRACTICE_FIELD = 'practice_repository'
+PRACTICE_INVALID = 'DEVELOPER_PRACTICE_REPOSITORY_INVALID'
+# The number of started commands that the full list does not hold.
+NOT_LISTED_FIELD = 'commands_not_listed'
+MAX_NOT_LISTED = 1_000_000
+NOT_LISTED_INVALID = 'DEVELOPER_COMMANDS_NOT_LISTED_INVALID'
+
 
 def bounded_command(value):
     """One printable line of at most MAX_COMMAND_CHARS characters."""
@@ -190,6 +199,12 @@ def _screened(command):
     return WITHHELD if command_withheld(command) else command
 
 
+def _started_command(block):
+    # The one rule for a started command, given a block of an assistant event.
+    return (type(block) is dict and block.get('type') == 'tool_use' and
+            block.get('name') == COMMAND_TOOL)
+
+
 def collect_commands(events):
     """The run's started commands and their ends, in start order, bounded.
 
@@ -210,8 +225,7 @@ def collect_commands(events):
             continue
         if event.get('type') == 'assistant':
             for block in content:
-                if (type(block) is not dict or block.get('type') != 'tool_use' or
-                        block.get('name') != COMMAND_TOOL):
+                if not _started_command(block):
                     continue
                 tool_id = _tool_use_id(block.get('id'))
                 if tool_id is not None and tool_id in seen_ids:
@@ -236,6 +250,28 @@ def collect_commands(events):
              'end': ends.get(tool_id, END_NO_RESULT) if tool_id is not None
              else END_NO_RESULT}
             for tool_id, command in started]
+
+
+def count_not_listed(events):
+    """#4950: how many started commands collect_commands leaves out of its list.
+
+    Takes the same ``events`` and the same rule for a started command, so the
+    list and this number together are every started command; 0 when the list
+    holds them all. Reads no command text. Never raises: a value of a wrong
+    shape counts as no command.
+    """
+    count = 0
+    try:
+        for event in events:
+            if type(event) is not dict or event.get('type') != 'assistant':
+                continue
+            message = event.get('message')
+            content = message.get('content') if type(message) is dict else None
+            if type(content) is list:
+                count += sum(1 for block in content if _started_command(block))
+    except Exception:
+        pass
+    return max(0, count - MAX_COMMANDS)
 
 
 def valid_commands(value):

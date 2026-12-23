@@ -1344,6 +1344,11 @@ _DEVELOPER_RUN_PLACE_FIELDS = frozenset((developer_run_place.FIELD,))
 # #4202: a home LLM (gw-agent) record keeps the same field in its own shape
 # (valid_gw_agent_commands).
 _DEVELOPER_COMMANDS_FIELDS = frozenset((claude_run_commands.FIELD,))
+# #4950: that a Claude host run had a practice repository (only True), and how
+# many started commands its full list does not hold. Optional and never a text;
+# a record written before them omits them, and nothing writes them yet.
+_DEVELOPER_PRACTICE_FIELDS = frozenset((claude_run_commands.PRACTICE_FIELD,
+                                        claude_run_commands.NOT_LISTED_FIELD))
 # #4199: the test-request record of a Claude or OpenCode Developer run
 # (test_request_record). Optional; a record written before it omits it, and
 # nothing writes it yet.
@@ -1378,6 +1383,7 @@ _DEVELOPER_OPTIONAL_FIELDS = (frozenset((_DIRECT_DISPATCH_BOUNDARY, _DIRECT_HAND
                               _DEVELOPER_PARTIAL_WORK_FIELDS |
                               _DEVELOPER_RUN_PLACE_FIELDS |
                               _DEVELOPER_COMMANDS_FIELDS |
+                              _DEVELOPER_PRACTICE_FIELDS |
                               _DEVELOPER_TEST_REQUESTS_FIELDS |
                               _DEVELOPER_SANDBOX_EVIDENCE_FIELDS |
                               {developer_stopped_run.FIELD})
@@ -1488,6 +1494,35 @@ def _check_developer_commands(developer):
         valid = False
     if not valid:
         _fail(claude_run_commands.COMMANDS_INVALID)
+
+
+def _check_developer_practice(developer):
+    """#4950: refuse the practice repository fact and the number of commands
+    not listed in any but their exact shape and place.
+
+    A record without the fields (any record written before them) passes. The
+    first is accepted only as True on a Claude record whose run_place names a
+    remote host, else the fixed claude_run_commands.PRACTICE_INVALID. The
+    second is accepted only as a whole number of 1 to
+    claude_run_commands.MAX_NOT_LISTED on a Claude record whose list of
+    commands is full, else the fixed claude_run_commands.NOT_LISTED_INVALID.
+    The place and the list themselves are checked by their own checks.
+    """
+    is_claude = developer.get('provider_profile') == 'claude'
+    if claude_run_commands.PRACTICE_FIELD in developer:
+        place = developer.get(developer_run_place.FIELD)
+        if (not is_claude or developer[claude_run_commands.PRACTICE_FIELD] is not True or
+                not developer_run_place.valid(place) or
+                place['where'] != developer_run_place.WHERE_HOST):
+            _fail(claude_run_commands.PRACTICE_INVALID)
+    if claude_run_commands.NOT_LISTED_FIELD in developer:
+        number = developer[claude_run_commands.NOT_LISTED_FIELD]
+        listed = developer.get(claude_run_commands.FIELD)
+        if (not is_claude or type(number) is not int or
+                not 1 <= number <= claude_run_commands.MAX_NOT_LISTED or
+                type(listed) is not list or
+                len(listed) != claude_run_commands.MAX_COMMANDS):
+            _fail(claude_run_commands.NOT_LISTED_INVALID)
 
 
 def _check_developer_sandbox_evidence(developer):
@@ -5000,6 +5035,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
                 _fail('TASK_OUTSIDE_READS_INVALID')
             _check_developer_run_place(developer)
             _check_developer_commands(developer)
+            _check_developer_practice(developer)
             _check_developer_test_requests(developer)
             _check_developer_sandbox_evidence(developer)
             if developer_stopped_run.FIELD in developer and not developer_stopped_run.valid(developer):
