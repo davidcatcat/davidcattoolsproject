@@ -42,6 +42,20 @@ What the answers do not show:
 - `refused` can also come from a stand-in: llmtool looks for the GitHub program in fixed system folders for some reads, and no stand-in is there. Read the code before you call it a fault.
 - The advance to the pull request is always `not possible here`, because llmtool pushes only to the real GitHub. The start of a Reviewer and the merge come after it, so the walk never reaches them.
 
+## Walk on to the local commit
+
+With the option `--until-push` the walk also runs `llmtool task advance` once, up to the place where a push would begin:
+
+```sh
+python3 tools/llmtool/scripts/installed_copy_walk.py --until-push
+```
+
+The option works with both values of `--route`. The walk then registers its project with the permission `branch_push` false and grants no consent for that operation. With this setting `task advance` is meant to commit the change, record the result, and then refuse with `PROJECT_PERMISSION_DENIED`.
+
+The step is named `advance-until-push` and comes after `delivery-record`. It runs when the Developer was started, also when `delivery-record` is refused. Here `done` means that this refusal was the answer, that the worktree has exactly one new commit with the line of the stand-in, and that llmtool's record of the worktree names that commit. Every other outcome is `refused` with the code of llmtool. So `refused` with `PROJECT_PERMISSION_DENIED` means that the commit or its record is missing.
+
+The step shows no push, no pull request, and no local check of the project; none of them is run. The three steps after it stay as they are without the option.
+
 ## An empty account on a Linux host
 
 Where the program bubblewrap (bwrap) is there and works without root, the walk can run in a sandbox with an empty home: nothing of the real account is in sight, there is no network, and all is gone at the end.
