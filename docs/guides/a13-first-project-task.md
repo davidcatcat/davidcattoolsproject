@@ -107,7 +107,7 @@ Replace `<developer-route>` with the Worker ID for the route (for example `claud
 - `D6_CLAUDE_AGENT_REQUIRED` — `--route claude` was passed instead of `--route claude-developer` (`project_cli.py` `run_project_worktree`).
 - `PROJECT_WORKTREE_TIMEOUT` or `PROJECT_WORKTREE_FAILED` — check `llmtool doctor` and `llmtool project list`.
 - `LLMTOOL_ARTIFACT_*` — the installed `llmtool` package failed verification; reinstall the package (see [Section 10](./a13-project-refusals.md#10-a-changed-or-incomplete-installation)).
-- `TRUST_MISSING` — the current stop of an installed copy, described in [What does not work yet in an installed copy](#what-does-not-work-yet-in-an-installed-copy).
+- `TRUST_MISSING` — see [What is shown and what is not in an installed copy](#what-is-shown-and-what-is-not-in-an-installed-copy).
 
 ## 7. Start the Developer from inside the new worktree
 
@@ -129,7 +129,7 @@ Repeat `--read-path`, `--write-path`, and `--acceptance` as needed. Every `--acc
 - `OWNER_PAUSED`, `OWNER_ASSIGNMENT_REQUIRED`, `WORKER_POLICY_*` — check `worker-dispatch.json` (step 2) and [Section 6](./a13-project-refusals.md#6-starting-a-developer-for-the-project).
 - `PROJECT_MODE_MISMATCH` or `D6_PROJECT_TASK_MISMATCH` — ensure `LLMTOOL_PROJECT=<project-key>` matches both the Task and the worktree, and run from inside `<worktree-root>`.
 - `PROJECT_DEVELOPER_ROUTE_UNSUPPORTED` — a project Task cannot run on a remote Claude or OpenCode host; configure the route locally.
-- `TRUST_MISSING`, `TRUST_CANONICAL_ROOT_INVALID`, or `<PROVIDER>_SKILL_PIN_FAILED` — the current installed-copy blocker described in [What does not work yet in an installed copy](#what-does-not-work-yet-in-an-installed-copy).
+- `TRUST_MISSING`, `TRUST_CANONICAL_ROOT_INVALID`, or `<PROVIDER>_SKILL_PIN_FAILED` — see [What is shown and what is not in an installed copy](#what-is-shown-and-what-is-not-in-an-installed-copy).
 
 ## 8. Check what comes next with `--plan` and advance step by step
 
