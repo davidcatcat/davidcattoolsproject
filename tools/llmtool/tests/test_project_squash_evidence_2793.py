@@ -69,6 +69,10 @@ class ProjectSquashEvidenceTests(unittest.TestCase):
                     'root': str(self.root), 'common_dir': str(self.repo / '.git'),
                     'branch': fixture.BRANCH}), \
                 mock.patch.object(task_advance, '_project_target'), \
+                mock.patch.object(
+                    task_advance._ProjectReview, 'get', side_effect=lambda path: (
+                        [{'filename': 'notes.txt'}] if '/files?' in path else
+                        {'number': fixture.PR, 'head': {'sha': self.pr_head}})), \
                 mock.patch.object(task_advance, '_load_project', return_value=project), \
                 mock.patch.object(
                     project_publish, 'read_merged_pull_request',

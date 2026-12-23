@@ -154,12 +154,19 @@ def _security_verdict(text, *, head, version, task, updated_at='2000-01-01T00:00
     return (updated_at, 0, outcome, findings)
 
 
-def _is_security_rule_file(path):
-    """Return True if path is a security rule file, False if not, or None if unknown."""
+def _is_security_rule_file(path, own_project=False):
+    """Return True if path is a security rule file, False if not, or None if unknown.
+
+    ``own_project``: the Task belongs to a user's own project (#2793). Only the
+    three kinds of rule files count there; the list names llmtool's own files
+    and is not read.
+    """
     if type(path) is not str or not path:
         return None
     if path in ('AGENTS.md', 'CLAUDE.md') or path.startswith('.claude/skills/'):
         return True
+    if own_project is True:
+        return False
     try:
         ans = sensitive_paths.is_sensitive(path)
     except Exception:
@@ -265,6 +272,8 @@ def security_required(record, number, head, github_get=None):
     if (type(pr2) is not dict or pr2.get('number') != number or
             type(pr2.get('head')) is not dict or pr2['head'].get('sha') != head):
         return None
+    from . import same_family_verdict
+    own_project = same_family_verdict.own_project_of_user(record)
     any_rule = False
     any_unknown = False
     for entry in files:
@@ -280,7 +289,7 @@ def security_required(record, number, head, github_get=None):
                 return None
             paths.append(prev)
         for path in paths:
-            matched = _is_security_rule_file(path)
+            matched = _is_security_rule_file(path, own_project)
             if matched is True:
                 any_rule = True
             elif matched is None:
