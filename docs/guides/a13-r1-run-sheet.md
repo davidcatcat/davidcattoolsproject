@@ -95,7 +95,9 @@ judged and planned by `tools/llmtool/llmtool/user_config_plan.py`
 by `tools/llmtool/llmtool/user_config_places_plan.py` `plan_extra_files`, and
 the optional `claude_account` section is checked by
 `tools/llmtool/llmtool/user_config_claude_plan.py` `check_section` (exists
-since pull request 4989, merge `de7f43f6`). The `config_dir` folder must
+since pull request 4989, merge `de7f43f6`). The `"executable"` path of `claude`
+(`/usr/local/bin/claude`) is an example; `command -v claude` gives the real
+one. The `config_dir` folder must
 exist, be private (`chmod 700`), and be signed in before the plan, because the
 plan refuses a missing or non-private folder with
 `USER_CONFIG_PLAN_INPUT_INVALID`.
@@ -252,7 +254,11 @@ folders named in `canonical_root`, `workspace_root` and `tasks_root` must exist
 on disk as the install guide describes. For `project update` in Step 6, use a
 separate file that names only `checks` (and optionally `data_class` and
 `allowed_providers`), copying those fields from the chosen example; any other
-field is refused with `PLAN_CONFIG_INVALID`.
+field is refused with `PLAN_CONFIG_INVALID`. In `tools`, `gh_path` stays `null`:
+`llmtool` then looks for `gh` in its fixed list (`project_observers.py`
+`make_github_user_reader`), and a folder that another account owns or that a
+group may write to is refused with `TRUST_TOOL_INVALID` (`trust.py`
+`_validate_tools`, `_safe_tool_directory`).
 
 ### 1e. Per-user config file: `config.yaml`
 
@@ -314,7 +320,7 @@ From a checkout of `llmtool`, in the account of the run and before anything of
 `llmtool` is installed or set up there, run:
 
 ```sh
-python3 tools/llmtool/scripts/installed_copy_walk.py --route claude --pyyaml-archive <pyyaml-archive> --pyyaml-sha256 <digest>
+python3 tools/llmtool/scripts/installed_copy_walk.py --route claude --until-push --pyyaml-archive <pyyaml-archive> --pyyaml-sha256 <digest>
 ```
 
 Use the same archive as Step 1. The script refuses an account that has
@@ -322,8 +328,10 @@ Use the same archive as Step 1. The script refuses an account that has
 `check_account`), uses stand-ins for the AI and for GitHub, needs no sign-in,
 and takes away what it made (`installed_copy_walk.py` `Place.clean_up`). Exit
 code `0` means only that the walk came to its end; the lines of the steps are
-what is noted. Wanted there: `developer-start` is `done`, which shows that
-`llmtool`'s write protection for Claude starts on this Mac. The walk does not
+what is noted. Wanted there: `developer-start` `done` and `advance-until-push`
+`done` with `PROJECT_PERMISSION_DENIED`, while `delivery-record` `refused` with
+`PROJECT_TESTS_NOT_WIRED` is expected. A walk with this command ran on
+2026-12-23 on macOS on an Intel Mac with these answers. The walk does not
 push, opens no pull request, and does not replace the run.
 
 Record: time (UTC) ________ | exit status ____ | developer-start line ________
@@ -538,7 +546,12 @@ section 2.
 
 A new user's policy has every Worker `PAUSED`; before delegating, enable the
 Claude Worker's row in the installed copy as the [refusal guide](a13-project-refusals.md)
-section 6 describes (`OWNER_PAUSED`), then run `llmtool doctor`.
+section 6 describes (`OWNER_PAUSED`), then run `llmtool doctor`. Run the Task
+commands below from the Claude Code session as [Your first project Task](a13-first-project-task.md)
+says (`pm_caller.py` `resolve_caller_session` reads `CLAUDE_CODE_SESSION_ID`;
+outside that session, pass `--pm-session <pm-session-id>`). The sign-ins are
+made in a desktop login of that account, because the sign-in uses a browser and
+the keychain.
 
 ```sh
 LLMTOOL_PROJECT=<project-key> llmtool task record-pm --stdin-json --issue <issue-number> --pm-session-id <pm-session-id> < <spec-file>
