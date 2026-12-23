@@ -869,6 +869,14 @@ Required fields (10 base fields):
 - `checks` — list of validation check objects (`name`, `mode`, `command` or `github_check`, optional `required: true`), or `[]` for `NOT_TESTED`.
 - `tools` — object with exact keys `git`, `gh_path`, and `lsof` (each `null` or an absolute normalized path / colon-separated directory list for `gh_path`).
 
+**Local checks (`mode: "local"`):** `llmtool` runs the check in a fresh exported copy of the commit that holds only the commit's files, with no installed `node_modules` folder and no virtual environment from the checkout (`selfdev_local_check.py` `run_exported_local_check`, `project_check_step.py` `run_project_local_check`). No shell reads the `command` list (`local_check_runner.py` `run_local_check`), so a pattern such as `*.js`, a variable or `&&` is not worked out by a shell; name each file in the list or let the program do it itself. Programs are found on a `PATH` holding only `/usr/bin`, `/bin`, `/usr/sbin` and `/sbin`, and `HOME` and `TMPDIR` are empty private folders. A program in `/usr/local/bin`, `/opt/homebrew/bin` or a version manager's folder is therefore not found by its name; give its full path, which `command -v` shows. (`npm` does not work even with its full path, because it looks for `node` on `PATH`.)
+
+For a Node project without dependencies, a check's `command` list is `["/usr/local/bin/node", "--test", "test/example.test.js"]` (made-up example). To try a check the same way before registration, in a fresh checkout of the commit put `env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=<empty-folder> TMPDIR=<empty-folder>` in front of the command:
+
+```sh
+env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=<empty-folder> TMPDIR=<empty-folder> /usr/local/bin/node --test test/example.test.js
+```
+
 Optional declaration pair (both must appear together or both be omitted):
 
 - `data_class` (`"PUBLIC"`, `"INTERNAL"`, `"RESTRICTED"`, or `"LOCAL_ONLY"`) and `allowed_providers` (non-empty list of unique names from `"claude"`, `"codex"`, `"opencode"`, `"agy"`, `"gw-agent"`). Supplying only one is refused with `PLAN_CONFIG_INVALID`.
