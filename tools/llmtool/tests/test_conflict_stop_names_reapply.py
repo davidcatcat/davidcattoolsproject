@@ -3,13 +3,17 @@
 import contextlib
 import copy
 import io
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
 from llmtool import formal_review_setting
 from llmtool import merge_train_store
+from llmtool import pr_conflict
 from llmtool import task_advance
+from llmtool import task_completion
+from llmtool.errors import LLMToolError
 from llmtool.task_store import external_action_refusal
 
 
@@ -122,7 +126,8 @@ class Store:
 
 
 class ConflictStopReapplyMessageTests(unittest.TestCase):
-    def run_step(self, entry, *, merge=False, pr_number=PR_NUMBER, guidance=None):
+    def run_step(self, entry, *, merge=False, pr_number=PR_NUMBER, guidance=None,
+                 d6_value=None):
         store = Store(ready_record())
         git_calls = []
         gh_calls = []
@@ -135,7 +140,8 @@ class ConflictStopReapplyMessageTests(unittest.TestCase):
             gh_calls.append(list(args))
             return type('R', (), {'returncode': 0, 'stdout': b''})()
 
-        with patch.object(task_advance, '_d6_snapshot', return_value=d6()), \
+        with patch.object(task_advance, '_d6_snapshot',
+                          return_value=d6() if d6_value is None else d6_value), \
                 patch.object(task_advance, '_review_outcomes', return_value=[]), \
                 patch.object(task_advance, '_guidance_candidate', return_value=guidance), \
                 patch.object(merge_train_store, 'find_by_pr', return_value=None), \
@@ -152,6 +158,28 @@ class ConflictStopReapplyMessageTests(unittest.TestCase):
                 merge_gh_runner=gh_runner,
             )
         return result, git_calls, gh_calls
+
+    def temp_root(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        return temp.name
+
+    def classified(self, root, entry, *, merge=False, guidance=None, value=(
+            ['conflict.py'], ['merged.py'], ['head_only.py'])):
+        calls = []
+
+        def classify(given_root, head, main):
+            calls.append((given_root, head, main))
+            return value
+
+        with patch.object(task_completion, 'read_authenticated_main_sha',
+                          return_value=MAIN_SHA), \
+                patch.object(task_completion, '_commit_present', return_value=True), \
+                patch.object(pr_conflict, 'classify', side_effect=classify):
+            answer, git_calls, gh_calls = self.run_step(
+                entry, merge=merge, guidance=guidance,
+                d6_value=dict(d6(), root=root))
+        return answer, git_calls, gh_calls, calls
 
     def assert_reapply_message(self, message):
         self.assertIsInstance(message, str)
@@ -225,6 +253,143 @@ class ConflictStopReapplyMessageTests(unittest.TestCase):
             self.assertEqual(answer['codes'], ['MERGE_PR_CONFLICT'])
             self.assertEqual(answer['next'], expected_next)
             self.assertNotIn('message', answer)
+            self.assertNotIn('conflict', answer)
+
+    def test_conflict_stop_carries_file_field_in_advance_and_plan(self):
+        root = self.temp_root()
+        expected = {
+            'conflicts': {'count': 1, 'paths': ['conflict.py']},
+            'merged': {'count': 1, 'paths': ['merged.py']},
+            'head_only': {'count': 1, 'paths': ['head_only.py']},
+        }
+        for entry in (task_advance.advance, task_advance.plan_advance):
+            answer, git_calls, gh_calls, calls = self.classified(root, entry)
+            self.assertEqual(answer['conflict'], expected)
+            self.assertEqual(calls, [(root, HEAD, MAIN_SHA)])
+            self.assertEqual(answer['step'], 'STOPPED')
+            self.assertEqual(answer['codes'], ['MERGE_PR_CONFLICT'])
+            self.assertEqual(answer['next'], 'STOPPED')
+            if entry is task_advance.advance:
+                self.assertIsNone(answer['result'])
+            else:
+                self.assertNotIn('result', answer)
+            self.assert_reapply_message(answer.get('message'))
+            self.assertEqual((git_calls, gh_calls), ([], []))
+
+    def test_conflict_merge_refusal_carries_file_field_in_advance_and_plan(self):
+        root = self.temp_root()
+        expected = {
+            'conflicts': {'count': 1, 'paths': ['conflict.py']},
+            'merged': {'count': 1, 'paths': ['merged.py']},
+            'head_only': {'count': 1, 'paths': ['head_only.py']},
+        }
+        for entry in (task_advance.advance, task_advance.plan_advance):
+            answer, git_calls, gh_calls, calls = self.classified(
+                root, entry, merge=True)
+            self.assertEqual(answer['conflict'], expected)
+            self.assertEqual(calls, [(root, HEAD, MAIN_SHA)])
+            self.assertEqual(answer['step'], 'MERGE_REFUSED')
+            self.assertEqual(answer['codes'], ['MERGE_PR_CONFLICT'])
+            self.assertEqual(answer['next'], 'MERGE_REFUSED')
+            if entry is task_advance.advance:
+                self.assertIsNone(answer['result'])
+            else:
+                self.assertNotIn('result', answer)
+            self.assert_reapply_message(answer.get('message'))
+            self.assertEqual((git_calls, gh_calls), ([], []))
+
+    def test_conflict_field_shows_at_most_limit_and_full_counts(self):
+        root = self.temp_root()
+        limit = task_advance._CONFLICT_PATHS_MAX
+        conflicts = [f'conflicts/{index:02}.py' for index in range(limit + 2)]
+        merged = [f'merged/{index:02}.py' for index in range(limit + 1)]
+        head_only = [f'head-only/{index:02}.py' for index in range(limit + 3)]
+        answer, _, _, _ = self.classified(
+            root, task_advance.advance, merge=True,
+            value=(conflicts, merged, head_only))
+        self.assertEqual(answer['conflict'], {
+            'conflicts': {'count': len(conflicts), 'paths': conflicts[:limit]},
+            'merged': {'count': len(merged), 'paths': merged[:limit]},
+            'head_only': {'count': len(head_only), 'paths': head_only[:limit]},
+        })
+        self.assertGreater(len(conflicts), len(answer['conflict']['conflicts']['paths']))
+
+    def test_classify_refusal_omits_conflict_field_and_keeps_answer(self):
+        root = self.temp_root()
+        for entry in (task_advance.advance, task_advance.plan_advance):
+            for merge in (False, True):
+                with patch.object(task_completion, 'read_authenticated_main_sha',
+                                  return_value=MAIN_SHA), \
+                        patch.object(task_completion, '_commit_present',
+                                     return_value=True), \
+                        patch.object(pr_conflict, 'classify',
+                                     side_effect=LLMToolError('refused')):
+                    answer, git_calls, gh_calls = self.run_step(
+                        entry, merge=merge, d6_value=dict(d6(), root=root))
+                self.assertNotIn('conflict', answer)
+                self.assert_reapply_message(answer.get('message'))
+                self.assertEqual(answer['step'],
+                                 'MERGE_REFUSED' if merge else 'STOPPED')
+                self.assertEqual(answer['codes'], ['MERGE_PR_CONFLICT'])
+                self.assertEqual(answer['next'],
+                                 'MERGE_REFUSED' if merge else 'STOPPED')
+                if entry is task_advance.advance:
+                    self.assertIsNone(answer['result'])
+                else:
+                    self.assertNotIn('result', answer)
+                self.assertEqual((git_calls, gh_calls), ([], []))
+
+    def test_missing_main_commit_omits_conflict_field_without_fetch(self):
+        root = self.temp_root()
+        for entry in (task_advance.advance, task_advance.plan_advance):
+            for merge in (False, True):
+                with patch.object(task_completion, 'read_authenticated_main_sha',
+                                  return_value=MAIN_SHA), \
+                        patch.object(task_completion, '_commit_present',
+                                     return_value=False), \
+                        patch.object(pr_conflict, 'classify',
+                                     side_effect=AssertionError('classify called')):
+                    answer, git_calls, gh_calls = self.run_step(
+                        entry, merge=merge, d6_value=dict(d6(), root=root))
+                self.assertNotIn('conflict', answer)
+                self.assert_reapply_message(answer.get('message'))
+                self.assertEqual(answer['step'],
+                                 'MERGE_REFUSED' if merge else 'STOPPED')
+                self.assertEqual(answer['codes'], ['MERGE_PR_CONFLICT'])
+                self.assertEqual((git_calls, gh_calls), ([], []))
+
+    def test_missing_worktree_folder_reads_nothing(self):
+        for entry in (task_advance.advance, task_advance.plan_advance):
+            for merge in (False, True):
+                with patch.object(task_completion, 'read_authenticated_main_sha',
+                                  side_effect=AssertionError('main read')), \
+                        patch.object(pr_conflict, 'classify',
+                                     side_effect=AssertionError('classify called')):
+                    answer, git_calls, gh_calls = self.run_step(entry, merge=merge)
+                self.assertNotIn('conflict', answer)
+                self.assert_reapply_message(answer.get('message'))
+                self.assertEqual(answer['codes'], ['MERGE_PR_CONFLICT'])
+                self.assertEqual((git_calls, gh_calls), ([], []))
+
+    def test_digest_only_conflict_has_no_conflict_field(self):
+        root = self.temp_root()
+        for entry in (task_advance.advance, task_advance.plan_advance):
+            with patch.object(task_completion, 'read_authenticated_main_sha',
+                              side_effect=AssertionError('main read')), \
+                    patch.object(pr_conflict, 'classify',
+                                 side_effect=AssertionError('classify called')):
+                stop, _, _ = self.run_step(
+                    entry, pr_number=None, guidance=MAIN_SHA,
+                    d6_value=dict(d6(), root=root))
+                merge, _, _ = self.run_step(
+                    entry, merge=True, guidance=MAIN_SHA,
+                    d6_value=dict(d6(), root=root))
+            self.assertNotIn('conflict', stop)
+            self.assertNotIn('message', stop)
+            self.assertEqual(stop['step'], 'STOPPED')
+            self.assertNotIn('conflict', merge)
+            self.assertNotIn('message', merge)
+            self.assertEqual(merge['step'], 'MERGE_REFUSED')
 
 
 if __name__ == '__main__':

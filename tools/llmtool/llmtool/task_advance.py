@@ -10148,6 +10148,37 @@ def _conflict_reapply_message(task_id, pr_number):
     )
 
 
+_CONFLICT_PATHS_MAX = 10
+
+
+def _conflict_report(d6):
+    """Read-only file summary for a reapply conflict answer, or None.
+
+    The worktree folder is checked first, so a missing folder reads nothing.
+    No fetch runs here; a missing main commit or any read refusal omits it.
+    """
+    try:
+        root = d6.get('root') if type(d6) is dict else None
+        head = d6.get('result_head') if type(d6) is dict else None
+        if (not isinstance(root, (str, os.PathLike)) or not os.fspath(root) or
+                not os.path.isdir(root) or type(head) is not str):
+            return None
+        root = os.fspath(root)
+        from . import pr_conflict
+        main = task_completion.read_authenticated_main_sha()
+        if not task_completion._commit_present(root, main):
+            return None
+        conflicts, merged, head_only = pr_conflict.classify(root, head, main)
+    except Exception:
+        return None
+
+    def bounded(paths):
+        return {'count': len(paths), 'paths': list(paths[:_CONFLICT_PATHS_MAX])}
+
+    return {'conflicts': bounded(conflicts), 'merged': bounded(merged),
+            'head_only': bounded(head_only)}
+
+
 def _dirty_bound_pr(pr, number, d6, record):
     """True when the bound open PR snapshot at the result head is 'dirty' (#3213).
 
@@ -13110,6 +13141,9 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
                 formal_review_setting.SECURITY_REVIEW_REQUIRED in planned['codes']) and
                 type(result.get('message')) is str):
             planned['message'] = result['message']
+        if ('MERGE_PR_CONFLICT' in planned['codes'] and
+                type(result.get('conflict')) is dict):
+            planned['conflict'] = result['conflict']
         if ((SAME_OUT_OF_WRITE_FAILURE in planned['codes'] or
                 SAME_OUT_OF_READ_FAILURE in planned['codes']) and
                 type(result.get('next')) is str):
@@ -13428,6 +13462,9 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                                          publish_git_runner, guard, record_result_call, get)
         else:
             stop['message'] = _conflict_reapply_message(task_id, number)
+            report = _conflict_report(d6)
+            if report is not None:
+                stop['conflict'] = report
         return stop
     if (not plan and ci is not None and type(number) is int and number >= 1 and
             type(d6) is dict and type(d6.get('result_head')) is str and
@@ -13579,6 +13616,9 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 merge_result['next'] = f'llmtool task advance {task_id} --pr {number}'
             else:
                 merge_result['message'] = _conflict_reapply_message(task_id, number)
+                report = _conflict_report(d6)
+                if report is not None:
+                    merge_result['conflict'] = report
         merged_result = merge_result.get('result')
         if merge_result.get('step') == 'MERGED' and type(merged_result) is dict:
             # #3830 T3: an accepted same-family PASS is named in the final
