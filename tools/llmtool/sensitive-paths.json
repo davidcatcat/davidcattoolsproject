@@ -51,6 +51,7 @@
     "tools/llmtool/llmtool/remote_test_part3.py",
     "tools/llmtool/llmtool/remote_test_part4.py",
     "tools/llmtool/llmtool/remote_test_part5.py",
+    "tools/llmtool/llmtool/remote_check_runner.py",
     "tools/llmtool/llmtool/remote_developer_run.py",
     "tools/llmtool/llmtool/remote_log_path.py",
     "tools/llmtool/llmtool/remote_route_setting.py",

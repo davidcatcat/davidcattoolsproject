@@ -951,7 +951,8 @@ class StaticTests(unittest.TestCase):
                 continue
             if 'remote_run_dir' in path.read_text(encoding='utf-8'):
                 importers.append(path.relative_to(_PACKAGE).as_posix())
-        self.assertEqual(importers, ['remote_developer_run.py', 'test_request_offer.py'])
+        self.assertEqual(importers, ['remote_check_runner.py', 'remote_developer_run.py',
+                                     'test_request_offer.py'])
 
     def test_no_sudo_su_root_or_shell(self):
         self.assertIsNone(re.search(r'\b(?:sudo|su)\b', rrd._HOST_SCRIPT))
