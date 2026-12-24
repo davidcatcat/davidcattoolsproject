@@ -24,7 +24,7 @@ Before starting a Task, finish installation, setup, sign-in, project registratio
 5. **Grant external-write consent** — see [Step 7: Grant consent interactively](./a13-install-guide-draft.md#step-7-grant-consent-interactively). Grant consent for the external operations `llmtool` will run (for example `branch_push`, `pull_request_write`, and `merge`).
 6. **An open GitHub Issue** in your registered project's repository (`<issue-number>`).
 7. **Set `LLMTOOL_PROJECT=<project-key>`** in the shell where you run project Task commands (`cli.py` / `task_advance.py`).
-8. **Start a Claude Code session to act as the PM** for the Task commands from `llmtool task record-pm` on. Setup, project registration, and `llmtool consent` stay with the person at a terminal, because consent asks for a typed answer. Start the session in the project's checkout (`<project-checkout>`), with `CLAUDE_CONFIG_DIR` set to the private account folder, so that one sign-in is enough:
+8. **Start a Claude Code session to act as the PM** for the Task commands from `llmtool task record-pm` on. An AI session that takes the user's wish to a merged pull request follows [AI as PM for your project](./ai-pm-for-your-project.md). Setup, project registration, and `llmtool consent` stay with the person at a terminal, because consent asks for a typed answer. Start the session in the project's checkout (`<project-checkout>`), with `CLAUDE_CONFIG_DIR` set to the private account folder, so that one sign-in is enough:
 
    ```sh
    CLAUDE_CONFIG_DIR=/path/to/private/claude-config claude
