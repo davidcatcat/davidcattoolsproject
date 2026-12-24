@@ -2,8 +2,10 @@
 """#5086 Read-only token usage per wake for Claude Code session transcripts.
 
 The script reads one or more transcript files over one inclusive UTC window.
-Every user entry that is not a tool result starts a wake; assistant answers
-after it belong to that wake until the next wake. Usage and entry time come
+Every user entry that is not a tool result or only leading blank space and
+system-reminder blocks starts a wake; assistant answers after it belong to that
+wake until the next wake, and in-window answers before the first wake are
+reported under ``before_first_wake``. Usage and entry time come
 from ``llmtool.pm_session_usage``, which is never modified. The output holds
 only fixed kind labels and numbers: never message text, a path, a session id
 or an account.
@@ -40,50 +42,19 @@ _SKIP = pm_session_usage._SKIP
 _IGNORE = pm_session_usage._IGNORE
 _USAGE = pm_session_usage._USAGE
 
-# A wake kind is chosen by how its text begins; only these fixed labels are
+# A wake kind is chosen by how its text begins, after leading blank space and
+# whole system-reminder blocks are passed over; only these fixed labels are
 # ever returned.
-_KIND_PATTERNS = (
-    (SCHEDULED_SWEEP, re.compile(
-        r'^(?:[^A-Za-z0-9]*)?(?:an?\s+)?'
-        r'(?:(?:run|running|start|starting)\s+)?(?:the\s+)?'
-        r'(?:scheduled[\s_-]*sweep|sweep\b|periodic\s+sweep)'
-        r'|^(?:[^A-Za-z0-9]*)?<(?:scheduled|sweep)[\s_-]*'
-        r'(?:sweep|task|wake)\b'
-        r'|^(?:[^A-Za-z0-9]*)?(?:/loop|loop\s+\d)',
-        re.IGNORECASE)),
-    (OTHER_SESSION, re.compile(
-        r'^(?:[^A-Za-z0-9]*)?(?:an?\s+)?'
-        r'(?:(?:incoming|new)\s+)?message\s+(?:from|of)\s+'
-        r'(?:another|other)\s+(?:claude\s+)?session\b'
-        r'|^(?:[^A-Za-z0-9]*)?<(?:cross[\s_-]*session|teammate|agent)'
-        r'[\s_-]*message\b'
-        r'|^(?:[^A-Za-z0-9]*)?another\s+(?:claude\s+)?session\b'
-        r'|^(?:[^A-Za-z0-9]*)?session\s+message\b',
-        re.IGNORECASE)),
-    (BACKGROUND_TASK_ENDED, re.compile(
-        r'^(?:[^A-Za-z0-9]*)?(?:an?\s+)?'
-        r'(?:notice(?:\s+that)?[\s:,;-]+)?'
-        r'(?:an?\s+)?background[\s_-]*task\b'
-        r'|^(?:[^A-Za-z0-9]*)?<task[\s_-]*notification\b'
-        r'|^(?:[^A-Za-z0-9]*)?(?:task[\s_-]*notification|'
-        r'background[\s_-]*notification)\b',
-        re.IGNORECASE)),
-    (CONTEXT_SUMMARISED, re.compile(
-        r'^(?:[^A-Za-z0-9]*)?(?:an?\s+)?'
-        r'(?:restart|resume|resumed|continued)\s+after\s+'
-        r'(?:the\s+)?context(?:\s+(?:was|has\s+been))?\s+'
-        r'summari[sz]ed\b'
-        r'|^(?:[^A-Za-z0-9]*)?context\s+(?:was|has\s+been)\s+'
-        r'summari[sz]ed\b'
-        r'|^(?:[^A-Za-z0-9]*)?this\s+session\s+is\s+being\s+'
-        r'continued\s+from\s+a\s+previous\s+conversation\b'
-        r'|^(?:[^A-Za-z0-9]*)?(?:session\s+)?restarted\s+after\s+'
-        r'(?:the\s+)?context\b'
-        r'|^(?:[^A-Za-z0-9]*)?<(?:compact|compacted|summary)'
-        r'[\s_-]*(?:summary|boundary|restart)?\b'
-        r'|^(?:[^A-Za-z0-9]*)?compact(?:ed)?\s+(?:context|session)\b',
-        re.IGNORECASE)),
+_KIND_PREFIXES = (
+    (SCHEDULED_SWEEP, 'PM SWEEP (schedule'),
+    (OTHER_SESSION, 'Another Claude session sent a message:'),
+    (BACKGROUND_TASK_ENDED, '<task-notification>'),
+    (CONTEXT_SUMMARISED,
+     'This session is being continued from a previous conversation'),
 )
+
+_SYSTEM_REMINDER_OPEN = re.compile(r'<system-reminder(?:\s+[^>]*)?>')
+_SYSTEM_REMINDER_CLOSE = '</system-reminder>'
 
 
 class Refusal(Exception):
@@ -99,12 +70,32 @@ class _SilentArgumentParser(argparse.ArgumentParser):
         raise _SilentArgumentError()
 
 
+def _strip_leading(text):
+    """Pass over leading blank space and whole system-reminder blocks."""
+    while True:
+        text = text.lstrip()
+        match = _SYSTEM_REMINDER_OPEN.match(text)
+        if match is None:
+            return text
+        end = text.find(_SYSTEM_REMINDER_CLOSE, match.end())
+        if end == -1:
+            return text
+        text = text[end + len(_SYSTEM_REMINDER_CLOSE):]
+
+
 def classify_wake(text):
-    """Return the fixed kind for one wake text, or ``other``."""
+    """Return the fixed kind for one wake text, or ``other``.
+
+    Return ``None`` when nothing remains after leading blank space and whole
+    system-reminder blocks: such an entry is no wake.
+    """
     if not isinstance(text, str):
         return OTHER
-    for kind, pattern in _KIND_PATTERNS:
-        if pattern.match(text):
+    body = _strip_leading(text)
+    if not body:
+        return None
+    for kind, prefix in _KIND_PREFIXES:
+        if body.startswith(prefix):
             return kind
     return OTHER
 
@@ -142,10 +133,16 @@ def parse_window_time(value):
     return pm_session_usage.entry_time(value)
 
 
-def _empty_kind():
-    totals = {'wakes': 0, 'answers': 0}
+def _empty_answers():
+    totals = {'answers': 0}
     for field in pm_session_usage.USAGE_FIELDS:
         totals[field] = 0
+    return totals
+
+
+def _empty_kind():
+    totals = _empty_answers()
+    totals['wakes'] = 0
     return totals
 
 
@@ -168,6 +165,7 @@ def _context_size(totals):
 def summarize_file(path, start, end):
     """Return the fixed usage report for one transcript file and UTC window."""
     kinds = {kind: _empty_kind() for kind in KINDS}
+    before_first_wake = _empty_answers()
     contexts = []
     skipped_lines = 0
     untimed_lines = 0
@@ -199,8 +197,9 @@ def summarize_file(path, start, end):
                         entries_outside += 1
                         continue
                     if current_kind is None:
-                        continue
-                    bucket = kinds[current_kind]
+                        bucket = before_first_wake
+                    else:
+                        bucket = kinds[current_kind]
                     bucket['answers'] += 1
                     for field in pm_session_usage.USAGE_FIELDS:
                         bucket[field] += totals.get(field, 0)
@@ -215,11 +214,14 @@ def summarize_file(path, start, end):
                 text = _wake_text(entry)
                 if text is None:
                     continue
+                kind = classify_wake(text)
+                if kind is None:
+                    continue
                 when = pm_session_usage.entry_time(entry.get('timestamp'))
                 if when is None:
                     untimed_lines += 1
                     continue
-                current_kind = classify_wake(text)
+                current_kind = kind
                 if start <= when <= end:
                     kinds[current_kind]['wakes'] += 1
         except OSError:
@@ -227,6 +229,7 @@ def summarize_file(path, start, end):
     return {
         'schema': SCHEMA,
         'kinds': kinds,
+        'before_first_wake': before_first_wake,
         'context_size_median': _median(contexts),
         'context_size_max': max(contexts) if contexts else None,
         'skipped_lines': skipped_lines,

@@ -84,6 +84,17 @@ def _expected(wakes=0, answers=0, input_tokens=0, output_tokens=0,
     }
 
 
+def _expected_answers(answers=0, input_tokens=0, output_tokens=0,
+                      cache_creation=0, cache_read=0):
+    return {
+        'answers': answers,
+        'input_tokens': input_tokens,
+        'output_tokens': output_tokens,
+        'cache_creation_input_tokens': cache_creation,
+        'cache_read_input_tokens': cache_read,
+    }
+
+
 class SessionWakeUsageTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -104,16 +115,17 @@ class SessionWakeUsageTest(unittest.TestCase):
 
     def test_each_wake_kind_keeps_wakes_answers_and_token_sums_apart(self):
         path = self.transcript('session.jsonl', [
-            _wake('Scheduled sweep: synthetic check', '2026-01-05T10:00:00Z'),
+            _wake('PM SWEEP (schedule: synthetic check',
+                  '2026-01-05T10:00:00Z'),
             _answer('2026-01-05T10:00:01Z', 'msg-1', input_tokens=10,
                     output_tokens=1, cache_creation=2, cache_read=3),
             _answer('2026-01-05T10:00:02Z', 'msg-2', input_tokens=20,
                     output_tokens=2, cache_creation=4, cache_read=6),
-            _wake('Message from another session: synthetic handoff',
+            _wake('Another Claude session sent a message: synthetic handoff',
                   '2026-01-05T10:01:00Z'),
             _answer('2026-01-05T10:01:01Z', 'msg-3', input_tokens=5,
                     output_tokens=3, cache_read=1),
-            _wake('A notice that a background task ended',
+            _wake('<task-notification> synthetic background task ended',
                   '2026-01-05T10:02:00Z'),
             _answer('2026-01-05T10:02:01Z', 'msg-4', input_tokens=30,
                     output_tokens=4, cache_creation=1, cache_read=2),
@@ -144,15 +156,106 @@ class SessionWakeUsageTest(unittest.TestCase):
             swu.OTHER: _expected(
                 1, 1, 7, 6, 1, 2),
         })
+        self.assertEqual(report['before_first_wake'], _expected_answers())
         self.assertEqual(report['context_size_median'], 22.5)
         self.assertEqual(report['context_size_max'], 40)
         self.assertEqual(report['skipped_lines'], 0)
         self.assertEqual(report['untimed_lines'], 0)
         self.assertEqual(report['entries_outside_window'], 1)
 
+    def test_only_real_beginnings_choose_a_kind_even_behind_a_reminder(self):
+        reminder = ('  <system-reminder synthetic="yes">\n'
+                    'synthetic reminder body\n</system-reminder>\n\n')
+        cases = (
+            ('PM SWEEP (schedule synthetic', swu.SCHEDULED_SWEEP),
+            ('Another Claude session sent a message: synthetic',
+             swu.OTHER_SESSION),
+            ('<task-notification> synthetic', swu.BACKGROUND_TASK_ENDED),
+            ('This session is being continued from a previous conversation '
+             'synthetic', swu.CONTEXT_SUMMARISED),
+            ('Please note PM SWEEP (schedule appears later', swu.OTHER),
+            ('Please note Another Claude session sent a message: later',
+             swu.OTHER),
+            ('Please note <task-notification> later', swu.OTHER),
+            ('Please note This session is being continued from a previous '
+             'conversation later', swu.OTHER),
+            ('Scheduled sweep: guessed variant', swu.OTHER),
+            ('Message from another session: guessed variant', swu.OTHER),
+            ('A notice that a background task ended', swu.OTHER),
+        )
+        for text, kind in cases:
+            with self.subTest(text=text):
+                self.assertEqual(swu.classify_wake(text), kind)
+                self.assertEqual(swu.classify_wake(reminder + text), kind)
+        self.assertIsNone(swu.classify_wake('   '))
+        self.assertIsNone(swu.classify_wake(
+            ' <system-reminder synthetic="yes">only reminder'
+            '</system-reminder> '))
+
+    def test_reminder_only_entry_is_no_wake_and_answers_before_first_wake_are_bucketed(self):
+        reminder = ('<system-reminder synthetic="yes">synthetic reminder'
+                    '</system-reminder>')
+        path = self.transcript('session.jsonl', [
+            _wake(reminder, '2026-01-05T10:00:00Z'),
+            _answer('2026-01-05T10:00:01Z', 'msg-before',
+                    input_tokens=1, output_tokens=2, cache_creation=3,
+                    cache_read=4),
+            _wake('  ' + reminder + '\nPM SWEEP (schedule synthetic',
+                  '2026-01-05T10:01:00Z'),
+            _answer('2026-01-05T10:01:01Z', 'msg-one',
+                    input_tokens=5, output_tokens=6),
+            _wake(reminder + ' ' + reminder, '2026-01-05T10:02:00Z'),
+            _answer('2026-01-05T10:02:01Z', 'msg-two',
+                    input_tokens=7, output_tokens=8),
+        ])
+        report = swu.summarize_file(
+            path, swu.parse_window_time(WINDOW_START),
+            swu.parse_window_time(WINDOW_END))
+        self.assertEqual(report['kinds'][swu.SCHEDULED_SWEEP],
+                         _expected(1, 2, 12, 14))
+        self.assertEqual(report['before_first_wake'],
+                         _expected_answers(1, 1, 2, 3, 4))
+        for kind in KINDS:
+            if kind != swu.SCHEDULED_SWEEP:
+                self.assertEqual(report['kinds'][kind], _expected())
+
+    def test_before_first_wake_and_kind_sums_match_pm_window_usage(self):
+        path = self.transcript('session.jsonl', [
+            _answer('2026-01-05T10:00:00Z', 'msg-before', input_tokens=1,
+                    output_tokens=2, cache_creation=3, cache_read=4),
+            _answer('2026-01-05T10:00:01Z', 'msg-before', input_tokens=90,
+                    output_tokens=90),
+            _wake('PM SWEEP (schedule synthetic', '2026-01-05T10:01:00Z'),
+            _answer('2026-01-05T10:01:01Z', 'msg-sweep', input_tokens=5,
+                    output_tokens=6, cache_creation=7, cache_read=8),
+            _wake('Please inspect the synthetic report',
+                  '2026-01-05T10:02:00Z'),
+            _answer('2026-01-05T10:02:01Z', 'msg-other', input_tokens=9,
+                    output_tokens=10),
+            _answer('2026-01-05T11:00:01Z', 'msg-outside', input_tokens=99,
+                    output_tokens=99),
+        ])
+        start = swu.parse_window_time(WINDOW_START)
+        end = swu.parse_window_time(WINDOW_END)
+        report = swu.summarize_file(path, start, end)
+        self.assertEqual(report['before_first_wake'],
+                         _expected_answers(1, 1, 2, 3, 4))
+        with open(path, 'rb') as handle:
+            window = pm_session_usage.summarize_window_usage(
+                handle, start, end)
+        for field in pm_session_usage.USAGE_FIELDS:
+            total = report['before_first_wake'][field] + sum(
+                bucket[field] for bucket in report['kinds'].values())
+            expected = sum(model.get(field, 0)
+                           for model in window['models'].values())
+            self.assertEqual(total, expected, field)
+        answers = report['before_first_wake']['answers'] + sum(
+            bucket['answers'] for bucket in report['kinds'].values())
+        self.assertEqual(answers, window['entries_counted'])
+
     def test_duplicate_message_ids_and_tool_results_do_not_add_answers(self):
         path = self.transcript('session.jsonl', [
-            _wake('Message from another session: synthetic',
+            _wake('Another Claude session sent a message: synthetic',
                   '2026-01-05T10:00:00Z'),
             _answer('2026-01-05T10:00:01Z', 'msg-dup', input_tokens=10,
                     output_tokens=1, cache_creation=2, cache_read=3),
@@ -161,7 +264,7 @@ class SessionWakeUsageTest(unittest.TestCase):
             _tool_result('2026-01-05T10:01:00Z'),
             _answer('2026-01-05T10:01:01Z', 'msg-unique', input_tokens=20,
                     output_tokens=2, cache_creation=3, cache_read=4),
-            _wake('Scheduled sweep: next synthetic check',
+            _wake('PM SWEEP (schedule next synthetic check',
                   '2026-01-05T10:02:00Z'),
             _answer('2026-01-05T10:02:01Z', 'msg-dup', input_tokens=50,
                     output_tokens=5),
@@ -178,17 +281,17 @@ class SessionWakeUsageTest(unittest.TestCase):
 
     def test_window_borders_are_inclusive_and_keep_prior_wake_attribution(self):
         path = self.transcript('session.jsonl', [
-            _wake('Scheduled sweep: starts just before the window',
+            _wake('PM SWEEP (schedule starts just before the window',
                   '2026-01-05T09:59:59Z'),
             _answer('2026-01-05T10:00:00Z', 'msg-at-start',
                     input_tokens=3, output_tokens=1),
-            _wake('Message from another session: synthetic border check',
+            _wake('Another Claude session sent a message: synthetic border check',
                   '2026-01-05T10:10:00Z'),
             _answer('2026-01-05T10:10:00Z', 'msg-at-end',
                     input_tokens=4, output_tokens=2),
             _answer('2026-01-05T10:10:01Z', 'msg-after-end',
                     input_tokens=8, output_tokens=8),
-            _wake('Scheduled sweep: after the window',
+            _wake('PM SWEEP (schedule after the window',
                   '2026-01-05T10:20:00Z'),
         ])
         report = swu.summarize_file(
@@ -202,7 +305,7 @@ class SessionWakeUsageTest(unittest.TestCase):
         self.assertEqual(report['context_size_median'], 3.5)
         self.assertEqual(report['context_size_max'], 4)
         self.assertEqual(
-            'Message from another session: synthetic border check'
+            'Another Claude session sent a message: synthetic border check'
             in json.dumps(report), False)
 
     def test_unreadable_and_untimed_lines_are_counted_and_shown(self):
@@ -213,7 +316,7 @@ class SessionWakeUsageTest(unittest.TestCase):
             '{not json',
             json.dumps([1, 2]),
             _answer(None, 'msg-no-time', input_tokens=90, output_tokens=90),
-            _wake('Scheduled sweep: no timestamp', None),
+            _wake('PM SWEEP (schedule no timestamp', None),
             _answer('2026-01-05T10:00:01Z', 'msg-timed',
                     input_tokens=2, output_tokens=1),
         ])
@@ -234,8 +337,8 @@ class SessionWakeUsageTest(unittest.TestCase):
             _answer('2026-01-05T10:00:01Z', 'msg-1'),
         ])
         second = self.transcript('private-session-two.jsonl', [
-            _wake('Scheduled sweep: first', '2026-01-05T10:01:00Z'),
-            _wake('Scheduled sweep: second', '2026-01-05T10:02:00Z'),
+            _wake('PM SWEEP (schedule first', '2026-01-05T10:01:00Z'),
+            _wake('PM SWEEP (schedule second', '2026-01-05T10:02:00Z'),
         ])
         code, out, err = self.run_main([
             '--start', WINDOW_START, '--end', WINDOW_END,
