@@ -5,10 +5,12 @@ this module holds no second list of them. Added are the files of this npm
 folder that the release build uses. Each file is written at the place it has
 in the repository, so the package tree can be built again from the export.
 
-Only stored files of the commit are read, never the working folder. Every
-file is read before the first write. The helper writes no ``.git``, uses no
-network and starts no program but git for reading. It publishes nothing, and
-its result is no permission to publish.
+Only stored files of the commit are exported, never the working folder. The
+helper files that choose the files and make the digest must be the ones stored
+in that commit, or the export is refused. Every file is read before the first
+write. The helper writes no ``.git``, uses no network and starts no program
+but git for reading. It publishes nothing, and its result is no permission to
+publish.
 """
 
 from __future__ import annotations
@@ -61,10 +63,43 @@ def _commit_entries(repo_root, commit):
     return build_tree._parse_git_tree(proc.stdout)
 
 
+def _require_running_files(repo_root, prefix, entries):
+    """Refuse unless the running helper files are the ones in the commit.
+
+    They choose the exported files and make the digest, so another version of
+    them could give a result that the commit alone does not explain.
+    """
+    running = (
+        ('npm/export_source.py', __file__),
+        ('npm/build_tree.py', build_tree.__file__),
+        ('llmtool/artifact_manifest.py', artifact_manifest.__file__),
+    )
+    advice = 'run the helper from a clean checkout of that commit'
+    for source_rel, running_file in running:
+        path = _repository_path(prefix, source_rel)
+        mode, kind, oid = entries.get(path, (None, None, None))
+        if kind != 'blob' or mode not in build_tree._REGULAR_MODES:
+            raise build_tree.CommitBuildError(
+                f'the commit holds no regular file {path}; {advice}'
+            )
+        try:
+            running_bytes = Path(running_file).read_bytes()
+        except OSError as exc:
+            raise build_tree.CommitBuildError(
+                f'cannot read the running copy of {path}; {advice}'
+            ) from exc
+        if running_bytes != build_tree._read_commit_blobs(repo_root, [oid])[oid]:
+            raise build_tree.CommitBuildError(
+                f'the running copy of {path} differs from the commit; {advice}'
+            )
+
+
 def _select_files(repo_root, source_resolved, commit):
     """Return ``{repository path: object id}`` for the public source."""
     commit = build_tree._require_exact_commit(repo_root, commit)
     prefix = build_tree._commit_source_prefix(repo_root, source_resolved)
+    entries = _commit_entries(repo_root, commit)
+    _require_running_files(repo_root, prefix, entries)
     product = dict(
         build_tree._collect_commit_files(repo_root, source_resolved, commit)
     )
@@ -74,7 +109,6 @@ def _select_files(repo_root, source_resolved, commit):
                 f'required source file missing: {required}'
             )
 
-    entries = _commit_entries(repo_root, commit)
     selected = {}
     for source_rel, oid in product.items():
         path = _repository_path(prefix, source_rel)

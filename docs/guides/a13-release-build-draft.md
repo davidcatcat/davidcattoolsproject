@@ -22,7 +22,7 @@ The helpers named in these steps are on main. The exact commands for the file st
   ```sh
   python3 tools/llmtool/npm/export_source.py tools/llmtool <commit> <source>
   ```
-  `<commit>` is the exact full commit id and `<source>` an empty or absent folder outside the repository.
+  `<commit>` is the exact full commit id and `<source>` an empty or absent folder outside the repository. The helper refuses and writes nothing when the `export_source.py`, `build_tree.py` or `artifact_manifest.py` it runs with differs from the one in that commit or is missing there.
 - **Prints:** the written paths in order and, as the last line, one SHA-256 digest over all paths, sizes and file digests, so that a person can approve exactly this source. A refusal exits 1 with an `error:` line.
 - **No permission:** running it publishes nothing and is no permission to publish. The licence text, the README and the names are not in the export; they are added in the release step.
 
