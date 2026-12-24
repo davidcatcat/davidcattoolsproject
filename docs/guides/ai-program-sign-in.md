@@ -37,7 +37,7 @@
      chmod 700 /path/to/private/claude-config
      ```
 
-  2. Sign in personally at a terminal with `CLAUDE_CONFIG_DIR` set to that folder (as in [pm-remote-claude-account.md](pm-remote-claude-account.md)); no sign-in data goes into any `llmtool` file or into a report:
+  2. Sign in personally at a terminal with `CLAUDE_CONFIG_DIR` set to that folder; no sign-in data goes into any `llmtool` file or into a report:
 
      ```sh
      CLAUDE_CONFIG_DIR=/path/to/private/claude-config claude auth login
