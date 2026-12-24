@@ -6418,6 +6418,27 @@ def _project_review_pending(task_id, record, number, head, executor, current, ve
     return refused
 
 
+def _with_check_causes(refused, causes):
+    """Name the unknown GitHub checks of a REQUIRED_CHECK_UNKNOWN refusal.
+
+    ``causes`` are the (check name, fixed code or None) pairs of
+    project_merge_decision. They are only shown; step and code stay as they
+    are. An unreadable stored record has no check name.
+    """
+    from . import github_run_binding
+    if refused['codes'] != ['REQUIRED_CHECK_UNKNOWN'] or not causes:
+        return refused
+    refused['check_causes'] = [
+        {'cause': code} if name is None else {'check': name, 'cause': code}
+        for name, code in causes]
+    if any(code == github_run_binding.GITHUB_RUN_BINDING_EVENT_NOT_PUSH
+           for _name, code in causes):
+        refused['message'] = (
+            'Only a run that a push event started at the published commit counts for a '
+            'GitHub check. The guide a13-github-checks.md has the way out.')
+    return refused
+
+
 def _advance_project_review(project, record, store, plan, dispatch, repair):
     """Return a step to stop here, or an exact-head FormalPass for the decision."""
     from .merge_gate_decision import FormalPass
@@ -6493,7 +6514,8 @@ def _advance_project_review(project, record, store, plan, dispatch, repair):
             if judged is not None and not judged.allowed:
                 code = ('REQUIRED_CHECK_UNKNOWN' if judged.unreadable
                         else judged.code or 'PROJECT_REVIEW_INVALID')
-                return _advance_refused(task_id, code), None
+                return _with_check_causes(
+                    _advance_refused(task_id, code), judged.causes), None
         if not plan:
             output = dispatch(store=store, task_id=task_id, executor_task=executor,
                               pr_number=number, version=version)
@@ -6778,7 +6800,7 @@ def _advance_project_merge(project, record, store, guard, plan, dispatch, repair
             refused['message'] = (
                 f'This project has no checks, so llmtool does not merge pull request '
                 f'#{number}. You can merge it on GitHub.')
-        return refused
+        return _with_check_causes(refused, decision.causes)
     if not decision.formal_review_required:
         refused = _project_security_refusal(project, record, number, head)
         if refused is not None:
@@ -13203,6 +13225,11 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
         if ('MERGE_PR_CONFLICT' in planned['codes'] and
                 type(result.get('conflict')) is dict):
             planned['conflict'] = result['conflict']
+        if type(result.get('check_causes')) is list:
+            # #2793: the unknown GitHub checks, as the real advance names them.
+            planned['check_causes'] = result['check_causes']
+            if type(result.get('message')) is str:
+                planned['message'] = result['message']
         if ((SAME_OUT_OF_WRITE_FAILURE in planned['codes'] or
                 SAME_OUT_OF_READ_FAILURE in planned['codes']) and
                 type(result.get('next')) is str):
