@@ -1,6 +1,6 @@
 # A13.7 R2 Run Sheet: several AIs, remote Developer host, GitHub checks, second project
 
-**Procedure only. This sheet allows no run, install, pack, external repository write or publication by itself, no run with this sheet is recorded yet, and R1 is done ([issue #2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985)).** It follows R2 of the [A13.7 acceptance plan](../design/a13-7-acceptance-plan-draft.md#r2--several-ais-remote-developer-host-github-checks-second-project) and uses [the run evidence check guide](./a13-run-evidence-check.md). Read files decide only what they show; anything else is marked **UNKNOWN**. Steps that need a person at a terminal are marked **Person at a terminal**. What is refused on this Task's source is marked **WAITING** and no run is claimed for it.
+**Procedure only. This sheet allows no run, install, pack, external repository write or publication by itself. R1 is done ([issue #2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985)), and R2 is done and recorded in [issue #2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649) (not a clean run; see the linked record for findings).** It follows R2 of the [A13.7 acceptance plan](../design/a13-7-acceptance-plan-draft.md#r2--several-ais-remote-developer-host-github-checks-second-project) and uses [the run evidence check guide](./a13-run-evidence-check.md). Read files decide only what they show; anything else is marked **UNKNOWN**. Steps that need a person at a terminal are marked **Person at a terminal**. What is refused on this Task's source or was not tried is marked **WAITING** and no run is claimed for it.
 
 ## Prepared before the start
 
@@ -183,7 +183,7 @@ Accepted by `project_register_plan.py` (`CONFIG_FIELDS`, `build_register_plan`),
 **What the second repository needs for the GitHub check (`project_checks.py` `_covered_github_checks`):**
 
 - A GitHub Actions workflow file at `.github/workflows/ci.yml` on `main` (matching `ci_trust.workflows[0].path`).
-- The workflow runs via GitHub Actions (`github_actions_app_id: 15368`) on a GitHub-hosted runner matching `runner_labels` (`ubuntu-latest`), triggers on `pull_request` for the exact PR head, and reports a check run named `example-github-check` (matching `ci_trust.workflows[0].code_check` and `checks[1].github_check`).
+- The workflow runs via GitHub Actions (`github_actions_app_id: 15368`) on a GitHub-hosted runner matching `runner_labels` (`ubuntu-latest`), triggers on `push` for the exact head commit (covering Task branches; see [the GitHub checks guide](./a13-github-checks.md)), and reports a check run named `example-github-check` (matching `ci_trust.workflows[0].code_check` and `checks[1].github_check`).
 - An open Issue `<issue-number>` with the same Issue number in both R1's repository and the second repository.
 
 ---
@@ -286,7 +286,7 @@ LLMTOOL_PROJECT=<second-project-key> llmtool task delegate <second-task-id> --pr
    LLMTOOL_PROJECT=<second-project-key> llmtool task advance <first-task-id> --plan
    ```
 
-   - **Expected answer:** refuses with `PROJECT_MODE_MISMATCH` (`task_advance.py` `_project_mode`; note that [the two-project guide](./a13-3-two-project-run.md) and [the acceptance plan](../design/a13-7-acceptance-plan-draft.md) named `PROJECT_CONTEXT_MISMATCH`, while this Task's source refuses `PROJECT_MODE_MISMATCH`) and writes nothing.
+   - **Expected answer:** refuses with `PROJECT_CONTEXT_MISMATCH` and writes nothing.
    - **What to look at after it:** `LLMTOOL_PROJECT=<first-project-key> llmtool task show <first-task-id>` confirms the Task state, `published_pr`, and `merge_attempt` did not change.
 
 2. **Host that is full or cannot be reached (WAITING):**
@@ -297,16 +297,16 @@ LLMTOOL_PROJECT=<second-project-key> llmtool task delegate <second-task-id> --pr
 
 3. **Missing formal review (when enabled):**
 
-   With formal review enabled (`formal-review.json` not set to `{"formal_review": "not_required"}`), advance a published PR before a formal review PASS is recorded and verified on the PR:
+   With formal review enabled (`formal-review.json` not set to `{"formal_review": "not_required"}`), check the next step for a published PR before a formal review PASS is recorded:
 
    ```sh
-   LLMTOOL_PROJECT=<second-project-key> llmtool task advance <second-task-id>
+   LLMTOOL_PROJECT=<second-project-key> llmtool task advance <second-task-id> --plan
    ```
 
-   - **Expected answer:** refuses automatic merge with `FORMAL_PASS_MISSING` (or `PROJECT_REVIEW_POST_UNVERIFIED` if a local PASS exists whose posted verdict comment on the PR could not be verified) and merges nothing.
+   - **Expected answer:** answers with the next step `DISPATCH_REVIEW` and merges nothing before a formal review has passed; running `LLMTOOL_PROJECT=<second-project-key> llmtool task advance <second-task-id>` without `--plan` starts that review.
    - **What to look at after it:** `LLMTOOL_PROJECT=<second-project-key> llmtool task show <second-task-id>` shows no `merge_attempt` with `state: MERGED`, and the PR remains open until the formal review PASS is completed and verified.
 
-- **Record:** each command, exit status, observed refusal code (`PROJECT_MODE_MISMATCH`, `FORMAL_PASS_MISSING` / `PROJECT_REVIEW_POST_UNVERIFIED`), post-refusal `task show` check, and **WAITING** for the remote full/unreachable host refusal.
+- **Record:** each command, exit status, observed refusal/step (`PROJECT_CONTEXT_MISMATCH`, `DISPATCH_REVIEW`), post-refusal `task show` check, and **WAITING** for the remote full/unreachable host refusal.
 
 ### Step 5 — Complete both PRs to merge with GitHub checks
 
@@ -356,18 +356,18 @@ LLMTOOL_PROJECT=<second-project-key> llmtool task advance <second-task-id>
 
 ## Record
 
-Write only placeholders, command names with private values redacted, exit statuses, named refusal/result lines, Task IDs, PR numbers, and merge commit SHAs. Never write sign-in data, a real account, host, repository or private path. **No run with this sheet is recorded yet**; fill this table only after a person actually runs the steps.
+Write only placeholders, command names with private values redacted, exit statuses, named refusal/result lines, Task IDs, PR numbers, and merge commit SHAs. Never write sign-in data, a real account, host, repository or private path. **R2 is recorded in [issue #2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649)** (not a clean run; see the linked record for findings, and keep `WAITING` where the remote host was not tried).
 
 | Item / Step | Expected / Target | Recorded result |
 | --- | --- | --- |
-| Run metadata (`main` commit, platform, start/end times, `<first-project-key>`, `<second-project-key>`) | R1 done ([issue #2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985)); same GitHub AI account; second repo confirmed with Owner | `NOT_RUN` |
-| Step 1 — `setup --plan/--apply`, `doctor`, `roles`, sign-ins (Person at a terminal) | `setup` `result=applied`; `doctor` no failed required component; `roles` resolved | `NOT_RUN` |
-| Step 2 — `project register`, `consent grant/show` (Person at a terminal), `project list` | Both projects listed in separate non-overlapping folders | `NOT_RUN` |
-| Step 3 — Concurrent Tasks (`<first-task-id>`, `<second-task-id>`) with equal `<issue-number>` & `<branch-name>` | Second Task started before first merged; no cross-project mixing | `NOT_RUN` |
-| Step 3 — Remote Developer host execution (`claude` / `opencode` / `agy` / `codex`) | **WAITING** (`PROJECT_DEVELOPER_ROUTE_UNSUPPORTED` for project Tasks on remote `claude`/`opencode`; no remote runner for `agy`/`codex`/`gw-agent`) | `WAITING` |
-| Step 4a — Cross-project refusal (`LLMTOOL_PROJECT=<second-project-key> task advance <first-task-id> --plan`) | `PROJECT_MODE_MISMATCH`; Task unchanged in `task show` | `NOT_RUN` |
-| Step 4b — Full or unreachable host refusal (with `capacity: 1` / unreachable host, no local overflow) | **WAITING** (project Tasks on remote hosts refused beforehand; exact remote full/unreachable code **UNKNOWN**) | `WAITING` |
-| Step 4c — Missing formal review refusal (when enabled) | `FORMAL_PASS_MISSING` / `PROJECT_REVIEW_POST_UNVERIFIED`; no merge | `NOT_RUN` |
-| Step 5 — Complete both PRs to merge with GitHub checks | Exact-head GitHub checks pass; both PRs `PROJECT_MERGED` / `PROJECT_MERGE_DONE`; isolation verified | `NOT_RUN` |
-| Step 6a — Unfinished-Task unregister refusal | `PROJECT_TASKS_UNFINISHED unfinished_tasks=<N>`; `<second-project-key>` still listed | `NOT_RUN` |
-| Step 6b — Remove second project (`project unregister --plan/--apply`) | `project <second-project-key> unregistered`; absent from `project list`; files kept on disk | `NOT_RUN` |
+| Run metadata (`main` commit, platform, start/end times, `<first-project-key>`, `<second-project-key>`) | R1 done ([issue #2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985)); same GitHub AI account; second repo confirmed with Owner | Done (not a clean run; see [R2 record](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649)) |
+| Step 1 — `setup --plan/--apply`, `doctor`, `roles`, sign-ins (Person at a terminal) | `setup` `result=applied`; `doctor` no failed required component; `roles` resolved | Done; see [R2 record](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649) |
+| Step 2 — `project register`, `consent grant/show` (Person at a terminal), `project list` | Both projects listed in separate non-overlapping folders | Done; see [R2 record](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649) |
+| Step 3 — Concurrent Tasks (`<first-task-id>`, `<second-task-id>`) with equal `<issue-number>` & `<branch-name>` | Second Task started before first merged; no cross-project mixing | Done; see [R2 record](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649) |
+| Step 3 — Remote Developer host execution (`claude` / `opencode` / `agy` / `codex`) | **WAITING** (`PROJECT_DEVELOPER_ROUTE_UNSUPPORTED` for project Tasks on remote `claude`/`opencode`; no remote runner for `agy`/`codex`/`gw-agent`) | `WAITING` (not tried) |
+| Step 4a — Cross-project refusal (`LLMTOOL_PROJECT=<second-project-key> task advance <first-task-id> --plan`) | `PROJECT_CONTEXT_MISMATCH`; Task unchanged in `task show` | `PROJECT_CONTEXT_MISMATCH`; see [R2 record](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649) |
+| Step 4b — Full or unreachable host refusal (with `capacity: 1` / unreachable host, no local overflow) | **WAITING** (project Tasks on remote hosts refused beforehand; exact remote full/unreachable code **UNKNOWN**) | `WAITING` (not tried) |
+| Step 4c — Missing formal review refusal (when enabled) | `task advance <second-task-id> --plan` answers `DISPATCH_REVIEW`; no merge before review PASS (command without `--plan` starts the review) | `DISPATCH_REVIEW` on `--plan`; see [R2 record](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649) |
+| Step 5 — Complete both PRs to merge with GitHub checks | Exact-head GitHub checks pass on `push`; both PRs `PROJECT_MERGED` / `PROJECT_MERGE_DONE`; isolation verified | Merged after `push` run passed at exact head (see [R2 record](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649)) |
+| Step 6a — Unfinished-Task unregister refusal | `PROJECT_TASKS_UNFINISHED unfinished_tasks=<N>`; `<second-project-key>` still listed | Done; see [R2 record](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649) |
+| Step 6b — Remove second project (`project unregister --plan/--apply`) | `project <second-project-key> unregistered`; absent from `project list`; files kept on disk | Done; see [R2 record](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649) |

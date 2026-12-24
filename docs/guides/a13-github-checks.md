@@ -7,45 +7,62 @@ the entries in `checks` whose `mode` is `"github"`. Put both parts in the
 project config file described in the [install guide](./a13-install-guide-draft.md)
 (Step 6, "Register a project").
 
-**Not yet shown in a real run.** Reading a project's GitHub checks at merge
-time is merged on main by pull request 4824 (merge `1a883704`), but no real run
-of that path is recorded. The rules below are what the code on main does; they
-are not a report of an observed end-to-end run.
+**Shown in run R2.** In [run R2](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649),
+one registered project with one GitHub check was merged after a `push` workflow
+run passed at the exact head commit. The rules below are what the code on main
+does.
 
 ## When GitHub checks fit, and when a local check is simpler
 
-Use a GitHub check when the check already runs in GitHub Actions on the pull
-request and you want llmtool to judge the result GitHub reports for that exact
-head commit. llmtool does not run the check itself: it reads the result through
-`gh` when it decides the merge. A GitHub check needs a workflow in your
-repository, a `ci_trust` entry that names that workflow, and a `checks` entry
-whose `github_check` names a check that the workflow covers.
+Use a GitHub check when the check already runs in GitHub Actions on a `push`
+event for the branch's head commit and you want llmtool to judge the result
+GitHub reports for that exact head commit. llmtool does not run the check
+itself: it reads the result through `gh` when it decides the merge. A GitHub
+check needs a workflow in your repository, a `ci_trust` entry that names that
+workflow, and a `checks` entry whose `github_check` names a check that the
+workflow covers.
 
 Use a local check (`"mode": "local"` with a `"command"` list) when a short
 command can run on your own machine with no GitHub Actions workflow. Local
 checks need no `ci_trust` entry, run during the publish step, and are stored
 in the project's check record. A GitHub check is only worth the extra setup
-when the command already runs in CI or you specifically need GitHub's check
-result for the pull request head.
+when the command already runs in CI on `push` or you specifically need GitHub's
+check result for the pushed head commit.
 
 ## What to look up on GitHub first
 
-Before writing the settings, open the repository and the pull request on
+Before writing the settings, open the repository and a `push` Actions run on
 GitHub and note:
 
-1. **The workflow file path.** It must be a file under
+1. **The workflow trigger (`push` only).** A GitHub check counts only when it
+   comes from a workflow run that a `push` event started at the exact head
+   commit (`github_run_binding.py`, `run_binding`). A run that a `pull_request`
+   event started tests a merge of the branch with its base, so its passing
+   check is judged `unknown` and the automatic merge is refused with
+   `REQUIRED_CHECK_UNKNOWN`. Use a `push` trigger that covers the branches of
+   Tasks (including branch names with `/`):
+
+   ```yaml
+   on:
+     push:
+       branches:
+         - "**"
+   ```
+
+2. **The workflow file path.** It must be a file under
    `.github/workflows/` in the repository, for example
    `.github/workflows/ci.yml` (or `.yaml`). This is the `path` of a workflow
    entry in `ci_trust`.
-2. **The exact check name GitHub displays.** On the pull request's Checks tab
-   (or an Actions run), copy the check-run or job name exactly, for example
-   `unit-tests`. The same string goes into a workflow's `code_check` or
-   `docs_check` and into a check entry's `github_check`.
-3. **The runner.** Decide whether the workflow runs on GitHub-hosted runners
+3. **The exact check name GitHub displays.** On a `push` Actions run (or the
+   pull request's Checks tab for that `push` check run), copy the check-run or
+   job name exactly, for example `unit-tests`. The same string goes into a
+   workflow's `code_check` or `docs_check` and into a check entry's
+   `github_check`.
+4. **The runner.** Decide whether the workflow runs on GitHub-hosted runners
    (for example `ubuntu-latest`) or self-hosted runners, and copy the runner
    labels or runner names the workflow uses. The runner fields you may write
    depend on `mode`.
-4. **The app id.** GitHub Actions runs as app id `15368`. The validator only
+5. **The app id.** GitHub Actions runs as app id `15368`. The validator only
    accepts that value for `github_actions_app_id`; check runs from another
    app are ignored.
 
@@ -222,8 +239,9 @@ bind the run to the configured workflow path. The result is then mapped as
 follows:
 
 - **Passed:** GitHub reports the run completed with conclusion `success`, and
-  the workflow run is bound to the configured workflow path, repository, head
-  and app id. Only then is the check evidence `passed`.
+  the workflow run is bound by `github_run_binding.py` (`run_binding`) to a
+  `push` event at the exact head commit, the configured workflow path, the
+  repository and app id. Only then is the check evidence `passed`.
 - **Failed:** GitHub reports the run completed with conclusion `failure` or
   `timed_out`. The check evidence is `failed`, never passed.
 - **Still running:** GitHub reports the run status as `queued`,
@@ -233,10 +251,14 @@ follows:
   and app id, or the run completed with conclusion `skipped`, `neutral`,
   `cancelled`, `stale` or `action_required`. The check evidence is `missing`,
   never passed.
-- **Unknown:** a passing check run whose workflow binding is not confirmed, a
-  malformed or incomplete listing, a read failure, a rate-limit or permission
-  refusal, an oversized answer, or an unavailable `gh` sign-in all fail
-  closed as `unknown`, never passed.
+- **Unknown:** a passing check run started by a `pull_request` event (which
+  tests a merge of the branch with its base rather than the exact head commit,
+  so `github_run_binding.py` `run_binding` refuses it as
+  `GITHUB_RUN_BINDING_EVENT_NOT_PUSH` and the merge is refused with
+  `REQUIRED_CHECK_UNKNOWN`), any other passing check run whose workflow binding
+  is not confirmed, a malformed or incomplete listing, a read failure, a
+  rate-limit or permission refusal, an oversized answer, or an unavailable `gh`
+  sign-in all fail closed as `unknown`, never passed.
 
 A check that is `failed`, `pending`, `missing` or `unknown` is not a passed
 required check, so the automatic merge is not allowed. After a failed check,
@@ -244,8 +266,12 @@ fix the code and let GitHub run it again on the new head; while a check is
 still running, wait for it to finish and run the advance again; for a missing
 check, confirm the workflow actually runs on that head and that the configured
 `github_check` name, workflow path, runner and app id match it; for an unknown
-result, check the AI account's `gh` sign-in and access to the repository, then
-try the advance again.
+result caused by a `pull_request` trigger (`REQUIRED_CHECK_UNKNOWN`), change
+the workflow trigger on the target branch to `push` (covering Task branches)
+and start a new Task from there, because the commit of the old Task still
+holds the old workflow file and no `push` run can come for it; for any other
+unknown result, check the AI account's `gh` sign-in and access to the
+repository, then try the advance again.
 
 ## What cannot be changed later with `project update`
 
