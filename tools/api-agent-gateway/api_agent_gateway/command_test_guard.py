@@ -129,7 +129,12 @@ def _shell_lines(command: str) -> str:
                     out[slot] = shlex.quote('\n'.join(body_lines))
                 pending_heredocs.clear()
             continue
-        if c == '<' and command[i:i + 2] == '<<' and command[i:i + 3] != '<<<':
+        if c == '<' and command[i:i + 3] == '<<<':
+            out.append('<<<')
+            word_start = True
+            i += 3
+            continue
+        if c == '<' and command[i:i + 2] == '<<':
             strip_tabs = command[i + 2:i + 3] == '-'
             delim_start = i + (3 if strip_tabs else 2)
             delimiter, next_i = _read_heredoc_delimiter(command, delim_start)
