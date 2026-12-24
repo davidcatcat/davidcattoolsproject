@@ -56,6 +56,7 @@ from .owner_inbox_cli import add_owner_inbox_parser, run_owner_inbox
 from .consent_cli import add_consent_parser, run_consent
 from .idle_route_notes import add_idle_note_parser, run_idle_note
 from . import dead_run_closure_cli
+from .guide_cli import add_guide_parser, run_guide
 
 
 TASK_ACTIONS = {
@@ -254,6 +255,7 @@ def parser_for_cli():
     add_lifecycle_parser(sub)
     add_owner_inbox_parser(sub)
     add_consent_parser(sub)
+    add_guide_parser(sub)
     validate = sub.add_parser("validate", help="Assess commands or Context Packets offline; never execute")
     actions = validate.add_subparsers(dest="action", required=True)
     command = actions.add_parser("command", help="Classify a suggested command as data")
@@ -716,6 +718,9 @@ def main(argv=None):
         if args.command == 'roles':
             # Read-only: resolves and prints; never writes config or needs fresh source.
             return run_roles(args)
+        if args.command == 'guide':
+            # Read-only: lists or prints one guide page; no config or fresh source.
+            return run_guide(args)
         if args.command == 'dispatch-check':
             return run_dispatch_check(args)
         if args.command == 'worker-quota-recovered':
