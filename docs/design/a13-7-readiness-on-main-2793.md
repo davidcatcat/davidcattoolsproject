@@ -7,9 +7,12 @@ on main `bbe337ac`. It answers the three questions of the Task in the form of
 the read set. This page changes no code, no setting and no other page, and
 decides nothing for the Owner. For the current state of what still stops R1,
 R2 and R3, see
-[State after the last pieces for R1, 2026-12-23](#state-after-the-last-pieces-for-r1-2026-12-23).
-See also [State after run R1, 2026-12-23](#state-after-run-r1-2026-12-23), the
-recorded run.
+[State after the last pieces for R1, 2026-12-23](#state-after-the-last-pieces-for-r1-2026-12-23),
+[State after run R1, 2026-12-23](#state-after-run-r1-2026-12-23), and
+[State after run R2, 2026-12-24](#state-after-run-r2-2026-12-24) (where R2 is
+**done** on 2026-12-24 in [issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649),
+and version 1 does not support a remote Developer host for a user's own
+project).
 
 State sources for the step tables below are the page named in the command
 column and the stops in section 3; a `ready` state rests on the command and
@@ -728,6 +731,21 @@ Shown: install; setup by plan and apply, and a second apply with a changed input
 Not shown: a formal review, Claude as Reviewer, a check on GitHub, a private repository, a remote host, another AI as Developer.
 
 R1 is done with these limits. The earlier-run point of R2 is therefore met. Where it differs from the text above, this section applies.
+
+## State after run R2, 2026-12-24
+
+Run R2 is **done** on 2026-12-24, recorded in [issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649). The run was not a clean one, and its findings are in the record.
+
+On 2026-12-24, the Owner decided (a relayed answer from the chat with the Owner, not a comment by the Owner) that version 1 does not support the development of a user's own project on a remote host: the work for it, `#4478`, waits for a later version, and a project Task on a remote Claude or OpenCode host stays refused with `PROJECT_DEVELOPER_ROUTE_UNSUPPORTED` (`task_submission_cli.py`: `_refuse_project_remote_claude_at_delegate`, `_refuse_project_remote_claude`, `_refuse_project_remote_opencode_at_delegate`).
+
+Therefore:
+
+- The parts of R2 on a remote Developer host and on a full or unreachable host are **out of scope for version 1** and no longer waiting.
+- The other points of R2 are **done**, with the record in [issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649).
+- Checks with mode `remote`, which run R3 covers, are not touched by this decision and stay as they are; so do remote hosts for the development of `llmtool` itself.
+- On the same day (2026-12-24), the Owner also decided on one further run before the release: Claude is the PM in a separate account, the user only talks in the chat, and the run fails when the user must paste a command, sign-ins apart.
+
+Where it differs from the text above, this section applies.
 
 ## Questions only the Owner can answer
 
