@@ -1,6 +1,6 @@
 # A13.7 R3 Run Sheet: remote test back end, update, rollback and uninstall
 
-**Procedure only. This sheet allows no run, install, pack or publication by itself, and no run with this sheet is recorded yet.** R1 ([issue #2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985)) and R2 ([issue #2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649)) ran on macOS on Intel; R3 has not run yet. It follows R3 of the [A13.7 acceptance plan](../design/a13-7-acceptance-plan-draft.md#r3--remote-test-back-end-update-rollback-and-uninstall) and uses [the run evidence check guide](./a13-run-evidence-check.md). The R1 sheet is named as plain text here: `docs/guides/a13-r1-run-sheet.md` (not linked). Read pages decide only what they show; anything else is marked **UNKNOWN**. Steps that need a person answering a prompt are marked **Person at a terminal**.
+**Procedure only. This sheet allows no run, install, pack or publication by itself.** R1 ([issue #2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985)), R2 ([issue #2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649)), and R3 ([issue #2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769)) ran on macOS on Intel. It follows R3 of the [A13.7 acceptance plan](../design/a13-7-acceptance-plan-draft.md#r3--remote-test-back-end-update-rollback-and-uninstall) and uses [the run evidence check guide](./a13-run-evidence-check.md). The R1 sheet is named as plain text here: `docs/guides/a13-r1-run-sheet.md` (not linked). Read pages decide only what they show; anything else is marked **UNKNOWN**. Steps that need a person answering a prompt are marked **Person at a terminal**.
 
 ## Prepared before the start
 
@@ -15,7 +15,7 @@
 - In `<project-config-file>`, the project declares a check with mode `remote` in `checks` as an object with `"name": "<check-name>"`, `"mode": "remote"`, and `"command": ["<prog>", ...]` (a non-empty list of non-empty strings, with no `github_check`; `required` may be omitted or `true`; `project_checks.py` `validate_project_checks`). For the Task flow in Step 2, `permissions` must set `worktree_write`, `branch_push`, `pull_request_write`, and `merge` to `true`, `data_class` and `allowed_providers` must allow the chosen Developer route, and R1 showed that all of the following are needed before the first Task:
   - A sign-in of the AI (`claude auth login` and `claude auth status` with `CLAUDE_CONFIG_DIR` on a private `0700` folder) in the account of the run, and its entry in `<home>/.config/llmtool/config.yaml` (`accounts.<name>.kind: claude`, `config_dir`, and `roles.claude-developer.account`; `user_config_claude_plan.py` `check_section`, `planned_document`, `role_config.py` `resolve_role`). `llmtool setup` writes `config.yaml` from `claude_account` when `config.yaml` is absent; if `config.yaml` already exists and does not match, `setup` refuses with `USER_CONFIG_PLAN_CLAUDE_ENTRY_BY_HAND` and the entry is added by hand.
   - One Worker allowed (`claude-developer` set to `"ALLOWED"` with `"decided_by": "User"` and `"evidence": "local-setting"` in `<home>/.config/llmtool/worker-dispatch.json`).
-  - A PM session started in `<project-checkout>` with `CLAUDE_CONFIG_DIR` set (or `--pm-session-id` / `CLAUDE_CODE_SESSION_ID` via `pm_caller.py` `resolve_caller_session`; [Your first project Task](./a13-first-project-task.md)).
+  - A PM session started in `<project-checkout>` with `CLAUDE_CONFIG_DIR` set (or `--pm-session-id` / `CLAUDE_CODE_SESSION_ID` via `pm_caller.py` `resolve_caller_session`; [Your first project Task](./a13-first-project-task.md)). The shell in which `llmtool task record-pm` runs also needs `CLAUDE_CONFIG_DIR` set to the same folder as the session, also when `--pm-session-id` or `CLAUDE_CODE_SESSION_ID` is given.
   - Local check programs named by their full path (for example `"/bin/echo"`), because local checks run with an empty caller environment and a short fixed search path (`project_check_step.py` `run_project_local_check`).
   - `developer-routes.json`, and (if skipping formal review) `<home>/.config/llmtool/formal-review.json` set to `{"formal_review": "not_required"}` ([Your first project Task](./a13-first-project-task.md)).
 - An unfinished Task record is needed to show that update, restore and uninstall keep an unfinished Task. Before taking the before-state of Step 3, the person records one more Task for a second open Issue (`<second-issue-number>`) of the project with `llmtool task record-pm` and starts no Developer for it, and notes its Task ID (`<unfinished-task-id>`) and record path (`<task-record>`).
@@ -229,7 +229,7 @@ This finishes Step 1. `llmtool setup` can write `<home>/.config/llmtool/remote-c
 
 ### Step 2 — Run one real Issue to a merged PR with the remote test back end
 
-**No run is recorded here.** What the [Advisor ruling](../design/a13-2-remote-mode-options.md#5-advisor-ruling-2026-12-23) settles:
+**Run R3 (2026-12-24) is recorded in [issue #2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769).** What the [Advisor ruling](../design/a13-2-remote-mode-options.md#5-advisor-ruling-2026-12-23) settles:
 
 - The first and only `remote` runner is a host the user owns and reaches over SSH. A user-hosted daemon and other CI systems are not part of the first release; a self-hosted GitHub Actions runner is mode `github`, never `remote`.
 - The user's per-project setting names an `ssh` place in the user's `places.json`; the project's trust document names only `mode: "remote"` and `command`. No Owner host is a default and SSH keys stay where the user's SSH keeps them.
@@ -247,7 +247,7 @@ What the code on `main` does now:
 
 **Commands from the Issue to the merge:**
 
-Allow one Worker in `<home>/.config/llmtool/worker-dispatch.json` (`"ALLOWED"`, `"decided_by": "User"`, `"evidence": "local-setting"`), verify with `llmtool doctor --json`, prepare `task-spec.json`, record the Task for `<issue-number>`, create the worktree, start the Developer, and advance through publish, remote checks, review (if required), merge, and worktree cleanup:
+Allow one Worker in `<home>/.config/llmtool/worker-dispatch.json` (`"ALLOWED"`, `"decided_by": "User"`, `"evidence": "local-setting"`), verify with `llmtool doctor --json`, prepare `task-spec.json`, record the Task for `<issue-number>` (the shell in which `llmtool task record-pm` runs needs `CLAUDE_CONFIG_DIR` set to the same folder as the PM session, also when `--pm-session-id` or `CLAUDE_CODE_SESSION_ID` is given, `pm_caller.py` `resolve_caller_session`), create the worktree, start the Developer, and advance through publish, remote checks, review (if required), merge, and worktree cleanup:
 
 ```sh
 llmtool doctor --json
@@ -287,7 +287,7 @@ Any refusal stops the step without merging and prints a fixed code (see [Remote 
 
 **What the record of the run holds:**
 
-Record only placeholders (`<project-key>`, `<task-id>`, `<remote-host>`, `<account>`, `<home>`, `<private-repo>`), command names with private values redacted, exit statuses, named result/refusal codes, check names, PR number, and merge SHA; never record a real host name, SSH login, repository slug, or path. `project_remote_checks.py` `run_project_remote_checks` itself stores only the decision, check names, outcomes, and fixed codes in `remote-record.json`, with no host, user, path, or check output.
+Record only placeholders (`<project-key>`, `<task-id>`, `<remote-host>`, `<account>`, `<home>`, `<private-repo>`), command names with private values redacted, exit statuses, named result/refusal codes, check names, PR number, and merge SHA; never record a real host name, SSH login, repository slug, or path. `project_remote_checks.py` `run_project_remote_checks` itself stores only the decision, check names, outcomes, and fixed codes in `remote-record.json`, with no host, user, path, or check output. `remote-record.json` lies under the configuration folder (`<home>/.config/llmtool/project-check-records/...`, as `project_check_store.py` `_resolve_config_dir` has it) and not under the state folder, and this record is read before the check is counted.
 
 ### Step 3 — Back up per-user files and update to the newer package version
 
@@ -297,7 +297,7 @@ Before taking the before-state, record one more Task for a second open Issue (`<
 LLMTOOL_PROJECT=<project-key> llmtool task record-pm --stdin-json --issue <second-issue-number> < task-spec-2.json
 ```
 
-This writes an unfinished Task record (`<task-record>`, in state `PM_RESPONDED` with no Developer started). Note its path and SHA-256 digest in the before-state, then take the before-state names, presence and SHA-256 digests of the remaining items for the record table (never file content), and run:
+This writes an unfinished Task record (`<task-record>`, in state `PM_RESPONDED` with no Developer started). Because `place-id-endpoints.json` and its lock file (`place_catalogue.py` `history_path_for`, `read_place_catalogue`) appear at the first command that reads `places.json`, take the before-state after such a command (for example `llmtool doctor`). Note the unfinished Task record's path and SHA-256 digest in the before-state, then take the before-state names, presence and SHA-256 digests of the remaining items for the record table (never file content), and run:
 
 ```sh
 llmtool lifecycle inventory
@@ -343,7 +343,7 @@ mv <home>/<prefix>/lib/node_modules/<PACKAGE_NAME>/artifact-manifest.json.interr
 **Expected answers:**
 
 - With the manifest missing but valid install metadata present, the write commands that call `installed_write_gate.require_fresh_install` refuse before writing: `lifecycle backup`, `setup --apply` (any `setup` without `--plan`), `project register --apply`, and likewise `lifecycle restore`, `project update`, `project unregister`, `user-config --apply`, `consent grant`, `consent revoke`, `configure`, `config init`, `trust init`, and fresh-source `task` writes. They exit `1` and print `llmtool: LLMTOOL_ARTIFACT_IDENTITY_MISMATCH` for this incomplete state (other incomplete metadata or manifest states return their fixed `LLMTOOL_ARTIFACT_*` code, or `LLMTOOL_ARTIFACT_FRESHNESS_UNKNOWN` when the state is not a recognized code). No file is written and no environment override bypasses the refusal.
-- Read-only commands still answer: `doctor`, `roles`, `uninstall-report`, `lifecycle inventory`, `lifecycle check <backup-dir>`, `setup --plan`, `project list`, `config path` and `help`. `uninstall-report` exits `0` and shows `install state: LLMTOOL_ARTIFACT_IDENTITY_MISMATCH`; it changes nothing. Record the refusal lines and exit statuses.
+- Read-only commands still answer: `doctor`, `roles`, `uninstall-report`, `lifecycle inventory`, `lifecycle check <backup-dir>`, `setup --plan`, `project list`, `config path` and `help`. Note two exit `1` answers: `llmtool roles` ends with exit `1` also with a complete package when `gw-agent` is not set up, and `llmtool setup --plan --user-config <user-config-file>` answers but ends with exit `1` and `WORKER_POLICY_INVALID` while the package is incomplete, because `worker_dispatch.py` (`_installed_layout`, `_is_packed_tree_layout`) counts the user's own rows of the policy file only in a complete installed copy (with `artifact-manifest.json` present), so the policy file is not at fault and is not changed. `uninstall-report` exits `0` and shows `install state: LLMTOOL_ARTIFACT_IDENTITY_MISMATCH`; it changes nothing. Record the refusal lines and exit statuses.
 - Moving the one file back restores the complete newer package. Verify with `llmtool uninstall-report` that it again shows `installed artifact (verified)` before Step 5. The install guide's way forward from an incomplete package is reinstalling the complete package; installing the complete earlier package in Step 5 also replaces the tree.
 
 ### Step 5 — Go back to the earlier package version and restore the backup
@@ -386,7 +386,7 @@ Here `<PACKAGE_NAME>` is the name in the packed `package.json` (on `main`, `llmt
 
 ## Record
 
-Write only placeholders, command names with private values redacted, exit statuses, named refusal/result lines, package versions/digests, backup folder placeholders, and the table below. Never write file content, sign-in data, a real account, host, repository or private path. Use `present; sha256 <digest>` or `absent; -` in every state cell. Record the run facts above the table (run R3, platform, `main` commit at start, `<old-commit>`/`<old-version>`/`<old-digest>`, `<new-commit>`/`<new-version>`/`<new-digest>`, `<backup-dir>`, `<pre-restore-backup-dir>`, whether `the list of projects was kept` appeared, and each command's exit status and chosen non-secret lines). **No run is recorded yet**; fill this only after a person actually runs the steps.
+Write only placeholders, command names with private values redacted, exit statuses, named refusal/result lines, package versions/digests, backup folder placeholders, and the table below. Never write file content, sign-in data, a real account, host, repository or private path. Use `present; sha256 <digest>` or `absent; -` in every state cell. Record the run facts above the table (run R3, platform, `main` commit at start, `<old-commit>`/`<old-version>`/`<old-digest>`, `<new-commit>`/`<new-version>`/`<new-digest>`, `<backup-dir>`, `<pre-restore-backup-dir>`, whether `the list of projects was kept` appeared, and each command's exit status and chosen non-secret lines). Run R3 (2026-12-24) is recorded in [issue #2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769); fill a copy of this table when running the sheet again.
 
 | Item (name or path) | Before update (Step 3) | After update (Step 3) | After incomplete package and repair (Step 4) | After going back and restore (Step 5) | After uninstall (Step 6) |
 | --- | --- | --- | --- | --- | --- |
