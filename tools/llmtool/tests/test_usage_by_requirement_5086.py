@@ -337,10 +337,12 @@ class CommandBehaviourTests(UsageByRequirementBase):
         self.assertEqual(before, after)
 
     def test_wrong_argument_count_exits_2_with_fixed_code(self):
-        stdout = io.StringIO()
-        stderr = io.StringIO()
+        # A fresh buffer per subTest: each main() appends its refusal, so a
+        # shared buffer would accumulate one line per subTest.
         for argv in ([], [self.root / 'only-one.csv']):
             with self.subTest(argv=argv):
+                stdout = io.StringIO()
+                stderr = io.StringIO()
                 code = by_req.main(list(argv), stdout=stdout,
                                    stderr=stderr)
                 self.assertEqual(code, 2)

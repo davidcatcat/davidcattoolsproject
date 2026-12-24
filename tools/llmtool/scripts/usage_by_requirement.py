@@ -228,6 +228,10 @@ def main(argv=None, *, usage_file=None, mapping_file=None,
     if argv is None:
         argv = sys.argv[1:]
     try:
+        # Coerce first: argparse subscripts each argument string before the
+        # error hook can run, so a non-string entry would otherwise escape
+        # as a TypeError instead of the fixed refusal code.
+        argv = [str(arg) for arg in argv]
         args = parser.parse_args(list(argv))
     except _SilentArgumentError:
         print(ARGUMENTS_INVALID, file=err)
