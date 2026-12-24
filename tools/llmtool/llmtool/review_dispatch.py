@@ -3467,7 +3467,7 @@ def cli_test_gate_refusal(*, store, task_id, executor_task, pr_number, version):
 
 
 def _project_head_passes_test_gate(project_key, task_id, head):
-    """Check the private project check record for a project Task at exact head."""
+    """Check a project Task's stored records and GitHub checks at exact head."""
     from . import project_check_store, project_checks, task_advance
     try:
         project = task_advance._load_project(project_key)
@@ -3486,10 +3486,12 @@ def _project_head_passes_test_gate(project_key, task_id, head):
         return False
     local = tuple(check for check in declared.checks if check.mode == 'local')
     remote = tuple(check for check in declared.checks if check.mode == 'remote')
-    if not local and not remote:
+    if not (local or remote) or len(local) + len(remote) < len(declared.checks):
+        # A GitHub check is declared: the stored records are judged first,
+        # then each GitHub check at this head, by the merge decision's rules.
         from . import project_merge_decision
         try:
-            judged = project_merge_decision.decide_project_github_only_checks(
+            judged = project_merge_decision.decide_project_review_checks(
                 project=project.key, task=task_id, head=head,
                 trust_digest=project.trust_digest, repository=project.slug,
                 checks_result=declared, ci_trust=project.ci_trust)

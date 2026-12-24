@@ -6486,7 +6486,7 @@ def _advance_project_review(project, record, store, plan, dispatch, repair):
         _project_review_permission(project)
         if project.declared_checks is not None:
             from . import project_merge_decision
-            judged = project_merge_decision.decide_project_github_only_checks(
+            judged = project_merge_decision.decide_project_review_checks(
                 project=project.key, task=task_id, head=head,
                 trust_digest=project.trust_digest, repository=project.slug,
                 checks_result=project.declared_checks, ci_trust=project.ci_trust)

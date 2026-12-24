@@ -11,6 +11,11 @@ exact head as before.
 The publish step runs only the local checks before the push, and the advance
 command runs the declared remote checks in the merge step after the pull
 request has the published commit and before any review or merge decision.
+
+A new review of a project with a GitHub-mode check starts only when
+``decide_project_review_checks`` allows it, by command and by task advance.
+It uses the same stored records, signed-in read and trusted workflows as the
+merge decision.
 """
 
 from collections.abc import Mapping
@@ -28,6 +33,7 @@ from .local_check_runner import STATUS_EXITED, LocalCheckResult, StreamDigest
 from .merge_gate_decision import MERGE_KIND_AUTOMATIC, MergeGateDecision
 from .project_check_store import (
     DECISION_PASSED,
+    PROJECT_CHECK_MISMATCHED,
     ProjectCheckStoreError,
     load_project_check_record,
     load_project_remote_check_record,
@@ -55,7 +61,7 @@ class ProjectMergeDecision(MergeGateDecision):
 
 @dataclass(frozen=True)
 class ProjectGithubOnlyCheckDecision:
-    """One GitHub-only project's check judgment at an exact head.
+    """One project's check judgment with GitHub checks, at an exact head.
 
     ``unreadable`` marks a failed stored-record or GitHub read so a caller can
     distinguish a read failure from a check that did not pass.
@@ -125,34 +131,37 @@ def _stored_pass(mode):
                             execution_mode=mode)
 
 
-def decide_project_github_only_checks(*, project, task, head, trust_digest,
-                                      repository, checks_result, ci_trust,
-                                      formal_pass=None,
-                                      formal_review_required=False,
-                                      env=None, home=None):
-    """Judge a non-empty all-GitHub project check list at one exact head.
+def _stored_passes(project, task, head, trust_digest, checks, *, env, home):
+    """Return the stored passes by check name, or None when a record refuses.
 
-    Return None when ``checks_result`` is not a non-empty all-GitHub list, so
-    projects with local or remote checks, and projects with no checks, keep
-    their existing path.  For a GitHub-only project no stored local or remote
-    record belongs to it; any present record refuses as at the merge.  The
-    GitHub checks are read through the same signed-in read and trusted
-    workflows as the merge decision.
+    The loader verifies all four bindings and a PASS entry for every name, in
+    declaration order, before returning a PASSED decision.  A failed read
+    raises.
     """
-    if not checks_result.checks or any(check.mode != 'github'
-                                       for check in checks_result.checks):
+    local = tuple(check.name for check in checks if check.mode == 'local')
+    remote = tuple(check.name for check in checks if check.mode == 'remote')
+    record = load_project_check_record(
+        project, task, head, trust_digest, env=env, home=home)
+    if local:
+        if (record is None or record.decision != DECISION_PASSED
+                or record.checks != local):
+            return None
+    elif record is not None:
         return None
-    refused = ProjectGithubOnlyCheckDecision(False, PROJECT_MERGE_RECORD_INVALID)
-    try:
-        if load_project_check_record(
-                project, task, head, trust_digest, env=env, home=home) is not None:
-            return refused
-        if load_project_remote_check_record(
-                project, task, head, trust_digest, env=env, home=home) is not None:
-            return refused
-    except (ProjectCheckStoreError, OSError):
-        return ProjectGithubOnlyCheckDecision(
-            False, PROJECT_MERGE_RECORD_INVALID, unreadable=True)
+    passes = {name: _stored_pass('local') for name in local}
+    if remote:
+        remote_record = load_project_remote_check_record(
+            project, task, head, trust_digest, env=env, home=home)
+        if (remote_record is None or remote_record.decision != DECISION_PASSED
+                or remote_record.checks != remote):
+            return None
+        passes.update((name, _stored_pass('remote')) for name in remote)
+    return passes
+
+
+def _judge_with_github(*, repository, head, checks_result, ci_trust,
+                       formal_pass, formal_review_required, local_results):
+    """Judge every check with a fresh GitHub read and note a failed read."""
     unreadable = False
     base_read = _github_read()
 
@@ -181,9 +190,78 @@ def decide_project_github_only_checks(*, project, task, head, trust_digest,
         head=head, merge_kind=MERGE_KIND_AUTOMATIC, read=read,
         formal_review_required=formal_review_required,
         formal_pass=formal_pass if formal_review_required else None,
-        local_results={})
+        local_results=local_results)
     return ProjectGithubOnlyCheckDecision(
         decision.allowed, decision.code, unreadable=unreadable)
+
+
+def decide_project_github_only_checks(*, project, task, head, trust_digest,
+                                      repository, checks_result, ci_trust,
+                                      formal_pass=None,
+                                      formal_review_required=False,
+                                      env=None, home=None):
+    """Judge a non-empty all-GitHub project check list at one exact head.
+
+    Return None when ``checks_result`` is not a non-empty all-GitHub list, so
+    projects with local or remote checks, and projects with no checks, keep
+    their existing path.  For a GitHub-only project no stored local or remote
+    record belongs to it; any present record refuses as at the merge.  The
+    GitHub checks are read through the same signed-in read and trusted
+    workflows as the merge decision.
+    """
+    if not checks_result.checks or any(check.mode != 'github'
+                                       for check in checks_result.checks):
+        return None
+    refused = ProjectGithubOnlyCheckDecision(False, PROJECT_MERGE_RECORD_INVALID)
+    try:
+        if load_project_check_record(
+                project, task, head, trust_digest, env=env, home=home) is not None:
+            return refused
+        if load_project_remote_check_record(
+                project, task, head, trust_digest, env=env, home=home) is not None:
+            return refused
+    except (ProjectCheckStoreError, OSError):
+        return ProjectGithubOnlyCheckDecision(
+            False, PROJECT_MERGE_RECORD_INVALID, unreadable=True)
+    return _judge_with_github(
+        repository=repository, head=head, checks_result=checks_result,
+        ci_trust=ci_trust, formal_pass=formal_pass,
+        formal_review_required=formal_review_required, local_results={})
+
+
+def decide_project_review_checks(*, project, task, head, trust_digest,
+                                 repository, checks_result, ci_trust,
+                                 env=None, home=None):
+    """Judge whether a new review may start for a project with GitHub checks.
+
+    Return None when no check of mode github is declared; GitHub is not read
+    then.  A project with GitHub checks alone gets the answer of
+    ``decide_project_github_only_checks``.  Any other project needs its stored
+    local and remote records first, as at the merge; when they refuse, GitHub
+    is not read.
+    """
+    if not any(check.mode == 'github' for check in checks_result.checks):
+        return None
+    if all(check.mode == 'github' for check in checks_result.checks):
+        return decide_project_github_only_checks(
+            project=project, task=task, head=head, trust_digest=trust_digest,
+            repository=repository, checks_result=checks_result,
+            ci_trust=ci_trust, env=env, home=home)
+    unreadable = False
+    try:
+        passes = _stored_passes(project, task, head, trust_digest,
+                                checks_result.checks, env=env, home=home)
+    except (ProjectCheckStoreError, OSError) as exc:
+        # A record that names other keys was read; it only does not belong.
+        unreadable = getattr(exc, 'code', None) != PROJECT_CHECK_MISMATCHED
+        passes = None
+    if passes is None:
+        return ProjectGithubOnlyCheckDecision(
+            False, PROJECT_MERGE_RECORD_INVALID, unreadable=unreadable)
+    return _judge_with_github(
+        repository=repository, head=head, checks_result=checks_result,
+        ci_trust=ci_trust, formal_pass=None, formal_review_required=False,
+        local_results=passes)
 
 
 def decide_project_task_merge(*, project, task, head, trust_digest, repository,
@@ -205,11 +283,8 @@ def decide_project_task_merge(*, project, task, head, trust_digest, repository,
             scope=NO_CHECKS_SCOPE, reason=NO_CHECKS_REASON)
         return ProjectMergeDecision(decision.allowed, decision.code, required)
     refused = ProjectMergeDecision(False, PROJECT_MERGE_RECORD_INVALID, required)
-    stored = tuple(check for check in checks_result.checks
-                   if check.mode in _STORED_MODES)
-    local = tuple(check for check in stored if check.mode == 'local')
-    remote = tuple(check for check in stored if check.mode == 'remote')
-    github_only = not local and not remote
+    github_only = not any(check.mode in _STORED_MODES
+                          for check in checks_result.checks)
     if github_only and not any(check.mode == 'github'
                                for check in checks_result.checks):
         return refused
@@ -223,39 +298,20 @@ def decide_project_task_merge(*, project, task, head, trust_digest, repository,
             return refused
         return ProjectMergeDecision(judged.allowed, judged.code, required)
     try:
-        record = load_project_check_record(
-            project, task, head, trust_digest, env=env, home=home)
-        if local:
-            # The loader verifies all four bindings and a PASS entry for every
-            # name, in declaration order, before returning a PASSED decision.
-            if (record is None or record.decision != DECISION_PASSED
-                    or record.checks != tuple(check.name for check in local)):
-                return refused
-        elif record is not None:
-            return refused
-        remote_record = None
-        if remote:
-            remote_record = load_project_remote_check_record(
-                project, task, head, trust_digest, env=env, home=home)
-            if (remote_record is None
-                    or remote_record.decision != DECISION_PASSED
-                    or remote_record.checks != tuple(check.name for check in remote)):
-                return refused
+        passes = _stored_passes(project, task, head, trust_digest,
+                                checks_result.checks, env=env, home=home)
     except (ProjectCheckStoreError, OSError):
+        return refused
+    if passes is None:
         return refused
 
     read = (_github_read()
             if any(check.mode == 'github' for check in checks_result.checks)
             else _refuse_read)
-    modes = {check.name: check.mode for check in stored}
-    entries = tuple(record.entries) if record is not None else ()
-    if remote_record is not None:
-        entries += tuple(remote_record.entries)
     decision = decide_project_merge(
         checks_result=checks_result, ci_trust=ci_trust, repository=repository,
         head=head, merge_kind=MERGE_KIND_AUTOMATIC, read=read,
         formal_review_required=required,
         formal_pass=formal_pass if required else None,
-        local_results={entry.check: _stored_pass(modes[entry.check])
-                       for entry in entries})
+        local_results=passes)
     return ProjectMergeDecision(decision.allowed, decision.code, required)
