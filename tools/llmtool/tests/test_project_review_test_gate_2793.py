@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 from llmtool import (
     project_check_store,
+    project_merge_decision,
     review_dispatch,
     task_advance,
     task_completion,
@@ -56,6 +57,24 @@ CI_TRUST = {
         'docs_check': None,
     }],
 }
+
+
+def _passed_github_read(path, max_bytes):
+    """GitHub's answer for a passed check of the trusted workflow at HEAD."""
+    if 'check-runs' in path:
+        answer = {'total_count': 1, 'check_runs': [{
+            'id': 7, 'name': 'build', 'head_sha': HEAD,
+            'status': 'completed', 'conclusion': 'success',
+            'app': {'id': 15368}, 'check_suite': {'id': 9001},
+        }]}
+    else:
+        answer = {'total_count': 1, 'workflow_runs': [{
+            'id': 501, 'check_suite_id': 9001, 'head_sha': HEAD,
+            'event': 'push', 'path': '.github/workflows/example.yml',
+            'repository': {'full_name': 'example/sample'},
+            'head_repository': {'full_name': 'example/sample'},
+        }]}
+    return json.dumps(answer).encode('utf-8')
 
 
 class _Store:
@@ -240,7 +259,9 @@ class ProjectReviewTestGateTests(unittest.TestCase):
     def test_allowed_start_when_declared_checks_passed_at_exact_commit(self):
         _write_check_record(checks=('lint', 'unit'))
         project = _project_mode(self.home, [LOCAL_LINT, LOCAL_UNIT, GITHUB_CI])
-        run = self._run_cli(_task_record(), project, extra=('--version', '91'))
+        with patch.object(project_merge_decision, '_github_read',
+                          return_value=_passed_github_read):
+            run = self._run_cli(_task_record(), project, extra=('--version', '91'))
         self.assertIsNone(run.code)
         run.dispatch.assert_called_once_with(
             store=unittest.mock.ANY, task_id=TASK, executor_task=EXECUTOR,
