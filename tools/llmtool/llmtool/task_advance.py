@@ -6387,40 +6387,34 @@ def _advance_project_repair(project, record, store, plan, current, repair):
 
 
 def _project_review_pending(task_id, record, number, head, executor, current, versions):
-    """The PROJECT_REVIEW_PENDING refusal with a next step, or a wait for a live review.
+    """The PROJECT_REVIEW_PENDING refusal with a wait and the next review command.
 
-    Only the recorded claim state decides whether a review program may still
-    run: an UNKNOWN claim without a native session id or bind failure surely
-    ended; any other unfinished state stays a wait. Nothing starts and no claim
-    changes. The next formal version follows the dispatch rule of
-    _advance_project_review; no command is named when no formal version is free.
+    Every unfinished state, including CLAIMED and DISPATCHED, tells the user to
+    wait while the review program still runs and, if it is known not to run,
+    names the next formal review dispatch. The user judges whether it ended;
+    the message does not assert that an unfinished claim has ended. Nothing
+    starts and no claim changes. The next formal version follows the dispatch
+    rule of _advance_project_review; no command is named when no formal version
+    is free.
     """
     refused = _advance_refused(task_id, 'PROJECT_REVIEW_PENDING')
     version = review_classify.recorded_version(current)
-    live = _older_attempt_may_be_live(current) or any(
-        type(claim) is dict and claim is not current and
-        claim.get('pr') == number and claim.get('head_sha') == head and
-        _older_attempt_may_be_live(claim) for claim in _claims(record))
-    if live:
-        refused['message'] = (
-            f'Review version {version} for PR #{number} at {head} is still pending. '
-            'Please wait while the review program still runs, then run '
-            f'llmtool task advance {task_id} again.')
-        return refused
     next_version = _next_version(versions, True)
     if not review_classify.version_fits_kind(
             next_version, review_classify.KIND_FORMAL):
         refused['message'] = (
-            f'Review version {version} for PR #{number} at {head} is unfinished and '
-            'surely no longer runs. No formal review version is free, so no '
-            'command is given. Continue after another path.')
+            f'Review version {version} for PR #{number} at {head} is unfinished. '
+            'Please wait while the review program still runs. No formal review version '
+            'is free, so no further review of this pull request can be started; '
+            'continue the work in a new Task.')
         return refused
     command = (f'llmtool task review-dispatch {task_id} --executor-task {executor} '
                f'--pr {number} --version {next_version}')
     refused['message'] = (
-        f'Review version {version} for PR #{number} at {head} is unfinished and '
-        'surely no longer runs. Start the next formal review with: '
-        f'{command}. Then run llmtool task advance {task_id} again.')
+        f'Review version {version} for PR #{number} at {head} is unfinished. '
+        'Please wait while the review program still runs. If it no longer runs, for '
+        'example because the terminal was closed, start the next formal review '
+        f'with: {command}. Then run llmtool task advance {task_id} again.')
     return refused
 
 

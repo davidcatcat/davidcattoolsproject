@@ -158,13 +158,16 @@ class PendingProjectReviewTests(unittest.TestCase):
         self.assertEqual(record, before)
         return answer
 
-    def assert_pending_wait(self, record, plan=False):
+    def assert_pending_both(self, record, plan=False):
         answer = self.assert_pending(record, plan=plan)
+        command = (f'llmtool task review-dispatch {TASK_ID} --executor-task {EXECUTOR} '
+                   f'--pr {PR} --version 2')
         self.assertIn('wait while the review program still runs', answer['message'])
-        self.assertNotIn('llmtool task review-dispatch', answer['message'])
+        self.assertNotIn('surely no longer runs', answer['message'])
+        self.assertIn(command, answer['message'])
         return answer
 
-    def test_live_review_states_wait_without_a_command_in_both_forms(self):
+    def test_live_review_states_wait_and_name_the_command_in_both_forms(self):
         live = (
             ('CLAIMED', {}),
             ('DISPATCHED', {}),
@@ -174,13 +177,11 @@ class PendingProjectReviewTests(unittest.TestCase):
         for state, extra in live:
             with self.subTest(state=state, extra=extra):
                 record = self.record([self.claim(state, **extra)])
-                real = self.assert_pending_wait(record, plan=False)
-                planned = self.assert_pending_wait(record, plan=True)
+                real = self.assert_pending_both(record, plan=False)
+                planned = self.assert_pending_both(record, plan=True)
                 self.assertEqual(planned, real)
 
-    def test_surely_ended_unfinished_review_names_the_exact_next_command(self):
-        command = (f'llmtool task review-dispatch {TASK_ID} --executor-task {EXECUTOR} '
-                   f'--pr {PR} --version 2')
+    def test_ended_unfinished_review_wait_advice_and_exact_next_command(self):
         cases = (
             ('UNKNOWN without session key', self.claim('UNKNOWN')),
             ('UNKNOWN with null session', self.claim('UNKNOWN', native_session_id=None)),
@@ -190,13 +191,9 @@ class PendingProjectReviewTests(unittest.TestCase):
         for label, claim in cases:
             with self.subTest(label):
                 record = self.record([claim])
-                real = self.assert_pending(record, plan=False)
-                planned = self.assert_pending(record, plan=True)
+                real = self.assert_pending_both(record, plan=False)
+                planned = self.assert_pending_both(record, plan=True)
                 self.assertEqual(planned, real)
-                self.assertIn(command, real['message'])
-                self.assertIn('surely no longer runs', real['message'])
-                self.assertNotIn('wait while the review program still runs',
-                                 real['message'])
 
     def test_next_formal_version_counts_every_claim_on_the_pull_request(self):
         record = self.record([
@@ -217,7 +214,11 @@ class PendingProjectReviewTests(unittest.TestCase):
         self.assertNotIn('--version', real['message'])
         self.assertNotIn('review-dispatch', real['message'])
         self.assertNotIn('llmtool task', real['message'])
+        self.assertIn('wait while the review program still runs', real['message'])
         self.assertIn('No formal review version is free', real['message'])
+        self.assertIn('no further review of this pull request can be started',
+                      real['message'])
+        self.assertIn('new Task', real['message'])
 
     def test_finished_newer_version_after_unfinished_older_one_goes_on(self):
         text = (
