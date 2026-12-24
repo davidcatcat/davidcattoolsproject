@@ -1,10 +1,10 @@
 # A13.7 R3 Run Sheet: remote test back end, update, rollback and uninstall
 
-**Procedure only. This sheet allows no run, install, pack or publication by itself, and no run with this sheet is recorded yet.** It follows R3 of the [A13.7 acceptance plan](../design/a13-7-acceptance-plan-draft.md#r3--remote-test-back-end-update-rollback-and-uninstall) and uses [the run evidence check guide](./a13-run-evidence-check.md). The R1 sheet is named as plain text here: `docs/guides/a13-r1-run-sheet.md` (not linked). Read pages decide only what they show; anything else is marked **UNKNOWN**. Steps that need a person answering a prompt are marked **Person at a terminal**.
+**Procedure only. This sheet allows no run, install, pack or publication by itself, and no run with this sheet is recorded yet.** R1 ([issue #2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985)) and R2 ([issue #2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649)) ran on macOS on Intel; R3 has not run yet. It follows R3 of the [A13.7 acceptance plan](../design/a13-7-acceptance-plan-draft.md#r3--remote-test-back-end-update-rollback-and-uninstall) and uses [the run evidence check guide](./a13-run-evidence-check.md). The R1 sheet is named as plain text here: `docs/guides/a13-r1-run-sheet.md` (not linked). Read pages decide only what they show; anything else is marked **UNKNOWN**. Steps that need a person answering a prompt are marked **Person at a terminal**.
 
 ## Prepared before the start
 
-- A clean user account on a supported platform (macOS Intel/ARM or Linux `x86_64`/ARM64; R1 ran on macOS on an Intel machine from the install to a merge, on Linux ARM64 run 5 and run 6 phase A showed install and setup but no Task, and Linux `x86_64` and macOS on ARM have no recorded real run yet), with home `<home>` and no original repository checkout there. Use a per-user install prefix `<home>/<prefix>` inside that home, with no administrator rights.
+- A clean user account on a supported platform (macOS Intel/ARM or Linux `x86_64`/ARM64; R1 and R2 ran on macOS on an Intel machine, on Linux ARM64 run 5 and run 6 phase A showed install and setup but no Task, and Linux `x86_64` and macOS on ARM have no recorded real run yet), with home `<home>` and no original repository checkout there. Use a per-user install prefix `<home>/<prefix>` inside that home, with no administrator rights.
 - Python 3.9 or newer, Node.js 20 or newer and npm on `PATH` (the package manifest requires Node.js `>=20`; clean-machine prerequisites are in [the clean-machine check guide](./a13-4-clean-machine-check.md#rules-before-you-start)).
 - A source checkout of `llmtool` outside `<home>` at exact full commits `<old-commit>` and `<new-commit>`, and a PyYAML 6 source archive `<pyyaml-archive>` with the sha256 `<pyyaml-sha256>` published for that archive. No account, host or private path from the run enters the record.
 - An authorized external repository `<repo>` and the GitHub sign-in it needs, **Person at a terminal**, prepared as [the install guide describes](./a13-install-guide-draft.md#set-up-your-github-logins-and-ai-sign-in). Prepare a strict JSON `<user-config-file>` with synthetic values as in [clean-machine Step 2a](./a13-4-clean-machine-check.md#2a-preview-the-plan---plan), a synthetic project key `<project-key>`, and a strict JSON `<project-config-file>` for that key as in [install guide Step 6](./a13-install-guide-draft.md#step-6-register-a-project). Use the home-default configuration directory `<home>/.config/llmtool` (do not set `XDG_CONFIG_HOME`) so the restore project-list rule below can apply.
@@ -18,7 +18,7 @@
   - A PM session started in `<project-checkout>` with `CLAUDE_CONFIG_DIR` set (or `--pm-session-id` / `CLAUDE_CODE_SESSION_ID` via `pm_caller.py` `resolve_caller_session`; [Your first project Task](./a13-first-project-task.md)).
   - Local check programs named by their full path (for example `"/bin/echo"`), because local checks run with an empty caller environment and a short fixed search path (`project_check_step.py` `run_project_local_check`).
   - `developer-routes.json`, and (if skipping formal review) `<home>/.config/llmtool/formal-review.json` set to `{"formal_review": "not_required"}` ([Your first project Task](./a13-first-project-task.md)).
-- An unfinished Task record is needed to show that update, restore and uninstall keep an unfinished Task. If the project already has one, note its record path and name as `<task-record>` before Step 3. The read pages show no command that creates an unfinished Task without running a real Issue; if none is present, record it as `absent` throughout and state that this preservation check was not exercised (**UNKNOWN**).
+- An unfinished Task record is needed to show that update, restore and uninstall keep an unfinished Task. Before taking the before-state of Step 3, the person records one more Task for a second open Issue (`<second-issue-number>`) of the project with `llmtool task record-pm` and starts no Developer for it, and notes its Task ID (`<unfinished-task-id>`) and record path (`<task-record>`).
 
 **Prepared setup input (`user-config-r3.json`, synthetic values only):**
 
@@ -222,7 +222,7 @@ llmtool consent show <project-key>
 - `llmtool --help` exits `0` and prints CLI help with none of the launcher refusals `LLMTOOL_PYTHON_INVALID`, `LLMTOOL_PYTHON_NOT_FOUND`, `LLMTOOL_CORE_MISSING`, `LLMTOOL_LAUNCH_FAILED`.
 - `setup --plan` exits `0` with `appliable=yes` and a `plan_digest`; `setup --apply` with that digest exits `0` with `step=user_config result=applied` (and any requested data-directory step applied), no `result=refused` or `not_attempted`; all Workers default to `PAUSED`. `setup` accepts a `places` section in `<user-config-file>` to write `places.json` (including an `ssh` place), and an optional `remote_checks` section to write `<home>/.config/llmtool/remote-checks.json` with mode `0600`; `llmtool doctor --json` reports the optional `remote_checks` component for that file without writing the place-id history.
 - `project register --plan` exits `0` with `plan_digest`; `--apply` exits `0` and prints `project <project-key> registered`. It writes `<home>/.config/llmtool/projects/<project-key>/trust.json` and `registry.json`; `<home>/.config/llmtool/projects/<project-key>/trust.previous.json` is absent at first.
-- `llmtool doctor` is read-only and reports readiness without printing private values; record its exit status and non-secret readiness lines (for example `overall=ready` when the prepared prerequisites are satisfied and diagnostics metadata is not degraded). `llmtool project list` shows `<project-key>`.
+- `llmtool doctor` is read-only and reports readiness without printing private values; record its exit status and non-secret readiness lines. Before the first Task, no required component may fail (`doctor.py` `Readiness.required_failures`, `run_doctor`); `overall` can stay `not-ready` (as in R1, [issue #2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985)) when only the older provider setting is missing, and `overall` alone does not stop the run. `llmtool project list` shows `<project-key>`.
 - The consent prompt asks the person to type `yes <project-key>` exactly. `consent grant` exits `0` and prints `Consent recorded for project <project-key>.`; `consent show` (also needs a terminal) prints `project`, `repository`, `operations` and `state: in force` (record `<repo>` in place of a private slug). It writes `<home>/.config/llmtool/consents/<project-key>.json`. A refusal exits `1` with `INTERACTIVE_TERMINAL_REQUIRED`, `CONFIRMATION_DECLINED`, or a fixed code and records no consent.
 
 This finishes Step 1. `llmtool setup` can write `<home>/.config/llmtool/remote-checks.json` from the `remote_checks` section of `<user-config-file>`, or write it by hand with mode `0600`, and allow one Worker in `worker-dispatch.json` before Step 2.
@@ -247,19 +247,19 @@ What the code on `main` does now:
 
 **Commands from the Issue to the merge:**
 
-Allow one Worker in `<home>/.config/llmtool/worker-dispatch.json` (`"ALLOWED"`, `"decided_by": "User"`, `"evidence": "local-setting"`), verify with `llmtool doctor`, prepare `task-spec.json`, record the Task for `<issue-number>`, create the worktree, start the Developer, and advance through publish, remote checks, review (if required), merge, and worktree cleanup:
+Allow one Worker in `<home>/.config/llmtool/worker-dispatch.json` (`"ALLOWED"`, `"decided_by": "User"`, `"evidence": "local-setting"`), verify with `llmtool doctor --json`, prepare `task-spec.json`, record the Task for `<issue-number>`, create the worktree, start the Developer, and advance through publish, remote checks, review (if required), merge, and worktree cleanup:
 
 ```sh
-llmtool doctor
+llmtool doctor --json
 LLMTOOL_PROJECT=<project-key> llmtool task record-pm --stdin-json --issue <issue-number> < task-spec.json
-git -C <project-checkout> fetch origin main
+GH_CONFIG_DIR="<home>/.config/gh-ai" git -C <project-checkout> -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch origin main
 git -C <project-checkout> rev-parse origin/main
 llmtool project worktree <project-key> --name <worktree-name> --route <developer-route> --branch <branch-name> --base-sha <main-commit>
 cd <worktree-root>
 LLMTOOL_PROJECT=<project-key> llmtool task delegate <task-id> --provider <provider> --mode direct --selection-source PM --executor-task <worktree-name> --read-path <path> --write-path <path> --acceptance "<acceptance-item>" --egress-basis "<reason>"
 LLMTOOL_PROJECT=<project-key> llmtool task advance <task-id> --plan
 LLMTOOL_PROJECT=<project-key> llmtool task advance <task-id>
-git -C <project-checkout> fetch origin
+GH_CONFIG_DIR="<home>/.config/gh-ai" git -C <project-checkout> -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch origin
 LLMTOOL_PROJECT=<project-key> llmtool task worktree-second-look <task-id>
 LLMTOOL_PROJECT=<project-key> llmtool task worktree-second-look <task-id> --execute
 ```
@@ -268,7 +268,7 @@ Repeat `LLMTOOL_PROJECT=<project-key> llmtool task advance <task-id>` after each
 
 **Expected answers:**
 
-- `llmtool doctor` exits `0` with `overall=ready`.
+- `llmtool doctor --json` exits `0` with `dispatch_policy` (`doctor.py` `_check_dispatch_policy`) showing `"status": "PASS"` (`"code": "DISPATCH_POLICY_OK"`) and no required component failed (`doctor.py` `Readiness.required_failures`, `run_doctor`; the required components are `runtime`, `platform`, `install_mode`, `git`, `agent_clis`, `developer_routes`, `dispatch_policy`, `config`, and `diagnostics_store`). As in R1 ([issue #2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985)), `overall` can stay `not-ready` when only the older provider setting is missing, and `overall` alone does not stop the run.
 - `task record-pm` exits `0` and prints JSON with `"task_id"` (`<task-id>`), `"state":"PM_RESPONDED"`, and `"issue":<issue-number>`.
 - `git rev-parse origin/main` prints `<main-commit>` (40 hex chars); `project worktree` exits `0` and prints `D6_PROJECT_WORKTREE_READY` with `root=<worktree-root>`.
 - `task delegate` prints `"developer"` with `"state":"DEVELOPER_RESPONDED"` (in project mode, the direct result may exit `1` with `PROJECT_TESTS_NOT_WIRED`; the Task continues with `task advance`).
@@ -291,7 +291,13 @@ Record only placeholders (`<project-key>`, `<task-id>`, `<remote-host>`, `<accou
 
 ### Step 3 — Back up per-user files and update to the newer package version
 
-Take the before-state names, presence and SHA-256 digests for the record table (never file content), then run:
+Before taking the before-state, record one more Task for a second open Issue (`<second-issue-number>`) of `<project-key>` and start no Developer for it:
+
+```sh
+LLMTOOL_PROJECT=<project-key> llmtool task record-pm --stdin-json --issue <second-issue-number> < task-spec-2.json
+```
+
+This writes an unfinished Task record (`<task-record>`, in state `PM_RESPONDED` with no Developer started). Note its path and SHA-256 digest in the before-state, then take the before-state names, presence and SHA-256 digests of the remaining items for the record table (never file content), and run:
 
 ```sh
 llmtool lifecycle inventory
@@ -313,7 +319,8 @@ llmtool project list
 - The first `llmtool uninstall-report` exits `0`, shows the older package version (`<old-version>` when the packed project versions differ) and `install state: installed artifact (verified)`.
 - The `npm install --global --prefix` command exits `0`, installs the newer complete package into the same per-user prefix, and changes only the package tree and its `bin` link; with the manifest on `main` (no `scripts`) it runs no package script and leaves every per-user file untouched. Another commit's scripts are **UNKNOWN**. Exact npm output text is **UNKNOWN**.
 - `doctor` and the second `lifecycle inventory` succeed; the second `uninstall-report` shows the newer version (`<new-version>`), `install state: installed artifact (verified)` and the metadata location; compare its package metadata with `<new-version>` and `<new-digest>`. `project list` still shows `<project-key>`.
-- Every per-user file, `<home>/.config/llmtool/projects/<project-key>/trust.json`, `<home>/.config/llmtool/consents/<project-key>.json`, any acceptance file, and any `<task-record>` have the same name, presence and digest as before the backup. Compare and fill the record table.
+- Every per-user file, `<home>/.config/llmtool/projects/<project-key>/trust.json`, `<home>/.config/llmtool/consents/<project-key>.json`, any acceptance file, and `<task-record>` have the same name, presence and digest as before the backup. Compare and fill the record table.
+- **What an update does to a Task (`main` behaviour and automatic tests, not required for the run to exercise):** a Task gets its package (`package_version` and `package_digest`) pinned when a Developer first starts (`skill_ledger.py` `pin_dispatch`, `task_submission_cli.py` `_developer_card_prefix`). Therefore, a Task that was only recorded (`llmtool task record-pm`, such as `<task-record>`) has no pin yet and starts normally after the update, pinning the newer package. By contrast, a second start on the same route of a Task that was already pinned to the earlier package is refused before launch with `CARD_PACKAGE_CHANGED` (`skill_ledger.py` `pin_dispatch`, `task_submission_cli.py` `_developer_card_prefix`, printed as `<PROVIDER>_SKILL_PIN_FAILED: CARD_PACKAGE_CHANGED`) until the earlier package is put back or a new Task is recorded to continue it.
 
 ### Step 4 — Try an interrupted upgrade and its write-gate refusals once
 
@@ -402,6 +409,6 @@ Write only placeholders, command names with private values redacted, exit status
 | `consents/<project-key>.json` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` |
 | `acceptances/<project-key>/<head>.json` (if present) | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` |
 | legacy `trust.json` (if present) | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` |
-| unfinished Task record `<task-record>` (if present) | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` |
+| unfinished Task record `<task-record>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` | `<present or absent; sha256 ...>` |
 
-After filling the table, state explicitly whether the unfinished Task was absent (so the unfinished-Task check was not exercised) and whether `the list of projects was kept` appeared. Treat any changed digest outside the expected update, restore or kept-registry rule as a failure, not as a pass.
+After filling the table, state explicitly whether the unfinished Task `<task-record>` kept its SHA-256 digest throughout and whether `the list of projects was kept` appeared. Treat any changed digest outside the expected update, restore or kept-registry rule as a failure, not as a pass.
