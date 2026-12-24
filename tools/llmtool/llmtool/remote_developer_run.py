@@ -16,6 +16,7 @@ import tempfile
 import threading
 from typing import Any, Callable, Sequence
 
+from . import claude_run_commands
 from . import remote_run_dir
 from . import remote_run_process
 from . import remote_run_result
@@ -53,6 +54,9 @@ LAUNCH_STATE_UNCERTAIN = remote_run_process.LAUNCH_STATE_UNCERTAIN
 # received from the host's probe, for a Claude or OpenCode run only.
 SANDBOX_EVIDENCE_KEY = 'sandbox_evidence'
 _SANDBOX_EVIDENCE_CLIS = ('claude', 'opencode')
+# #4950: the result key of a run whose directory was prepared with a practice
+# repository. It holds only True and has the name of the Task record's field.
+PRACTICE_KEY = claude_run_commands.PRACTICE_FIELD
 
 
 def received_sandbox_evidence(value: Any) -> dict[str, Any] | None:
@@ -1162,6 +1166,7 @@ def run_remote_developer(
     history_files: Mapping[str, bytes] | None = None,
     request_tests: Callable[..., Any] | None = None,
     required_points: Any = None,
+    practice: bool = False,
 ) -> dict[str, Any]:
     """Run one complete remote Developer execution for ``account_name`` on ``host_entry``.
 
@@ -1232,6 +1237,18 @@ def run_remote_developer(
     ``REMOTE_BOUNDARY_UNPROVED`` and ``NOT_LAUNCHED``, and that result (for
     any CLI) still carries the probe's ``sandbox_evidence``. Without a
     requirement everything is as before.
+
+    #4950: with ``practice`` (default False) the run directory is prepared
+    with a practice repository of its own, the probe's ``git`` point demands
+    it, and the collected files and the count of a stopped run leave exactly
+    that repository out; a ``.git`` at any other place is refused as before.
+    When it cannot be made the run ends with the code of ``prepare``: nothing
+    is started and it is not tried again without the repository. Every result
+    of a run whose directory was prepared so carries ``PRACTICE_KEY`` with
+    True; no other result has that key. Anything but a boolean is refused
+    with ``REMOTE_ARGUMENT_INVALID`` before any connection. A ``request_tests``
+    callback reads the same run directory but is called as before, so the
+    caller that asks for ``practice`` must build the callback with it too.
     """
     not_launched = LAUNCH_STATE_NOT_LAUNCHED
     agy_prompt_bytes: bytes | None = None
@@ -1284,6 +1301,8 @@ def run_remote_developer(
                 not callable(run_fn) or (request_tests is not None and not callable(request_tests))):
             raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
         if port is not None:
+            raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
+        if type(practice) is not bool:
             raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
         if cli not in ('claude', 'opencode', 'agy'):
             raise _InvalidInput(REMOTE_ARGUMENT_INVALID)
@@ -1369,6 +1388,10 @@ def run_remote_developer(
             'launch_state': not_launched,
         }
 
+    # #4950: the one value for every step of this run; without the option no
+    # step is given a word of it.
+    practice_option = {'practice': True} if practice else {}
+    practice_extra: dict[str, Any] = {}
     remote_dir: str | None = None
     call_launch_states: list[str] = []
     stop_extra = {}
@@ -1399,7 +1422,10 @@ def run_remote_developer(
             timeout=timeout,
             base=effective_base,
             transport=dir_transport,
+            **practice_option,
         )
+        if practice and prep.get('ok'):
+            practice_extra[PRACTICE_KEY] = True
         if not prep.get('ok'):
             removed_by_step = True
             removal_state = prep.get('removal')
@@ -1470,6 +1496,7 @@ def run_remote_developer(
                 # builds its runner exactly as before.
                 **({'required_points': frozenset(valid_required_points)}
                    if valid_required_points is not None else {}),
+                **practice_option,
             )
 
             def runner(
@@ -1559,7 +1586,7 @@ def run_remote_developer(
                     counts = remote_run_dir.changed_counts(
                         user=entry['user'], host=entry['host'], repo_path=entry['repo_path'],
                         directory=remote_dir, sha=head_sha, timeout=timeout,
-                        base=effective_base, transport=dir_transport)
+                        base=effective_base, transport=dir_transport, **practice_option)
                 except Exception:
                     # A diagnostic transport failure must never replace the
                     # route failure or prevent the normal removal below.
@@ -1596,6 +1623,7 @@ def run_remote_developer(
                     timeout=timeout,
                     base=effective_base,
                     transport=dir_transport,
+                    **practice_option,
                 )
                 if not collected.get('ok'):
                     removed_by_step = True
@@ -1740,7 +1768,7 @@ def run_remote_developer(
             if len(last_log_bytes) > remote_run_process.MAX_AGY_LOG_BYTES:
                 last_log_bytes = last_log_bytes[:remote_run_process.MAX_AGY_LOG_BYTES]
         log_text = last_log_bytes.decode('utf-8', 'replace')
-    log_extra = {'log': log_text} if cli == 'agy' else {}
+    log_extra = {**practice_extra, **({'log': log_text} if cli == 'agy' else {})}
     if requests is not None:
         log_extra['test_requests'] = {'count': requests.count, 'results': list(requests.results)}
     if (cli in _SANDBOX_EVIDENCE_CLIS and last_sandbox_evidence is not None and
