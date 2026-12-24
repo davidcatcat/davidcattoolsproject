@@ -19,8 +19,10 @@ support the development of a user's own project on a remote host, `#4478` waits
 for a later version, and a project Task on a remote Claude or OpenCode host
 stays refused with `PROJECT_DEVELOPER_ROUTE_UNSUPPORTED`. Checks with mode
 `remote` (covered by R3) and remote hosts for the development of `llmtool`
-itself are not touched by that decision and stay as they are. R3 is not
-recorded yet. On 2026-12-24, the Owner also decided on one further run before
+itself are not touched by that decision and stay as they are. R3 is **done** on
+2026-12-24 (recorded in [issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769);
+with its limits, and an npm run that is really interrupted stays not
+verified). On 2026-12-24, the Owner also decided on one further run before
 the release: Claude is the PM in a separate account, the user only talks in the
 chat, and the run fails when the user must paste a command, sign-ins apart. R4
 (Codex-only loop) is out of scope for version 1 per the Owner's 2026-12-23
@@ -156,6 +158,21 @@ sheet: [A13.7 R2 run sheet](../guides/a13-r2-run-sheet.md).
 
 ## R3 — Remote test back end, update, rollback and uninstall
 
+**Done (2026-12-24):** recorded in [issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769)
+on macOS on Intel in a separate user account that earlier runs had used, with
+two locally packed packages (`0.0.1` from the merge of pull request 5069,
+`9a321c43`, and `0.0.2` from the merge of pull request 5075, `6f73f2ea`). One
+real Issue went to a merge by llmtool with Claude as Developer and Codex as
+formal Reviewer, and one declared remote check passed on an SSH host at
+exactly the merged head; then a backup and the update, an incomplete package
+with its refusals, going back with a restore, and the uninstall with npm were
+done, and the settings, consents, check records and one unfinished Task were
+unchanged at each of the four later points. Limits: four starts of the run
+script and not one uninterrupted run, not a clean account, one Mac on Intel,
+one remote host, one small check, and the incomplete package was made by
+renaming one file and not by an npm run that was really interrupted (so an npm
+run that is really interrupted stays not verified).
+
 Covers: remote test back end; npm update, rollback (including an interrupted
 upgrade) and uninstall. Run sheet: [A13.7 R3 run sheet](../guides/a13-r3-run-sheet.md).
 
@@ -181,11 +198,11 @@ upgrade) and uninstall. Run sheet: [A13.7 R3 run sheet](../guides/a13-r3-run-she
 | # | Step | Page and section with commands | What must be seen to count |
 | --- | --- | --- | --- |
 | 1 | Pack, install and set up with the remote test back end | [Clean-machine check guide](../guides/a13-4-clean-machine-check.md), Steps 1 and 2; [Install guide draft](../guides/a13-install-guide-draft.md), "Step 5: Run `llmtool setup`"; [A13.7 R3 run sheet](../guides/a13-r3-run-sheet.md), Step 1 | Package installs cleanly; `setup` configures the user's own SSH test host in `places.json` and `remote-checks.json`, and `project register` declares the `remote` check; `llmtool doctor` reports ready. |
-| 2 | Run one real Issue to merged PR with the remote test back end | [A13.7 R3 run sheet](../guides/a13-r3-run-sheet.md), Step 2 | `publish_checks` in `project_check_step.py` allows `remote` checks at publish; in the merge step at the published commit, `_advance_project_merge` in `task_advance.py` calls `run_project_remote_checks` in `project_remote_checks.py` to run declared `remote` checks on the user's SSH test host from the settings, and `decide_project_task_merge` in `project_merge_decision.py` checks both local and remote check records before merging to `PROJECT_MERGED` / `PROJECT_MERGE_DONE` (not yet recorded in a real run). |
-| 3 | Back up per-user files and update to the newer package version | [Install guide draft](../guides/a13-install-guide-draft.md), "Updating and going back to an earlier version" ("To update") | `llmtool lifecycle backup` creates a verified 12-file backup set; `npm install` updates only the package tree and `bin` link; `llmtool doctor` and `llmtool lifecycle inventory` succeed. |
-| 4 | Try an interrupted upgrade and its write-gate refusals once | [Install guide draft](../guides/a13-install-guide-draft.md), "If an upgrade was interrupted" | Unverified/partial install tree refuses write commands (`setup --apply`, `project register`, `project update`, `lifecycle backup/restore`, `consent grant/revoke`, `task` writes) with `LLMTOOL_ARTIFACT_*`, while read-only commands (`doctor`, `roles`, `uninstall-report`, `lifecycle inventory/check`, `setup --plan`) still run. |
-| 5 | Roll back to the earlier package version and restore the backup | [Install guide draft](../guides/a13-install-guide-draft.md), "Updating and going back to an earlier version" ("To go back to an earlier version") | Reinstalling the earlier version with `npm install`, verifying with `llmtool lifecycle check`, and running `llmtool lifecycle restore` restores the 12 per-user files while keeping `registry.json` projects (`the list of projects was kept`). |
-| 6 | Run `uninstall-report` and uninstall the package | [Clean-machine check guide](../guides/a13-4-clean-machine-check.md), Step 7; [Install guide draft](../guides/a13-install-guide-draft.md), "Uninstalling" | `llmtool uninstall-report` exits `0` and lists kept data directories and metadata; `npm uninstall` removes only the package tree and command link and leaves per-user config, `projects/` and state intact. |
+| 2 | Run one real Issue to merged PR with the remote test back end | [A13.7 R3 run sheet](../guides/a13-r3-run-sheet.md), Step 2 | `publish_checks` in `project_check_step.py` allows `remote` checks at publish; in the merge step at the published commit, `_advance_project_merge` in `task_advance.py` calls `run_project_remote_checks` in `project_remote_checks.py` to run declared `remote` checks on the user's SSH test host from the settings, and `decide_project_task_merge` in `project_merge_decision.py` checks both local and remote check records before merging to `PROJECT_MERGED` / `PROJECT_MERGE_DONE`. R3 ([issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769)): one real Issue went to a merge by llmtool with Claude as Developer and Codex as formal Reviewer, and one declared remote check passed on an SSH host at exactly the merged head. |
+| 3 | Back up per-user files and update to the newer package version | [Install guide draft](../guides/a13-install-guide-draft.md), "Updating and going back to an earlier version" ("To update") | `llmtool lifecycle backup` creates a verified 12-file backup set; `npm install` updates only the package tree and `bin` link; `llmtool doctor` and `llmtool lifecycle inventory` succeed. R3 ([issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769)): the backup check answered `OK`, the newer package was verified, and the recorded files were unchanged. |
+| 4 | Try an interrupted upgrade and its write-gate refusals once | [Install guide draft](../guides/a13-install-guide-draft.md), "If an upgrade was interrupted" | Unverified/partial install tree refuses write commands (`setup --apply`, `project register`, `project update`, `lifecycle backup/restore`, `consent grant/revoke`, `task` writes) with `LLMTOOL_ARTIFACT_*`, while read-only commands (`doctor`, `roles`, `uninstall-report`, `lifecycle inventory/check`, `setup --plan`) still run. R3 ([issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769)): with the package made incomplete by moving one file away, three commands that write were tried and refused (`llmtool lifecycle backup`, `llmtool setup --apply --plan-digest <digest> --user-config <file>`, and `llmtool project update <key> --apply`); the other commands of the expected answer were not tried; `doctor`, `roles`, `uninstall-report`, `lifecycle inventory`, and `lifecycle check` answered, and `setup --plan --user-config <file>` answered but ended with exit `1`; an npm run that is really interrupted stays not verified. |
+| 5 | Roll back to the earlier package version and restore the backup | [Install guide draft](../guides/a13-install-guide-draft.md), "Updating and going back to an earlier version" ("To go back to an earlier version") | Reinstalling the earlier version with `npm install`, verifying with `llmtool lifecycle check`, and running `llmtool lifecycle restore` restores the 12 per-user files while keeping `registry.json` projects (`the list of projects was kept`). R3 ([issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769)): the older package was verified, the backup check answered `OK`, the restore ended with exit `0`, and the recorded files were unchanged; the line that the list of projects was kept did not appear, because the list had not changed, so this case was not shown. |
+| 6 | Run `uninstall-report` and uninstall the package | [Clean-machine check guide](../guides/a13-4-clean-machine-check.md), Step 7; [Install guide draft](../guides/a13-install-guide-draft.md), "Uninstalling" | `llmtool uninstall-report` exits `0` and lists kept data directories and metadata; `npm uninstall` removes only the package tree and command link and leaves per-user config, `projects/` and state intact. R3 ([issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769)): `llmtool uninstall-report` exited `0`, `npm uninstall` removed the package tree and command link, and per-user config, `projects/` and state stayed unchanged. |
 
 ### Evidence to record for R3
 
@@ -224,6 +241,6 @@ Items marked **Code**, **Owner**, **Provide** or **Earlier run**; the code stops
 
 ### R3
 
-1. **Code:** the code that still stops R3 is listed on the [readiness page](a13-7-readiness-on-main-2793.md#stops-now-2026-12-23) under R3.
-2. **Owner / Provide:** #3182 release decisions still open (public repo name, npm package name and initial version, visibility, export authorization, publishing rights and release GO); clean supported machine, different user home, authorized repository, GitHub sign-in and the user's own SSH test host configured in `places.json` and `remote-checks.json`.
-3. **Earlier run:** none named by the inventory for R3 (testing with a published npm package waits on #3182 release GO).
+1. **Code:** none for the recorded run; **R3 is done** (recorded on 2026-12-24 in [issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769), with its limits: four starts of the run script and not one uninterrupted run, not a clean account, one Mac on Intel, one remote host, one small check, and an incomplete package made by renaming one file rather than an npm run that was really interrupted, so an npm run that is really interrupted stays not verified).
+2. **Owner / Provide:** #3182 release decisions — chosen: public repository `davidcatcat/llmtool`, package name `@davidcatcat/llmtool` (after the npm account of the Owner), and initial version `0.1.0`; still open (each needs an Owner word): publication of the source, the workflow file, the npm access, and the release GO. Testing with a published npm package waits on #3182 release GO.
+3. **Earlier run:** none named by the inventory for R3.

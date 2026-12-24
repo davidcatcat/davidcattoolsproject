@@ -8,11 +8,15 @@ the read set. This page changes no code, no setting and no other page, and
 decides nothing for the Owner. For the current state of what still stops R1,
 R2 and R3, see
 [State after the last pieces for R1, 2026-12-23](#state-after-the-last-pieces-for-r1-2026-12-23),
-[State after run R1, 2026-12-23](#state-after-run-r1-2026-12-23), and
+[State after run R1, 2026-12-23](#state-after-run-r1-2026-12-23),
 [State after run R2, 2026-12-24](#state-after-run-r2-2026-12-24) (where R2 is
 **done** on 2026-12-24 in [issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649),
 and version 1 does not support a remote Developer host for a user's own
-project).
+project), and
+[State after run R3, 2026-12-24](#state-after-run-r3-2026-12-24) (where R3 is
+**done** on 2026-12-24 in [issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769),
+with its limits, and an npm run that is really interrupted stays not
+verified).
 
 State sources for the step tables below are the page named in the command
 column and the stops in section 3; a `ready` state rests on the command and
@@ -744,6 +748,16 @@ Therefore:
 - The other points of R2 are **done**, with the record in [issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649).
 - Checks with mode `remote`, which run R3 covers, are not touched by this decision and stay as they are; so do remote hosts for the development of `llmtool` itself.
 - On the same day (2026-12-24), the Owner also decided on one further run before the release: Claude is the PM in a separate account, the user only talks in the chat, and the run fails when the user must paste a command, sign-ins apart.
+
+Where it differs from the text above, this section applies.
+
+## State after run R3, 2026-12-24
+
+Run R3 is **done** on 2026-12-24, recorded in [issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769). It was made on macOS on Intel, in a separate user account that earlier runs had used, with two locally packed packages (`0.0.1` from the merge of pull request 5069, `9a321c43`, and `0.0.2` from the merge of pull request 5075, `6f73f2ea`).
+
+Shown: one real Issue went to a merge by llmtool with Claude as Developer and Codex as formal Reviewer, and one declared remote check passed on an SSH host at exactly the merged head; then a backup and the update, an incomplete package with its refusals, going back with a restore, and the uninstall with npm were done, and the settings, consents, check records and one unfinished Task were unchanged at each of the four later points.
+
+Limits: four starts of the run script and not one uninterrupted run, not a clean account, one Mac on Intel, one remote host, one small check, and the incomplete package was made by renaming one file and not by an npm run that was really interrupted (so an npm run that is really interrupted stays not verified).
 
 Where it differs from the text above, this section applies.
 
