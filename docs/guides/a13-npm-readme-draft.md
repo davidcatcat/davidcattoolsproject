@@ -49,6 +49,11 @@ answers.
 `yes`; non-interactive, use `llmtool setup --plan --user-config <file>` then
 `llmtool setup --apply --plan-digest <digest> --user-config <file>`.
 
+An AI session can also act as the PM for your registered project so that you
+only talk in chat: see [AI as PM for your project](./ai-pm-for-your-project.md)
+(an installed copy prints it with `llmtool guide ai-pm-for-your-project`). No
+run by chat alone is recorded yet.
+
 ## Workers start paused, and sign-in stays yours
 
 Every AI Worker of a new user starts `PAUSED` in `worker-dispatch.json`; naming
@@ -66,8 +71,7 @@ Claude as Developer needs its own private account folder, named in
 name of the folder, but makes no folder and signs in nowhere. On your own
 machine Claude as Developer runs on macOS only, where llmtool has its write
 protection for it; on Linux the start is refused with
-`BLOCKED_WRITE_ISOLATION`. No real run with Claude as Developer in an
-installed copy is recorded; the [AI program sign-in](./ai-program-sign-in.md)
+`BLOCKED_WRITE_ISOLATION`. The [AI program sign-in](./ai-program-sign-in.md)
 page has the steps.
 
 ## What data goes to AI programs you allow
@@ -92,7 +96,8 @@ files.
   settings change.
 - A project with `"checks": []` may publish a pull request without a check and
   is never auto-merged; no checks does not mean it passed.
-- No native Windows, no bundled Python, no installer, nothing published.
+- Version 1 has no remote Developer host for a user's project; no native
+  Windows, no bundled Python, no installer, nothing published.
 - What an interrupted npm install or update leaves, and whether npm uninstall
   clears its cache, are `UNKNOWN` in the read files.
 
@@ -145,16 +150,21 @@ guided and non-interactive `setup`, `doctor`, and `llmtool uninstall-report`
 `doctor` and skipped GitHub sign-in steps. Run R1 (2026-12-23, macOS on Intel)
 covered a package packed locally, `setup`, registration of a project, Claude as
 Developer on the same machine, a check on the same machine, a project without
-checks, a change of the project's settings, and a merge by llmtool.
+checks, a change of the project's settings, and a merge by llmtool. Run R2
+(2026-12-24, macOS on Intel, not a clean run) covered OpenCode alongside Claude
+as Developer, Codex and Claude as formal Reviewer, several AIs, a private
+repository, a GitHub check by a `push` run, two projects at once, a
+cross-project refusal, and taking a project off the list with and without
+unfinished Tasks.
 
-**Not verified:** Linux x86_64; macOS on ARM; Windows; public npm registry
-install; update, interrupted update, or going back; `npm uninstall`; any AI
-other than Claude as Developer (only Claude as Developer has been shown), or
-any AI as Reviewer; several AIs; a remote Developer host; remote tests.
+**Not verified:** Linux x86_64; macOS on ARM; Windows (not in version 1);
+public npm registry install; update, interrupted update, or going back; `npm
+uninstall`; AGY, Codex, or home LLM as Developer; AGY as Reviewer; a remote
+Developer host for a user's project (not in version 1); remote tests; a run by
+chat alone.
 
-**Tested only** (automatic tests, no real run): setup rerun (only the form
-without questions was shown) or interruption; project removal; one AI only
-(in part); GitHub checks (in part); two projects. See the
+**Tested only** (automatic tests, no real run): setup rerun of the guided form
+or setup interruption; one AI only (in part). See the
 [clean-machine check](./a13-4-clean-machine-check.md); the
 [release build procedure](./a13-release-build-draft.md) has not been run
 either.
