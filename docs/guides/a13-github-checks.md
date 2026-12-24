@@ -201,12 +201,17 @@ again.
 
 Registration and `project update --plan` validate the settings only; they do
 not read check results from GitHub. When you publish a Task's pull request,
-the project's local checks run and their results are stored. At the merge
-decision (`project_merge_decision.decide_project_task_merge`), llmtool first
-requires a stored check record that is `PASSED` and covers exactly the
-project's local checks. If the project has any `"mode": "github"` checks, it
-then builds a read function through the AI account's verified `gh` sign-in
-and asks the merge decision to judge the GitHub checks at the pull request's
+the project's local checks run and their results are stored. A project whose
+declared checks are all `"mode": "github"` runs nothing at publish, writes no
+stored check record, and is published without one. At the merge decision
+(`project_merge_decision.decide_project_task_merge`), a project with local or
+remote checks must have a stored check record that is `PASSED` and covers
+exactly its declared local or remote checks. A project with GitHub checks
+alone needs no stored record, and a stored local or remote record for the same
+project, Task, head and trust digest is refused because it does not belong to
+the declared checks. If the project has any `"mode": "github"` checks, llmtool
+builds a read function through the AI account's verified `gh` sign-in and
+asks the merge decision to judge the GitHub checks at the pull request's
 exact head commit.
 
 For each GitHub check, the planner resolves the trusted app id and the

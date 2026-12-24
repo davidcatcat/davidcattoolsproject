@@ -134,7 +134,9 @@ def decide_project_task_merge(*, project, task, head, trust_digest, repository,
                    if check.mode in _STORED_MODES)
     local = tuple(check for check in stored if check.mode == 'local')
     remote = tuple(check for check in stored if check.mode == 'remote')
-    if not local and not remote:
+    github_only = not local and not remote
+    if github_only and not any(check.mode == 'github'
+                               for check in checks_result.checks):
         return refused
     try:
         record = load_project_check_record(
@@ -148,12 +150,16 @@ def decide_project_task_merge(*, project, task, head, trust_digest, repository,
         elif record is not None:
             return refused
         remote_record = None
-        if remote:
-            remote_record = load_project_remote_check_record(
+        if remote or github_only:
+            stored_remote = load_project_remote_check_record(
                 project, task, head, trust_digest, env=env, home=home)
-            if (remote_record is None
-                    or remote_record.decision != DECISION_PASSED
-                    or remote_record.checks != tuple(check.name for check in remote)):
+            if remote:
+                remote_record = stored_remote
+                if (remote_record is None
+                        or remote_record.decision != DECISION_PASSED
+                        or remote_record.checks != tuple(check.name for check in remote)):
+                    return refused
+            elif stored_remote is not None:
                 return refused
     except (ProjectCheckStoreError, OSError):
         return refused
