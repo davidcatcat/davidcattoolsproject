@@ -6351,6 +6351,30 @@ def _project_repair_end_refusal(project, record, ended):
             'pull request can be closed.'))
 
 
+def _project_repair_stopped_refusal(record, member, executor):
+    """The repair chain refusal with the command that starts a stopped repair again.
+
+    Only for a repair that derive_advance_repair_state reads as START_FAILED:
+    the run did no work, so ``task retry-start`` may run the same repair again.
+    Nothing is started here. Fixed words, the pull request number and the two
+    ids of the command, nothing else.
+    """
+    developer = member['developer']
+    first = ''
+    if start_failure.is_auth_refusal_record(member):
+        first = 'The sign-in of its AI program was refused, so sign in there again first. '
+    elif (developer.get('error_code') ==
+            start_failure.QUOTA_STOP_CODES.get(developer.get('provider_profile'), '')):
+        first = 'The quota of its AI program is used up, so wait for the quota first. '
+    return dict(
+        _advance_refused(record['task_id'], PROJECT_REPAIR_CHAIN_UNSUPPORTED),
+        message=(
+            f'The one repair of pull request #{record["published_pr"]["pr"]} was stopped '
+            f'before it did any work. Nothing was published or merged. {first}Start the same '
+            f'repair again with: llmtool task retry-start {member["task_id"]} '
+            f'--executor-task {executor}. After that llmtool task advance goes on.'))
+
+
 def _second_review_failure_refusal(project, record, current):
     """Refuse a FAIL after the one repair of the pull request was used.
 
@@ -6586,15 +6610,22 @@ def _project_repair_step(project, record, store, guard, plan, record_result_call
                 'DEVELOPER_PENDING', 'DEVELOPER_RUNNING')):
             return dict(task_id=task_id, step='WAITING_REPAIR', next='ADVANCE',
                         result=None, codes=[], acked=[])
-        # DEVELOPER_RESPONDED is here only with an empty recorded diff. Any other
-        # state is still running or has an end that is not known: no message.
-        if (published == failed and not record.get('merge_attempt') and
-                developer.get('state') in ('DEVELOPER_UNAVAILABLE', 'DEVELOPER_OUTPUT_REJECTED',
-                                           'DEVELOPER_RESPONDED')):
-            return _project_repair_end_refusal(project, record, (
-                f'The one repair of pull request #{record["published_pr"]["pr"]} ended '
-                'without a usable change. The repair published nothing and nothing was '
-                'merged. The findings are those of the review that failed before it.'))
+        if published == failed and not record.get('merge_attempt'):
+            try:
+                reading = derive_advance_repair_state(
+                    member, d6=_d6_snapshot(record, executor, project=project))
+            except Exception:
+                reading = None
+            if reading == 'START_FAILED':
+                return _project_repair_stopped_refusal(record, member, executor)
+            # DEVELOPER_RESPONDED is here only with an empty recorded diff. Any other
+            # reading or state is still running or has an end that is not known: no message.
+            if reading == 'BLOCKED' or developer.get('state') in (
+                    'DEVELOPER_UNAVAILABLE', 'DEVELOPER_OUTPUT_REJECTED', 'DEVELOPER_RESPONDED'):
+                return _project_repair_end_refusal(project, record, (
+                    f'The one repair of pull request #{record["published_pr"]["pr"]} ended '
+                    'without a usable change. The repair published nothing and nothing was '
+                    'merged. The findings are those of the review that failed before it.'))
         return _advance_refused(task_id, PROJECT_REPAIR_CHAIN_UNSUPPORTED)
     d6 = _d6_snapshot(record, executor, project=project)
     if d6.get('state') == 'D6_BINDING_UNAVAILABLE':
