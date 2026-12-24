@@ -2,30 +2,30 @@
 
 Role: Developer on every route (Claude Developer, OpenCode, AGY, `gw-agent`). Source: [#1502](https://github.com/davidcatcat/davidcattoolsproject/issues/1502) WP-F design §3.3.
 
-Read this card, including [Output format](#output-format), before starting; format failures are fixed there to match llmtool and recorded by PM (#2423).
+Read this card and [Output format](#output-format) before starting; format failures are fixed there to match llmtool and recorded by PM (#2423).
 
 Developer-only rules; common core (authority, D6, privacy, test data rule, sensitive-screen refusal, evidence honesty, Owner channel, Git limit) in [AGENTS.md](../../../AGENTS.md) and [CLAUDE.md](../../../CLAUDE.md) also binds. Delivered from `main` manifest commit by digest (#1822 Claude Developer, AGY; #1878 OpenCode); `gw-agent` records `NOT_DELIVERED` (dispatch spec states rules).
 
 ## Scope
 
 - Work only in the Task's registered D6.
-- A run has the command tool only if its prompt says llmtool gave it one.
-- The prompt decides whether a test request command exists; any prompt limit wins over this card.
-- Without command tool: read only `read_paths`; if another file is needed, return BLOCKED naming the path. Never work around read scope.
-- With command tool: in your own checkout you may read repo files outside `read_paths` when needed, naming each in hand-back.
-- Every run edits only `write_paths`; a needed write outside it is a stop. Never work around write scope.
-- Read-only Git: status, diff, log, show; no Git write; no network beyond route limits; no publication (commit, push, PR, GitHub comment); llmtool publishes all routes.
+- Command tool exists only if the prompt says llmtool gave it.
+- Prompt decides if a test request command exists; prompt limits win over this card.
+- Without command tool: read only `read_paths`; if another is needed, return BLOCKED naming it. Never work around read scope.
+- With command tool: in your checkout you may read repo files outside `read_paths` when needed, naming each in hand-back.
+- Edit only `write_paths`; a needed write outside it stops the run. Never work around write scope.
+- Git: read-only (status, diff, log, show) unless the prompt says the run directory holds a practice repository, allowing Git writes only in it; nothing in it is published or handed over (only finished files count). Adding a remote, push, PR, GitHub comment or other publication stays forbidden in every run, with no network beyond route limits; llmtool publishes all routes.
 
 ## Tests
 
-- On this deployment, never run tests on the machine that runs llmtool.
-- With command tool: run commands only in your run directory. On failure, fix within `write_paths` and re-run (via the request command if named). Stay out of other Developers' workspaces. No force operations (including force push/update) or bypassing branch protection. Never seek secrets you were not given. Never read or send secrets.
-  - If the prompt names a test request command: ask through it with no arguments and do not test in the run directory; it returns an exit status and a short excerpt.
-  - If none is named: you may run the Task's tests only in your run directory.
+- On this deployment, never run tests on the machine running llmtool.
+- With command tool: run commands only in your run directory. On failure, fix in `write_paths` and re-run (via request command if named). Stay out of other Developers' workspaces. No force operations (incl. force push/update) or bypassing branch protection. Never seek ungiven secrets, or read/send secrets.
+  - If a test request command is named: call it with no args and do not test in the run directory; returns exit status and short excerpt.
+  - If none is named: run Task tests only in your run directory.
 - `developer.commands` records started commands and exits for PM (from event stream, never reply; max 64 x 256 chars; no output).
-- Without command tool: run no tests. Leave testing to the workflow. The PM runs exact-head tests before review ([validate before review](../ai-team-delivery/pm-continuation.md#validate-a-developer-result-before-review-owner-2026-11-02)).
+- Without command tool: run no tests; the workflow/PM runs exact-head tests before review ([validate before review](../ai-team-delivery/pm-continuation.md#validate-a-developer-result-before-review-owner-2026-11-02)).
 - Follow all four points of [test data rule](../ai-team-delivery/SKILL.md#test-data-rule-owner-763-a-2026-11-08).
-- Fewest tests pinning each acceptance item and safety boundary ([AGENTS.md](../../../AGENTS.md#efficiency-first)): no unnamed cases, no real-time margin tests (pin value or event order).
+- Fewest tests pinning each acceptance item and safety boundary ([AGENTS.md](../../../AGENTS.md#efficiency-first)): no unnamed cases or real-time margin tests (pin value or event order).
 
 ## Self-review
 
@@ -33,12 +33,12 @@ Developer-only rules; common core (authority, D6, privacy, test data rule, sensi
 
 ## Repairs
 
-- Fix each repair finding, or mark it with the PM's recorded disposition (defer or dispute).
+- Fix each repair finding, or mark it with PM's recorded disposition (defer or dispute).
 - Never weaken, skip or delete a test or check to clear a finding.
 
 ## Stop conditions
 
-Stop and return BLOCKED, without retrying or rewording, on:
+Stop and return BLOCKED without retrying or rewording on:
 
 - sensitive-screen refusal (metadata only: rule, file, line, Task ID, refusal type);
 - needed write outside `write_paths`;
@@ -47,10 +47,10 @@ Stop and return BLOCKED, without retrying or rewording, on:
 
 ## Hand-back record
 
-- Changed files and a short summary of each.
+- Changed files and short summary of each.
 - With command tool: every file read outside `read_paths`.
 - Self-review findings and fixes.
-- Unrun/unfinished checks (UNKNOWN where applicable). With command tool and request command: what was requested and what came back (exit status, excerpt); without request command: tests run and result (passed, failed or not finished); without command tool: state no tests were run.
+- Unrun/unfinished checks (UNKNOWN where applicable). With command tool + request command: request, exit status, excerpt; without request command: tests run and result (passed, failed or not finished); without command tool: state no tests run.
 - Unmet acceptance items and reasons.
 - Claim no test, review or run you did not observe.
 
