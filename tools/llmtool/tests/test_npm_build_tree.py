@@ -19,6 +19,15 @@ from llmtool import resource_locator
 
 TOOLS = Path(__file__).resolve().parents[1]
 BUILD_TREE_PATH = TOOLS / 'npm' / 'build_tree.py'
+_GUIDE_PAGES = (
+    'ai-pm-for-your-project.md',
+    'a13-first-project-task.md',
+    'a13-project-refusals.md',
+    'a13-github-checks.md',
+    'optional-user-settings.md',
+    'ai-program-sign-in.md',
+    'a13-install-guide-draft.md',
+)
 
 
 def _load_build_tree():
@@ -114,6 +123,10 @@ def _create_synthetic_tree(root):
     _write_file(root / 'other.json', '{}\n')
     _write_file(root / 'README.md', '# readme\n')
 
+    guides_dir = root.parents[1] / 'docs' / 'guides'
+    for name in _GUIDE_PAGES:
+        _write_file(guides_dir / name, f'# Synthetic {name}\n\nGuide body for {name}.\n')
+
     treeguard_root = root.parent / 'treeguard'
     treeguard_package = treeguard_root / 'treeguard'
     _write_file(treeguard_package / '__init__.py', '"""Synthetic TreeGuard."""\n')
@@ -205,7 +218,7 @@ class BuildTreeTests(unittest.TestCase):
     def test_synthetic_tree_respects_allowlist_and_layout(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            src = tmp_path / 'src_llmtool'
+            src = tmp_path / 'repo' / 'tools' / 'llmtool'
             out = tmp_path / 'out'
             _create_synthetic_tree(src)
 
@@ -214,6 +227,13 @@ class BuildTreeTests(unittest.TestCase):
             expected = [
                 'python/llmtool/__init__.py',
                 'python/llmtool/core.py',
+                'python/llmtool/guides/a13-first-project-task.md',
+                'python/llmtool/guides/a13-github-checks.md',
+                'python/llmtool/guides/a13-install-guide-draft.md',
+                'python/llmtool/guides/a13-project-refusals.md',
+                'python/llmtool/guides/ai-pm-for-your-project.md',
+                'python/llmtool/guides/ai-program-sign-in.md',
+                'python/llmtool/guides/optional-user-settings.md',
                 'python/llmtool/project_cards/common-core.md',
                 'python/llmtool/project_cards/debug-report.md',
                 'python/llmtool/project_cards/debug.md',
@@ -435,7 +455,7 @@ class BuildTreeTests(unittest.TestCase):
     def test_refuses_non_empty_or_file_output_and_allows_empty_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            src = tmp_path / 'src'
+            src = tmp_path / 'repo' / 'tools' / 'llmtool'
             _create_synthetic_tree(src)
 
             empty_out = tmp_path / 'empty_out'
@@ -476,7 +496,7 @@ class BuildTreeTests(unittest.TestCase):
             )
             for name, mutate in cases:
                 with self.subTest(case=name):
-                    src = tmp_path / f'src_{name}'
+                    src = tmp_path / f'repo_{name}' / 'tools' / 'llmtool'
                     out = tmp_path / f'out_{name}'
                     _create_synthetic_tree(src)
                     mutate(src)
@@ -484,7 +504,7 @@ class BuildTreeTests(unittest.TestCase):
                         build_tree_mod.build_tree(src, out)
                     self.assertFalse(out.exists())
 
-            src_ok = tmp_path / 'src_ok'
+            src_ok = tmp_path / 'repo_ok' / 'tools' / 'llmtool'
             _create_synthetic_tree(src_ok)
             symlink_out = tmp_path / 'symlink_out'
             real_empty = tmp_path / 'real_empty'
@@ -502,7 +522,7 @@ class BuildTreeTests(unittest.TestCase):
     def test_cli_wrapper(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            src = tmp_path / 'src'
+            src = tmp_path / 'repo' / 'tools' / 'llmtool'
             out = tmp_path / 'out'
             _create_synthetic_tree(src)
 
@@ -565,7 +585,7 @@ class BuildTreeTests(unittest.TestCase):
     def test_packs_treeguard_package_only_python_files_at_packed_place(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp).resolve()
-            src = tmp_path / 'src_llmtool'
+            src = tmp_path / 'repo' / 'tools' / 'llmtool'
             out = tmp_path / 'out'
             _create_synthetic_tree(src)
 
@@ -638,7 +658,7 @@ class BuildTreeTests(unittest.TestCase):
         for name in ('missing_dir', 'missing_init', 'missing_main'):
             with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp).resolve()
-                src = tmp_path / 'src_llmtool'
+                src = tmp_path / 'repo' / 'tools' / 'llmtool'
                 out = tmp_path / 'out'
                 _create_synthetic_tree(src)
                 treeguard_root = src.parent / 'treeguard'
@@ -669,7 +689,7 @@ class BuildTreeTests(unittest.TestCase):
     def test_refuses_treeguard_symlink_before_write(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp).resolve()
-            src = tmp_path / 'case' / 'llmtool'
+            src = tmp_path / 'case' / 'tools' / 'llmtool'
             out = tmp_path / 'out'
             _create_synthetic_tree(src)
             target = tmp_path / 'target.py'
@@ -739,7 +759,7 @@ class BuildTreeTests(unittest.TestCase):
         ):
             with self.subTest(card=card_name), tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp).resolve()
-                src = tmp_path / 'src_llmtool'
+                src = tmp_path / 'repo' / 'tools' / 'llmtool'
                 out = tmp_path / 'out'
                 _create_synthetic_tree(src)
                 (src / 'llmtool' / 'project_cards' / card_name).unlink()

@@ -10,6 +10,17 @@ import stat
 import subprocess
 import sys
 
+# Guide pages packed into one folder inside the package so relative links work.
+_GUIDE_FILES = (
+    'ai-pm-for-your-project.md',
+    'a13-first-project-task.md',
+    'a13-project-refusals.md',
+    'a13-github-checks.md',
+    'optional-user-settings.md',
+    'ai-program-sign-in.md',
+    'a13-install-guide-draft.md',
+)
+
 ALLOWLIST_PATTERNS = (
     'llmtool/**/*.py',
     'llmtool/project_cards/*.md',
@@ -17,6 +28,13 @@ ALLOWLIST_PATTERNS = (
     'scripts/claude_bg_dispatch.py',
     'scripts/d6_worktree_lifecycle.py',
     'treeguard/treeguard/**/*.py',
+    'docs/guides/ai-pm-for-your-project.md',
+    'docs/guides/a13-first-project-task.md',
+    'docs/guides/a13-project-refusals.md',
+    'docs/guides/a13-github-checks.md',
+    'docs/guides/optional-user-settings.md',
+    'docs/guides/ai-program-sign-in.md',
+    'docs/guides/a13-install-guide-draft.md',
     'policy.json',
     'pyproject.toml',
 )
@@ -41,10 +59,18 @@ _REQUIRED_FILES = (
     'scripts/d6_worktree_lifecycle.py',
     'treeguard/treeguard/__init__.py',
     'treeguard/treeguard/__main__.py',
+    'docs/guides/ai-pm-for-your-project.md',
+    'docs/guides/a13-first-project-task.md',
+    'docs/guides/a13-project-refusals.md',
+    'docs/guides/a13-github-checks.md',
+    'docs/guides/optional-user-settings.md',
+    'docs/guides/ai-program-sign-in.md',
+    'docs/guides/a13-install-guide-draft.md',
     'policy.json',
     'pyproject.toml',
 )
 _TREEGUARD_PACKAGE_DIR = 'treeguard/treeguard'
+_DOCS_GUIDES_DIR = 'docs/guides'
 _FILE_MODE = 0o644
 _DIR_MODE = 0o755
 
@@ -195,6 +221,9 @@ def _collect_top_level_files(root_dir):
 def _dest_relative_path(src_rel_posix):
     if src_rel_posix.startswith('scripts/'):
         return f'python/llmtool/{src_rel_posix}'
+    if src_rel_posix.startswith(_DOCS_GUIDES_DIR + '/'):
+        name = src_rel_posix[len(_DOCS_GUIDES_DIR) + 1:]
+        return f'python/llmtool/guides/{name}'
     return f'python/{src_rel_posix}'
 
 
@@ -321,6 +350,9 @@ def _collect_commit_files(repo_root, source_resolved, commit):
     _require_commit_directory(
         repo_root, commit, treeguard_git_base, _TREEGUARD_PACKAGE_DIR
     )
+    _require_commit_directory(
+        repo_root, commit, _DOCS_GUIDES_DIR, 'docs guides'
+    )
     git_top_level = [
         f'{prefix}/{name}' if prefix else name
         for name in _TOP_LEVEL_FILES
@@ -329,7 +361,7 @@ def _collect_commit_files(repo_root, source_resolved, commit):
     proc = _run_git(
         repo_root,
         ['ls-tree', '-r', '-t', '-z', '--full-tree', commit, '--',
-         *git_bases, treeguard_git_base, *git_top_level],
+         *git_bases, treeguard_git_base, _DOCS_GUIDES_DIR, *git_top_level],
     )
     if proc.returncode != 0:
         raise CommitBuildError('cannot read the commit tree')
@@ -344,6 +376,8 @@ def _collect_commit_files(repo_root, source_resolved, commit):
                 f'{_TREEGUARD_PACKAGE_DIR}/'
                 f'{path[len(treeguard_token):]}'
             )
+        elif path.startswith(_DOCS_GUIDES_DIR + '/'):
+            rel_path = path
         elif prefix_token:
             if path == prefix:
                 continue
@@ -365,7 +399,7 @@ def _collect_commit_files(repo_root, source_resolved, commit):
         children.setdefault(parent, []).append((parts[-1], path, mode, kind, oid))
 
     collected = []
-    stack = [*source_bases, _TREEGUARD_PACKAGE_DIR]
+    stack = [*source_bases, _TREEGUARD_PACKAGE_DIR, _DOCS_GUIDES_DIR]
     while stack:
         current = stack.pop()
         for name, rel_path, mode, kind, oid in sorted(
@@ -443,6 +477,7 @@ def build_tree(source_dir, output_dir, commit=None):
 
         treeguard_root = source_path.parent / 'treeguard'
         _require_real_dir(treeguard_root, 'source treeguard directory')
+        guides_root = source_resolved.parents[1] / 'docs' / 'guides'
         matched = []
         matched.extend(_collect_tree_files(source_path / 'llmtool', 'llmtool'))
         matched.extend(_collect_tree_files(source_path / 'scripts', 'scripts'))
@@ -451,6 +486,7 @@ def build_tree(source_dir, output_dir, commit=None):
                 treeguard_root / 'treeguard', _TREEGUARD_PACKAGE_DIR
             )
         )
+        matched.extend(_collect_tree_files(guides_root, _DOCS_GUIDES_DIR))
         matched.extend(_collect_top_level_files(source_path))
         matched_by_src = {src_rel: src_file for src_rel, src_file in matched}
     else:
