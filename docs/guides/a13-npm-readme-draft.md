@@ -2,7 +2,8 @@
 > published and there is no published npm package. In the release step the text
 > below the line is copied into the package as `README.md`; this frame is not
 > copied. The release step still has to settle three points: the npm package
-> name, the licence text, and the result of run R3.
+> name, the licence text, and every sentence that says that nothing is
+> published yet.
 
 ---
 
@@ -155,11 +156,19 @@ To update, begin with a backup:
    placeholder until the release decides it.
 3. Run `llmtool doctor` and `llmtool lifecycle inventory` to check the state.
 
-To go back to an earlier version, install the earlier version with npm, check
-the backup with `llmtool lifecycle check <backup_dir>`, and restore it with
-`llmtool lifecycle restore <backup_dir>`. Restore first backs up the current
-per-user files and prints that backup folder's path; the current list of
-projects is kept when it differs from the backup and names a project.
+To go back to an earlier version, install the earlier version with npm using
+the same folder option as for install, then check the backup with
+`llmtool lifecycle check <backup_dir>` and restore it with
+`llmtool lifecycle restore <backup_dir>`:
+
+```sh
+npm install --global --prefix <home>/<prefix> '<PACKAGE_NAME>@<earlier-version>'
+```
+
+The same folder as for install is needed: without `--global` and `--prefix`
+npm works on another place and the installed package stays. Restore first backs
+up the current per-user files and prints that backup folder's path; the current
+list of projects is kept when it differs from the backup and names a project.
 
 A backup holds per-user settings files, but not project settings, Task records,
 a project's trust file, consent, acceptance, or other state files. If an
@@ -174,10 +183,12 @@ Run `llmtool uninstall-report` first for a read-only record of what stays (do
 not share private home paths), then:
 
 ```sh
-npm uninstall '<PACKAGE_NAME>'
+npm uninstall --global --prefix <home>/<prefix> '<PACKAGE_NAME>'
 ```
 
-`npm uninstall` removes only the package tree and its command link; the
+Use the same folder as for the install: without `--global` and `--prefix`, npm
+works on another place and the installed package stays. `npm uninstall`
+removes only the package tree and its command link; the
 current package has no lifecycle scripts. Every per-user configuration and
 state file stays, including `<home>/.config/llmtool`, project settings, Task
 records, and backups. llmtool provides no purge command, so removing those
@@ -192,8 +203,7 @@ yet. The vendored PyYAML licence is at `python/_vendor/yaml/LICENSE`.
 
 ## What real runs have shown
 
-The A13.7 capability matrix (`docs/design/a13-7-capability-matrix.md`) records
-the real runs to 2026-12-24:
+Real runs to 2026-12-24 have shown:
 
 - **Run 5 (2026-12-19, fresh Linux ARM64, Python 3.9):** install from a locally
   packed package for one user, guided and non-interactive `setup`, `doctor`,
@@ -215,6 +225,19 @@ the real runs to 2026-12-24:
   once, a cross-project refusal, and taking a project off the list with and
   without unfinished Tasks. Limits: macOS on Intel only; no remote Developer
   host and no remote test host.
+- **Run R3 (2026-12-24, macOS on Intel, separate account earlier runs had
+  used, two locally packed packages `0.0.1` from pull request 5069, merge
+  `9a321c43`, and `0.0.2` from pull request 5075, merge `6f73f2ea`)**
+  ([issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769)):
+  one real Issue went to a merge by llmtool with Claude as Developer and Codex
+  as formal Reviewer, and one declared remote check passed on an SSH host at
+  exactly the merged head. Then a backup and the update, an incomplete package
+  with its refusals, going back with a restore, and the uninstall with npm were
+  done, and settings, consents, check records and one unfinished Task were
+  unchanged at each of the four later points. Limits: four starts of the run
+  script and not one uninterrupted run, not a clean account, one Mac on Intel,
+  one remote host, one small check, and the incomplete package was made by
+  renaming one file, not by an npm run that was really interrupted.
 - **Chat-only run
   (https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8031729355):**
   the user only wrote in the chat; one Issue, one Task and one pull request to
@@ -222,9 +245,9 @@ the real runs to 2026-12-24:
   or failed review. Limits: one Issue, one Task and one pull request to the
   merge, on one Mac.
 
-**Not shown by a real run yet:** remote checks; update, an interrupted update,
-and going back to an earlier version; uninstall with npm; install from the
-public npm registry (no package is published); Linux x86_64 and macOS on ARM;
+**Not shown by a real run yet:** an npm install or update that is really
+interrupted; install from the public npm registry (no package is published);
+Linux x86_64 and macOS on ARM;
 AGY, Codex, or the home LLM as Developer; AGY as Reviewer; OpenCode or the home
 LLM as Reviewer; a remote Developer host for a user's project (not in version
 1); a loop from an Issue to a merge with one AI only. Windows, Android, and iOS

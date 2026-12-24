@@ -17,12 +17,15 @@ and formal review set to not required,
 [issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985),
 and run R2 on macOS on Intel with OpenCode and Claude as Developer, Codex and
 Claude as formal Reviewer, a private repository, a GitHub check, two projects
-at once, and project removal). No real run has shown installation from the
-public npm registry, updating, an interrupted update, going back to an earlier
-version, uninstalling with npm, tests on a remote host, AGY or Codex or the
-home LLM as Developer, AGY as Reviewer, a remote Developer host (not part of
-version 1), macOS on ARM, or Linux `x86_64`. Native Windows is not supported
-in version 1.
+at once, and project removal, and run R3 on macOS on Intel: one real Issue to a
+merge with Claude as Developer and Codex as formal Reviewer, one declared
+remote check passed on an SSH host, a backup and update, an incomplete package
+with its refusals, going back with a restore, and uninstall with npm,
+[issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769)).
+No real run has shown installation from the public npm registry, an npm
+install or update that is really interrupted, AGY or Codex or the home LLM as
+Developer, AGY as Reviewer, a remote Developer host (not part of version 1),
+macOS on ARM, or Linux `x86_64`. Native Windows is not supported in version 1.
 
 ## What version 1 does not include
 
@@ -46,7 +49,7 @@ Target systems are macOS (Intel and ARM) and Linux (`x86_64` and ARM64);
 native Windows is not supported in version 1. Recorded runs with a locally
 packed package cover Linux ARM64 with Python 3.9 and macOS on Intel (run R1,
 [issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985),
-and run R2). macOS on ARM and Linux `x86_64` are not yet verified.
+run R2, and run R3 [issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769)). macOS on ARM and Linux `x86_64` are not yet verified.
 
 You need:
 
@@ -1143,19 +1146,21 @@ There is no update or rollback command of `llmtool` itself. An update or a retur
 
 **To go back to an earlier version:**
 
-1. Install the earlier version with npm:
+1. Install the earlier version with npm, using the same folder option as Step 2:
 
    ```sh
-   npm install '<PACKAGE_NAME>@<earlier-version>'
+   npm install --global --prefix <home>/<prefix> '<PACKAGE_NAME>@<earlier-version>'
    ```
 
-   npm has no separate rollback command; installing the earlier version is the way back.
+   The same folder as for install is needed: without `--global` and `--prefix`
+   npm works on another place and the installed package stays. npm has no
+   separate rollback command; installing the earlier version is the way back.
 2. Check the backup with `llmtool lifecycle check <backup_dir>`.
 3. Restore it with `llmtool lifecycle restore <backup_dir>`. Restore first makes another backup of the current per-user files (a pre-restore backup set) and prints its folder path; the list-of-projects rule above still applies.
 
-**After an interrupted install:** the commands that write user files refuse with an `LLMTOOL_ARTIFACT_*` code until the package is installed again completely, while the reading commands still answer. Reinstall the complete package with npm, then check the state with `llmtool doctor` and `llmtool lifecycle inventory`. npm's own partial-tree state after an interruption is UNKNOWN.
+**After an interrupted install:** the commands that write user files refuse with an `LLMTOOL_ARTIFACT_*` code until the package is installed again completely, while the reading commands still answer. Reinstall the complete package with npm, then check the state with `llmtool doctor` and `llmtool lifecycle inventory`. While the package is incomplete, `llmtool doctor` and `llmtool setup --plan --user-config <file>` can give `WORKER_POLICY_INVALID` for a policy file that is right, so install the package again completely first and look at the policy file only when the code is still there. npm's own partial-tree state after an interruption is UNKNOWN.
 
-**Not shown yet:** none of these steps has been shown on a clean machine yet, and no non-placeholder package exists to test an interrupted npm upgrade end to end.
+**Shown by run R3 and still open:** run R3 ([issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769)) showed on 2026-12-24, on macOS on Intel in a separate user account that earlier runs had used with locally packed `0.0.1` and `0.0.2`, a backup and update, an incomplete package with its refusals, going back with a restore, and uninstall with npm; settings, consents, check records and one unfinished Task were unchanged at each of the four later points. Its limits: four starts of the run script and not one uninterrupted run, not a clean account, one Mac on Intel, one remote host, one small check, and the incomplete package was made by renaming one file, not by an npm run that was really interrupted. Still open: a clean-machine run, a non-placeholder package and an install from the public npm registry, and an npm install or update that is really interrupted end to end.
 
 ## Uninstalling
 
@@ -1170,11 +1175,17 @@ and that every listed item is kept. On failure it prints
 `LLMTOOL_UNINSTALL_REPORT_FAILED` and exits 1. Keep the report's output if you
 want a record of what stays, and do not share it where home paths are private.
 
-`npm uninstall '<PACKAGE_NAME>'` (the package-name placeholder, as in Step 2)
-removes only the npm package tree and its command link. It runs no package
-script. It keeps every per-user configuration and state file, including
-`<home>/.config/llmtool` and its contents. This section adds the note from the
-uninstall addendum of pull request 4577.
+```sh
+npm uninstall --global --prefix <home>/<prefix> '<PACKAGE_NAME>'
+```
+
+Use the same folder as for the install (the package-name placeholder is as in
+Step 2): without `--global` and `--prefix`, npm works on another place and the
+installed package stays. `npm uninstall` removes only the npm package tree and
+its command link. It runs no package script. It keeps every per-user
+configuration and state file, including `<home>/.config/llmtool` and its
+contents. This section adds the note from the uninstall addendum of pull
+request 4577.
 
 ## First run when no checks are configured (NOT_TESTED)
 
@@ -1237,6 +1248,11 @@ Read-only commands still run, so you can look at the state before acting:
 
 The way forward is to reinstall the complete package (Step 2) and then run the
 command again. Per-user data is kept by the reinstall.
+
+While the package is incomplete, `llmtool doctor` and
+`llmtool setup --plan --user-config <file>` can give `WORKER_POLICY_INVALID`
+for a policy file that is right, so install the package again completely first
+and look at the policy file only when the code is still there.
 
 ## The four fixed refusal names
 
