@@ -34,12 +34,20 @@ _NPM_FILES = tuple(
                  'release_preflight.py', 'python_bootstrap.py',
                  'package.json', 'bin/llmtool.js')
 )
+# The helper refuses unless the commit holds the files it runs with.
+_RUNNING = {
+    'tools/llmtool/npm/export_source.py': NPM / 'export_source.py',
+    'tools/llmtool/npm/build_tree.py': NPM / 'build_tree.py',
+    'tools/llmtool/llmtool/artifact_manifest.py':
+        NPM.parent / 'llmtool' / 'artifact_manifest.py',
+}
 _LEFT_OUT = (
     'README.md',
     'docs/guides/internal-page.md',
     'tools/llmtool/ROADMAP.md',
     'tools/llmtool/llmtool/notes.txt',
     'tools/llmtool/llmtool/tests/test_inner.py',
+    'tools/llmtool/npm/export_source.py',
     'tools/llmtool/npm/other_helper.py',
     'tools/llmtool/scripts/internal_script.py',
     'tools/llmtool/tests/test_outer.py',
@@ -57,6 +65,7 @@ def _place(rel):
 
 
 _PRODUCT = tuple(_place(rel) for rel in build_tree_mod._REQUIRED_FILES) + (
+    'tools/llmtool/llmtool/artifact_manifest.py',
     'tools/llmtool/llmtool/skills/alpha/SKILL.md',
     'tools/llmtool/llmtool/subpkg/helper.py',
 )
@@ -99,16 +108,19 @@ class ExportSourceTests(unittest.TestCase):
         for rel in (*_PRODUCT, *_NPM_FILES, *_LEFT_OUT):
             # Mixed line ends and a non-text byte show that bytes are kept.
             _write(self.repo / rel, f'{rel}\r\nend\n'.encode('ascii') + b'\xff')
+        for rel, running in _RUNNING.items():
+            _write(self.repo / rel, running.read_bytes())
         _git(self.repo, 'init', '-q')
         _git(self.repo, 'config', 'core.autocrlf', 'false')
         self.commit = _commit(self.repo)
 
     def assertRefused(self, commit, out=None, source=None):
         target = self.tmp / 'refused' if out is None else out
-        with self.assertRaises(build_tree_mod.BuildTreeError):
+        with self.assertRaises(build_tree_mod.BuildTreeError) as caught:
             export_mod.export_source(source or self.src, commit, target)
         if out is None:
             self.assertFalse(target.exists())
+        return str(caught.exception)
 
     def test_package_tree_from_export_equals_tree_from_commit(self):
         out = self.tmp / 'export'
@@ -193,6 +205,30 @@ class ExportSourceTests(unittest.TestCase):
                 path.unlink()
                 self.assertRefused(_commit(self.repo))
                 path.write_bytes(data)
+
+    def test_running_file_unlike_the_one_in_the_commit_is_refused(self):
+        def change(path):
+            path.write_bytes(path.read_bytes() + b'# changed\n')
+
+        def link(path):
+            path.unlink()
+            path.symlink_to('elsewhere.py')
+
+        for rel in _RUNNING:
+            for alter in (change, Path.unlink, link):
+                with self.subTest(file=rel, alter=alter.__name__):
+                    path = self.repo / rel
+                    data = path.read_bytes()
+                    alter(path)
+                    message = self.assertRefused(_commit(self.repo))
+                    self.assertIn(rel, message)
+                    self.assertIn('clean checkout of that commit', message)
+                    # The named commit counts, not HEAD or the source folder.
+                    out = self.tmp / f'{path.stem}-{alter.__name__}'
+                    export_mod.export_source(self.src, self.commit, out)
+                    if path.is_symlink():
+                        path.unlink()
+                    path.write_bytes(data)
 
     def test_unsuitable_output_folder_is_refused(self):
         inside = self.repo / 'out'
