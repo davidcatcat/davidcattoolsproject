@@ -1,0 +1,54 @@
+/* Advisor meeting room. Colours and the top bar come from board.css. */
+.meeting-page .room { display: flex; gap: 16px; padding: 16px; align-items: flex-start; max-width: 1280px; margin: 0 auto; }
+.meeting-page .side { flex: 0 0 300px; display: flex; flex-direction: column; gap: 12px; position: sticky; top: 64px; }
+.meeting-page .main { flex: 1; min-width: 0; }
+.meeting-page .panel, .meeting-page .card { background: var(--card); border: 1px solid var(--line);
+  border-radius: 10px; padding: 12px; box-shadow: var(--shadow); }
+.meeting-page .panel { display: flex; flex-direction: column; gap: 8px; }
+.meeting-page h2 { font-size: 14px; margin: 0 0 6px; }
+.meeting-page h2.label { color: var(--muted); font-size: 12px; margin: 14px 0 2px; }
+.meeting-page label { font-weight: 600; }
+.meeting-page textarea { width: 100%; resize: vertical; background: var(--bg); color: var(--text);
+  border: 1px solid var(--line); border-radius: 6px; padding: 8px; font: inherit; }
+.meeting-page button.primary { background: var(--blue); color: #fff; border-color: var(--blue);
+  padding: 6px 12px; font-weight: 600; align-self: flex-start; }
+.meeting-page button:disabled { opacity: .5; cursor: default; }
+.meeting-page .hint { color: var(--muted); margin: 0; }
+.meeting-page .list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px;
+  max-height: 50vh; overflow-y: auto; }
+.meeting-page .list button { width: 100%; text-align: left; padding: 6px 8px; display: flex; flex-direction: column; gap: 2px; }
+.meeting-page .list button.on { border-color: var(--blue); box-shadow: inset 3px 0 0 var(--blue); }
+.meeting-page .list .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.meeting-page .list .s { color: var(--muted); font-size: 11px; }
+.meeting-page .head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.meeting-page .head #stop { margin-left: auto; }
+.meeting-page .chip { border-radius: 10px; padding: 2px 10px; font-weight: 600; background: var(--chip); }
+.meeting-page .chip.run { background: rgba(47,111,222,.15); color: var(--blue); }
+.meeting-page .chip.ask { background: rgba(224,138,30,.18); color: var(--orange); }
+.meeting-page .chip.ok { background: rgba(31,157,85,.15); color: var(--green); }
+.meeting-page .chip.bad { background: rgba(214,69,69,.14); color: var(--red); }
+.meeting-page .text { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
+.meeting-page .topic { font-size: 15px; }
+.meeting-page .card { margin-top: 14px; }
+.meeting-page .card.ask { border-color: var(--orange); }
+.meeting-page .card.ok { border-color: var(--green); }
+.meeting-page .who { font-weight: 600; margin: 10px 0 2px; display: flex; gap: 8px; align-items: baseline; }
+.meeting-page .who .s { color: var(--muted); font-weight: 400; font-size: 11px; }
+.meeting-page .who.claude { color: var(--violet); }
+.meeting-page .who.codex { color: var(--teal); }
+.meeting-page .who.owner { color: var(--blue); }
+.meeting-page .sides { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.meeting-page .sides > div { min-width: 0; }
+.meeting-page #answer-form { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.meeting-page details { margin-top: 14px; }
+.meeting-page summary { cursor: pointer; color: var(--muted); font-weight: 600; }
+.meeting-page .entry { border-top: 1px solid var(--line); padding: 6px 0 10px; }
+@media (max-width: 820px) {
+  .meeting-page .room { flex-direction: column; }
+  .meeting-page .side { position: static; flex-basis: auto; width: 100%; }
+  .meeting-page .sides { grid-template-columns: 1fr; }
+}
+.meeting-page #report-form { display: flex; flex-direction: column; gap: 8px; margin-top: 14px;
+  border-top: 1px solid var(--line); padding-top: 12px; }
+.meeting-page .pick { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.meeting-page [hidden] { display: none !important; }

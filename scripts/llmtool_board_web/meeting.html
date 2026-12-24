@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llmtool 顧問會議室</title>
+<link rel="stylesheet" href="board.css">
+<link rel="stylesheet" href="meeting.css">
+</head>
+<body class="meeting-page">
+<header class="bar">
+  <div class="brand"><span class="logo"></span><h1>llmtool 顧問會議室</h1><span class="ro">兩位顧問唯讀</span></div>
+  <nav class="pages"><a href="./">主頁</a><a href="office">辦公室</a><a href="board">任務白板</a><a href="meeting" class="on" aria-current="page">顧問會議室</a><a href="terminal" title="在終端機自己的分頁開啟">終端機 ↗</a></nav>
+  <div class="legend"><span>Claude 與 Codex 自行討論；提問時停下來等你，最後由你指定誰寫結論報告</span></div>
+  <div class="status"><span id="pulse" class="beat"></span><span id="stamp">載入中…</span></div>
+</header>
+<div id="problems" class="problems" hidden></div>
+<div class="room">
+  <aside class="side">
+    <form id="new" class="panel">
+      <label for="topic">開一場新會議</label>
+      <textarea id="topic" rows="5" maxlength="8000" placeholder="寫下要討論的題目。不要貼密碼、金鑰或客戶資料。"></textarea>
+      <button id="start" type="submit" class="primary">開始會議</button>
+      <p id="new-note" class="hint"></p>
+    </form>
+    <div class="panel">
+      <h2>會議紀錄</h2>
+      <ul id="list" class="list"></ul>
+      <p id="list-empty" class="hint" hidden>還沒有會議。</p>
+    </div>
+  </aside>
+  <main id="main" class="main">
+    <p id="none" class="hint">在左邊寫下題目開始，或選一場過去的會議。</p>
+    <section id="meeting" hidden>
+      <div class="head">
+        <span id="state" class="chip"></span>
+        <span id="progress" class="hint"></span>
+        <button id="stop" type="button" hidden>停止會議</button>
+      </div>
+      <h2 class="label">題目</h2>
+      <p id="m-topic" class="text topic"></p>
+      <section id="ask" class="card ask" hidden>
+        <h2>顧問有問題要問你</h2>
+        <div id="questions"></div>
+        <form id="answer-form">
+          <textarea id="answer" rows="4" maxlength="8000" placeholder="在這裡回答，兩位顧問都會收到。"></textarea>
+          <button type="submit" class="primary">送出回答</button>
+          <p id="answer-note" class="hint"></p>
+        </form>
+      </section>
+      <section id="result" class="card" hidden>
+        <h2 id="result-title"></h2>
+        <p id="result-note" class="hint"></p>
+        <div id="result-body"></div>
+        <form id="report-form" hidden>
+          <label for="remarks">你的意見或補充（可不填）</label>
+          <textarea id="remarks" rows="4" maxlength="8000" placeholder="例如：採用哪一方的做法、要特別寫進報告的重點。"></textarea>
+          <div class="pick">
+            <span>指定誰來寫會議結論報告：</span>
+            <button type="submit" class="primary" value="claude">Claude 顧問</button>
+            <button type="submit" class="primary" value="codex">Codex 顧問</button>
+          </div>
+          <p id="report-note" class="hint"></p>
+        </form>
+      </section>
+      <details id="log">
+        <summary>完整討論過程（<span id="log-count">0</span> 則，原文）</summary>
+        <div id="entries"></div>
+      </details>
+    </section>
+  </main>
+</div>
+<script src="meeting.js"></script>
+</body>
+</html>
