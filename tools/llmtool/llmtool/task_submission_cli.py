@@ -17272,14 +17272,36 @@ def _start_retry_claim(args, store, task, failed, developer, completion, registr
                 'retried_at': _timestamp(), 'pm_session_id': current.get('pm_session_id'),
             }
             updates['start_failures'] = list(stored) + [entry]
-        return store.d6_bind_compare_and_update(
+        written = store.d6_bind_compare_and_update(
             task['task_id'], executor_task_id=registration.task_id,
             expected={'schema_version': 2, 'state': 'PM_RESPONDED', 'developer': failed,
                       'completion': stored_completion,
                       'record_sha256': current.get('record_sha256')},
             d6_unchanged=probe, **updates)
+        # In memory only: names this restart's Developer for _start_retry_answered.
+        args.start_retry_assignment_id = developer['assignment_id']
+        return written
 
     return claim
+
+
+def _start_retry_answered(store, delegate_args):
+    """Whether the Developer stored now is the one of this restart and has answered.
+
+    False when this restart wrote no Developer (``delegate_args`` is None or
+    names no assignment) and when the Task cannot be read.
+    """
+    assignment_id = getattr(delegate_args, 'start_retry_assignment_id', None)
+    if assignment_id is None:
+        return False
+    try:
+        developer = store.get(delegate_args.task_id).get('developer')
+    except Exception:
+        return False
+    return (type(developer) is dict and
+            developer.get('assignment_id') == assignment_id and
+            developer.get('state') == 'DEVELOPER_RESPONDED' and
+            developer.get('error_code') is None)
 
 
 def _account_side_retry_error(exc):
@@ -17326,6 +17348,11 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
     (start_failure.scope_stop_retry_checks, then check 6), and the new
     assignment reads the failed start's paths plus the added ones; every other
     scope field, the limit and every refusal stay as above.
+
+    #2793: a retry of an account-side failure that does not end well says that
+    the account did not answer, unless this restart's Developer answered
+    (_start_retry_answered): a project Task ends with status 1 after a good
+    run too, because its tests come later. The status is never changed.
     """
     from . import pm_caller
     _selected_project_trust()
@@ -17339,6 +17366,7 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
     task = store.get(task_id)
     failed = task.get('developer')
     account_side = start_failure.is_account_side_failure(failed)
+    delegate_args = None
     try:
         # #3495 B2: an AGY or home LLM start failure is judged by its route's
         # definition; every other record (Claude, OpenCode, none) keeps
@@ -17434,11 +17462,11 @@ def run_task_retry_start(args, *, store=None, route_runner=None, d6_unchanged=No
                 store, task_id, lambda: run_task_claude_delegate(
                     delegate_args, store=store, route_runner=route_runner,
                     expected_failed_developer=failed, d6_unchanged=d6_unchanged))
-        if account_side and status != 0:
+        if account_side and status != 0 and not _start_retry_answered(store, delegate_args):
             print('llmtool: retry-start failed; the account did not answer', file=sys.stderr)
         return status
     except LLMToolError as exc:
-        if account_side:
+        if account_side and not _start_retry_answered(store, delegate_args):
             raise _account_side_retry_error(exc) from exc
         raise
 
