@@ -174,37 +174,48 @@ class DoctorComponentsTests(unittest.TestCase):
         self.assertEqual((res['code'], res['status']), ('AGENT_CLIS_NONE_AVAILABLE', 'FAIL'))
 
     def test_gh_component_statuses(self):
-        with patch('llmtool.doctor.shutil.which', return_value=None):
-            res = doctor._check_gh()
-        self.assertEqual((res['name'], res['code'], res['status']), ('gh', 'GH_CLI_MISSING', 'SKIPPED'))
+        with ExitStack() as home:
+            home.enter_context(
+                patch('llmtool.doctor.Path.home', return_value=self.user))
+            home.enter_context(
+                patch.dict(os.environ, self.identity_env(self.user), clear=True))
+            with patch('llmtool.doctor.shutil.which', return_value=None):
+                res = doctor._check_gh()
+            self.assertEqual((res['name'], res['code'], res['status']),
+                             ('gh', 'GH_CLI_MISSING', 'SKIPPED'))
 
-        with patch('llmtool.doctor.shutil.which', return_value='/usr/local/bin/gh'), \
-                patch('llmtool.doctor.subprocess.run', return_value=SimpleNamespace(returncode=0)) as run_mock:
-            res = doctor._check_gh()
-        run_mock.assert_called_once_with(
-            ['/usr/local/bin/gh', 'auth', 'status'],
-            capture_output=True,
-            text=True,
-            stdin=subprocess.DEVNULL,
-            timeout=doctor._GH_AUTH_TIMEOUT_SECONDS,
-            check=False,
-        )
-        self.assertEqual((res['code'], res['status']), ('GH_AUTH_OK', 'PASS'))
+            with patch('llmtool.doctor.shutil.which', return_value='/usr/local/bin/gh'), \
+                    patch('llmtool.doctor.subprocess.run',
+                          return_value=SimpleNamespace(returncode=0)) as run_mock:
+                res = doctor._check_gh()
+            run_mock.assert_called_once_with(
+                ['/usr/local/bin/gh', 'auth', 'status'],
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=doctor._GH_AUTH_TIMEOUT_SECONDS,
+                check=False,
+            )
+            self.assertEqual((res['code'], res['status']), ('GH_AUTH_OK', 'PASS'))
 
-        with patch('llmtool.doctor.shutil.which', return_value='/usr/local/bin/gh'), \
-                patch('llmtool.doctor.subprocess.run', return_value=SimpleNamespace(returncode=1)):
-            res = doctor._check_gh()
-        self.assertEqual((res['code'], res['status']), ('GH_AUTH_UNAUTHENTICATED', 'FAIL'))
+            with patch('llmtool.doctor.shutil.which', return_value='/usr/local/bin/gh'), \
+                    patch('llmtool.doctor.subprocess.run',
+                          return_value=SimpleNamespace(returncode=1)):
+                res = doctor._check_gh()
+            self.assertEqual((res['code'], res['status']),
+                             ('GH_AUTH_UNAUTHENTICATED', 'FAIL'))
 
-        with patch('llmtool.doctor.shutil.which', return_value='/usr/local/bin/gh'), \
-                patch('llmtool.doctor.subprocess.run', side_effect=subprocess.TimeoutExpired('gh', 10)):
-            res = doctor._check_gh()
-        self.assertEqual((res['code'], res['status']), ('GH_AUTH_TIMEOUT', 'FAIL'))
+            with patch('llmtool.doctor.shutil.which', return_value='/usr/local/bin/gh'), \
+                    patch('llmtool.doctor.subprocess.run',
+                          side_effect=subprocess.TimeoutExpired('gh', 10)):
+                res = doctor._check_gh()
+            self.assertEqual((res['code'], res['status']), ('GH_AUTH_TIMEOUT', 'FAIL'))
 
-        with patch('llmtool.doctor.shutil.which', return_value='/usr/local/bin/gh'), \
-                patch('llmtool.doctor.subprocess.run', side_effect=OSError('exec error')):
-            res = doctor._check_gh()
-        self.assertEqual((res['code'], res['status']), ('GH_AUTH_ERROR', 'FAIL'))
+            with patch('llmtool.doctor.shutil.which', return_value='/usr/local/bin/gh'), \
+                    patch('llmtool.doctor.subprocess.run',
+                          side_effect=OSError('exec error')):
+                res = doctor._check_gh()
+            self.assertEqual((res['code'], res['status']), ('GH_AUTH_ERROR', 'FAIL'))
 
     def test_developer_routes_and_dispatch_policy_components(self):
         fake_routes = {'schema_version': 1, 'routes': {'agy': {}, 'claude': {}}, 'roles': {'codex-reviewer': {}}}

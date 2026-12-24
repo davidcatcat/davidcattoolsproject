@@ -172,6 +172,12 @@ _COMPONENT_DEFAULT_REMEDIATIONS = {
 }
 _AGENT_CLI_NAMES = ('claude', 'codex', 'agy', 'opencode')
 _GH_AUTH_TIMEOUT_SECONDS = 10
+_GH_SIGN_IN_AI = 'ai'
+_GH_SIGN_IN_OTHER = 'other'
+_GH_AI_AUTH_COMMAND = 'GH_CONFIG_DIR="$HOME/.config/gh-ai" gh auth login'
+_GH_AI_AUTH_REMEDIATION = (
+    'Sign in the AI GitHub account into its own folder: ' + _GH_AI_AUTH_COMMAND + '.'
+)
 
 # #3718 R-4: the remote Claude CLI doctor line.
 #
@@ -1234,6 +1240,25 @@ def _check_git(scope=None):
     return _component('git', 'GIT_MISSING', 'FAIL', {'available': False})
 
 
+def _gh_sign_in_env(home):
+    """Return the fixed sign-in word and isolated env for the gh auth check.
+
+    When the AI gh config folder is present and valid, the check looks at
+    that folder through ai_github_env. A missing or refused folder looks at
+    the same sign-in as before, with the untouched environment.
+    """
+    from . import github_identity, github_identity_readiness
+
+    try:
+        record = github_identity_readiness.github_identity_readiness(home, os.environ)
+        if (record.ai_gh_config_dir_state == github_identity_readiness.AI_GH_CONFIG_PRESENT
+                and record.ai_gh_config_dir_code == github_identity_readiness.AI_GH_CONFIG_OK):
+            return _GH_SIGN_IN_AI, github_identity.ai_github_env(os.environ, home)
+    except Exception:
+        pass
+    return _GH_SIGN_IN_OTHER, None
+
+
 def _check_gh(scope=None):
     """Check gh executable presence and read-only gh auth status.
 
@@ -1244,6 +1269,9 @@ def _check_gh(scope=None):
         return _component('gh', 'GH_CLI_MISSING', 'SKIPPED', {'available': False})
     if scope is not None:
         return _component('gh', 'GH_AUTH_NOT_RUN', 'NOT_RUN', {'available': True})
+    sign_in, env = _gh_sign_in_env(str(Path.home()))
+    details = {'available': True, 'sign_in': sign_in}
+    run_args = {} if env is None else {'env': env}
     try:
         proc = subprocess.run(
             [found, 'auth', 'status'],
@@ -1252,18 +1280,23 @@ def _check_gh(scope=None):
             stdin=subprocess.DEVNULL,
             timeout=_GH_AUTH_TIMEOUT_SECONDS,
             check=False,
+            **run_args,
         )
     except subprocess.TimeoutExpired:
-        return _component('gh', 'GH_AUTH_TIMEOUT', 'FAIL', {'available': True})
+        return _component('gh', 'GH_AUTH_TIMEOUT', 'FAIL', details)
     except OSError:
-        return _component('gh', 'GH_AUTH_ERROR', 'FAIL', {'available': True})
+        return _component('gh', 'GH_AUTH_ERROR', 'FAIL', details)
     if proc.returncode == 0:
-        return _component('gh', 'GH_AUTH_OK', 'PASS', {'available': True, 'authenticated': True})
+        details = dict(details, authenticated=True)
+        return _component('gh', 'GH_AUTH_OK', 'PASS', details)
+    details = dict(details, authenticated=False)
+    remediation = _GH_AI_AUTH_REMEDIATION if sign_in == _GH_SIGN_IN_AI else None
     return _component(
         'gh',
         'GH_AUTH_UNAUTHENTICATED',
         'FAIL',
-        {'available': True, 'authenticated': False},
+        details,
+        remediation=remediation,
     )
 
 
