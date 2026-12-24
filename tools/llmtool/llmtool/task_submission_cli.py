@@ -908,6 +908,15 @@ def _direct_result_packet(task, developer, executor_task_id, evidence):
         # own event stream; no command output.
         packet['developer_commands'] = {'label': DEVELOPER_OUTSIDE_READS_LABEL,
                                         'commands': [dict(item) for item in commands]}
+        if len(commands) == claude_run_commands.MAX_COMMANDS:
+            # #4950: a full list may leave started commands out: say how many,
+            # or that the number is not known.
+            number = developer.get(claude_run_commands.NOT_LISTED_FIELD)
+            packet['developer_commands'][claude_run_commands.NOT_LISTED_FIELD] = (
+                number if _fitting_not_listed(number) else COMMANDS_NOT_LISTED_UNKNOWN)
+    if developer.get(claude_run_commands.PRACTICE_FIELD) is True:
+        # #4950: a fixed text; nothing of the practice repository itself.
+        packet['developer_practice_repository'] = {'text': PRACTICE_REPOSITORY_TEXT}
     if 'stderr_excerpt' in developer:
         # #2503: the CLI's stderr tail, kept apart from the Developer's own claims.
         packet['developer_stderr'] = {'label': 'Developer-runtime, unverified',
@@ -918,6 +927,21 @@ def _direct_result_packet(task, developer, executor_task_id, evidence):
 def _developer_reported_packet(reported):
     """Clearly separate unverified Developer claims from run evidence."""
     return {'label': 'Developer-reported, unverified', **reported}
+
+
+# #4950: the packet's value when a full command list has no known number of
+# started commands beside it.
+COMMANDS_NOT_LISTED_UNKNOWN = 'UNKNOWN'
+# #4950: what the PM is told of a run that had a practice repository.
+PRACTICE_REPOSITORY_TEXT = (
+    'This run had a practice repository on its host. Commits made there stayed there: '
+    'they were not checked and are not published. llmtool makes the one commit of the '
+    'result itself.')
+
+
+def _fitting_not_listed(number):
+    """#4950: True for a number of commands not listed that the store accepts."""
+    return type(number) is int and 1 <= number <= claude_run_commands.MAX_NOT_LISTED
 
 
 # #3000: metadata-only outside-read observation of one Claude Developer run.
@@ -964,12 +988,23 @@ def _attach_run_commands(developer, route):
 
     Claude exposes a hook and OpenCode carries the list on its outcome. A value
     the store would refuse is never stored, and this never raises.
+
+    #4950: with a full list, the number of started commands it does not hold
+    (the Claude route's commands_not_listed) is kept beside it when it is 1 or
+    more. An earlier number never stays.
     """
     try:
+        developer.pop(claude_run_commands.NOT_LISTED_FIELD, None)
         hook = getattr(route, 'run_commands', None)
         value = hook() if callable(hook) else getattr(route, 'commands', None)
         if type(value) is list and claude_run_commands.valid_commands(value):
             developer[claude_run_commands.FIELD] = value
+            hook = getattr(route, 'commands_not_listed', None)
+            number = hook() if callable(hook) else None
+            if (developer.get('provider_profile') == 'claude' and
+                    len(value) == claude_run_commands.MAX_COMMANDS and
+                    _fitting_not_listed(number)):
+                developer[claude_run_commands.NOT_LISTED_FIELD] = number
     except Exception:
         pass
 
@@ -6613,7 +6648,7 @@ def _check_developer_screen_disposition(store, task_id, developer):
 _SENSITIVE_DEVELOPER_TEXT_FIELDS = (
     'reported', 'stderr_excerpt', 'blocked_reason', 'progress',
     'no_changes_diagnosis', 'rejected_output_capture', 'outside_reads',
-    claude_run_commands.FIELD)
+    claude_run_commands.FIELD, claude_run_commands.NOT_LISTED_FIELD)
 
 
 def _strip_sensitive_provider_text(developer):
@@ -9564,16 +9599,25 @@ def _attach_opencode_run_place(developer, outcome, place_open):
         pass
 
 
-def _record_run_place(developer, place):
+def _record_run_place(developer, place, route=None):
     """#3963: keep where a Developer run went as developer.run_place.
 
     ``place`` is a developer_run_place value. None (nothing was sent anywhere,
     or the place is not known) leaves no field, so a field from an earlier
     record is never kept for this run. Never raises.
+
+    #4950: the practice repository fact belongs to the place, so an earlier one
+    never stays. It is written only for a Claude run on a remote host whose
+    ``route`` says that its last run had one.
     """
     try:
+        developer.pop(claude_run_commands.PRACTICE_FIELD, None)
         if place is not None and developer_run_place.valid(place):
             developer[developer_run_place.FIELD] = dict(place)
+            if (place['where'] == developer_run_place.WHERE_HOST and
+                    developer.get('provider_profile') == 'claude' and
+                    getattr(route, 'practice_repository', None) is True):
+                developer[claude_run_commands.PRACTICE_FIELD] = True
         else:
             developer.pop(developer_run_place.FIELD, None)
     except Exception:
@@ -11797,7 +11841,7 @@ def _record_claude_host_proof(store, task, developer, selection, position, outco
 
 
 def _record_claude_remote_outcome(store, task_id, developer, model, state, code,
-                                  error_cause=None, run_place=None):
+                                  error_cause=None, run_place=None, route=None):
     """#3718 R-4: store a Claude run that ended unavailable or with an unknown outcome.
 
     ``state`` is DEVELOPER_UNAVAILABLE or DEVELOPER_OUTCOME_UNKNOWN and
@@ -11805,14 +11849,15 @@ def _record_claude_remote_outcome(store, task_id, developer, model, state, code,
     result. ``error_cause`` is the fixed code of the post-apply D6 check of a
     remote run (_claude_remote_d6_cause), else absent. ``run_place`` (#3963)
     is the developer_run_place value of the host the run was sent to, else
-    None (a refused setting sent it nowhere). No artifact, usage or execution
-    facts are invented.
+    None (a refused setting sent it nowhere); ``route`` is the Claude route of
+    that run (_record_run_place). No artifact, usage or execution facts are
+    invented.
     """
     developer.update(state=state, provider_type='claude-cli', model=model,
                      error_code=code, artifact=None, artifact_sha256=None)
     if error_cause is not None:
         developer['error_cause'] = error_cause
-    _record_run_place(developer, run_place)
+    _record_run_place(developer, run_place, route)
     store.update(task_id, developer=developer)
     _print(_task_view(store.get(task_id)))
     return 1
@@ -12495,7 +12540,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                     else 'DEVELOPER_UNAVAILABLE', proof_error or remote_run['code'],
                     error_cause=_claude_remote_d6_cause(
                         registration, snapshot, write_paths, config),
-                    run_place=place_record)
+                    run_place=place_record, route=route)
             result = remote_run['result']
         _record_skill_delivery(task, registration, snapshot, 'claude', model,
                                card_prefix_sha256, result)
@@ -12533,7 +12578,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             _attach_sandbox_evidence(carry[0], route)
             _attach_stderr_excerpt(carry[0], getattr(result, 'stderr_excerpt', None))
             _attach_claude_run_place(carry[0], run_place)
-            _record_run_place(carry[0], place_record)
+            _record_run_place(carry[0], place_record, route)
             try:
                 store.compare_and_update(task['task_id'],
                                          expected={'developer': expected_developer},
@@ -12575,7 +12620,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         _attach_sandbox_evidence(developer, route)
         _attach_stderr_excerpt(developer, getattr(result, 'stderr_excerpt', None))
         _attach_claude_run_place(developer, run_place)
-        _record_run_place(developer, place_record)
+        _record_run_place(developer, place_record, route)
     except _ClaudeCommittedCarry:
         return run_task_direct_result_event(task['task_id'], registration.task_id, store=store)
     except RouteError as exc:
@@ -12597,6 +12642,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             developer.pop('stderr_excerpt', None)
             developer.pop('reported', None)
             developer.pop(claude_run_commands.FIELD, None)
+            developer.pop(claude_run_commands.NOT_LISTED_FIELD, None)
             parsed_cli_result = None
         if (result is not None and error_code == 'CLAUDE_NO_CHANGES' and
                 type(parsed_cli_result) is dict):
@@ -12612,7 +12658,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             # produced one (output invalid, model or exit checks, scope, size ...).
             _attach_developer_reply(developer, parsed_cli_result.get('result'))
         _attach_claude_run_place(developer, run_place)
-        _record_run_place(developer, place_record)
+        _record_run_place(developer, place_record, route)
         _persist_claude_route_refusal(
             store, task['task_id'], developer, exc, error_code,
             route=route, result=result, owner_gate_denied=owner_gate_denied,
@@ -12649,7 +12695,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             # #2503: an unexpected failure after the run keeps its final reply too.
             _attach_developer_reply(developer, parsed_cli_result.get('result'))
         _attach_claude_run_place(developer, run_place)
-        _record_run_place(developer, place_record)
+        _record_run_place(developer, place_record, route)
         store.update(task['task_id'], developer=developer)
         _print(_task_view(store.get(task['task_id'])))
         return 1
