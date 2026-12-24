@@ -1,4 +1,4 @@
-"""#2793 A13.2: GitHub-mode check evidence for the merge gate. Pure; not wired in.
+"""#2793 A13.2: GitHub-mode check evidence for the merge gate. Pure.
 
 Design: docs/design/a13-test-execution-modes.md, section "Evidence binding".
 The GitHub execution mode reports one configured check as one unit: the check
@@ -20,8 +20,12 @@ Refusals never raise and never include a caller value in a message. They return
 the merge gate's existing fail-closed state words (``unknown`` for invalid
 input, an unbound PASS or an evidence-binding refusal, ``mismatched`` for a
 test selection that is not exactly the check name). The function performs no
-file, Git, ``gh``, environment or network access and is not called by any
-other module.
+file, Git, ``gh``, environment or network access.
+
+``check_evidence_assembly`` calls it for each GitHub-mode check, through the name
+``github_check_flow`` imports; that module's own entry also calls it.
+``local_check_gate`` and ``remote_check_gate`` use its state words. It only
+builds evidence; it decides no merge and opens nothing by itself.
 """
 
 from .evidence_binding import evidence_binding_status

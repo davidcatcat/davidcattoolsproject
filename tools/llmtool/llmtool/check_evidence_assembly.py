@@ -27,8 +27,9 @@ passed.  The entry never raises and keeps no caller value in a refusal.
 
 Pure: no file, Git, ``gh``, network, environment or process access, and no
 read function is taken or called.  ``project_merge_gate`` calls this module.
-Deciding ``remote`` here opens no way by itself: the publish step and the
-advance command still refuse a project with a remote check.
+``task_advance`` runs a project's declared remote checks in the merge step
+through ``project_remote_checks``.  Joining ``remote`` results here runs no
+check, decides no merge and opens nothing by itself.
 """
 
 from dataclasses import dataclass

@@ -1,4 +1,4 @@
-"""#2793 A13.2: Local-mode check evidence for the merge gate. Pure; not wired in.
+"""#2793 A13.2: Local-mode check evidence for the merge gate. Pure.
 
 Design: docs/design/a13-test-execution-modes.md, section "Evidence binding".
 The local execution mode reports one configured check as one unit: the check
@@ -12,8 +12,11 @@ Refusals never raise and never include a caller value in a message. They return
 the merge gate's existing fail-closed state words (``unknown`` for invalid
 input or an evidence-binding refusal, ``mismatched`` for a test selection that
 is not exactly the check name). The function keeps no output text beyond what
-the result already holds, performs no file, Git, ``gh``, network or process
-access, and is not called by any other module.
+the result already holds and performs no file, Git, ``gh``, network or process
+access.
+
+``check_evidence_assembly`` calls it for each check run locally. It only builds
+evidence; it decides no merge and opens nothing by itself.
 """
 
 from .evidence_binding import evidence_binding_status
