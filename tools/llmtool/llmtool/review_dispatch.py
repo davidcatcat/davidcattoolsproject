@@ -1793,8 +1793,14 @@ def _dispatch_codex(*, reviewer_root, prompt, task, head, version=1,
     executable = shutil.which('codex')
     if executable is None:
         _refuse('REVIEWER_RUNTIME_UNAVAILABLE')
+    search_path = [str(Path(executable).parent), '/usr/bin', '/bin']
+    node = shutil.which('node')
+    if node is not None:
+        node_dir = str(Path(node).parent)
+        if Path(node_dir).is_absolute() and node_dir not in search_path:
+            search_path.append(node_dir)
     try:
-        env = {'PATH': os.pathsep.join((str(Path(executable).parent), '/usr/bin', '/bin')),
+        env = {'PATH': os.pathsep.join(search_path),
                'HOME': os.path.expanduser('~'), 'LC_ALL': 'C', 'NO_COLOR': '1',
                **({'CODEX_HOME': config_dir} if config_dir is not None else {})}
         home = env.get('HOME') or os.path.expanduser('~')
