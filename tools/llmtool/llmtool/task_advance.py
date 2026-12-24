@@ -281,17 +281,29 @@ def _publish_command(runner, root, args, *, code='PUBLISH_COMMAND_FAILED', cause
         result = (runner(root, args) if tested_head is None else
                   runner(root, args, tested_head=tested_head))
     except Exception as exc:
-        if tested_head is not None:
-            from .project_git_runner import ProjectGitError
-            if isinstance(exc, ProjectGitError) and exc.code == 'PUBLISH_HEAD_MOVED':
-                raise _PublishRefusal(exc.code, details={'head': tested_head}) from None
-            if isinstance(exc, ProjectGitError) and exc.code == 'PROJECT_GIT_PUSH_FAILED':
+        from .project_git_runner import ProjectGitError
+        project_git_code = None
+        if (isinstance(exc, ProjectGitError) and type(exc.code) is str and
+                re.fullmatch(r'[A-Z][A-Z0-9_]*', exc.code)):
+            project_git_code = exc.code
+        if tested_head is not None and project_git_code is not None:
+            if project_git_code == 'PUBLISH_HEAD_MOVED':
+                raise _PublishRefusal(project_git_code,
+                                      details={'head': tested_head}) from None
+            if project_git_code == 'PROJECT_GIT_PUSH_FAILED':
                 word = getattr(exc, 'cause', None)
                 if isinstance(word, str) and word in _PUSH_CAUSE_HINTS:
                     raise _publish_push_refusal(
                         code, word, getattr(exc, 'reason', None)) from None
         if cause:
-            raise _publish_push_refusal(code, _publish_push_cause(exc=exc)) from None
+            refusal = _publish_push_refusal(code, _publish_push_cause(exc=exc))
+            if project_git_code is not None:
+                refusal.details = dict(refusal.details or {},
+                                       project_git_code=project_git_code)
+            raise refusal from None
+        if project_git_code is not None:
+            raise _PublishRefusal(code, details={
+                'project_git_code': project_git_code}) from None
         raise _PublishRefusal(code) from None
     if getattr(result, 'returncode', 1) != 0:
         if cause:
@@ -316,7 +328,10 @@ def _publication_text(record, executor_task, branch):
             summary = response['summary'].strip()
     except (TypeError, ValueError):
         pass
-    title = re.sub(r'\s+', ' ', summary).strip()[:120] if summary else old_title
+    collapsed = re.sub(r'\s+', ' ', summary).strip() if summary else ''
+    title = collapsed[:120].strip() if collapsed else old_title
+    if not title:
+        title = old_title
     if not summary:
         return title, old_body
 
@@ -6371,6 +6386,44 @@ def _advance_project_repair(project, record, store, plan, current, repair):
                 codes=[], result=result, acked=[])
 
 
+def _project_review_pending(task_id, record, number, head, executor, current, versions):
+    """The PROJECT_REVIEW_PENDING refusal with a next step, or a wait for a live review.
+
+    Only the recorded claim state decides whether a review program may still
+    run: an UNKNOWN claim without a native session id or bind failure surely
+    ended; any other unfinished state stays a wait. Nothing starts and no claim
+    changes. The next formal version follows the dispatch rule of
+    _advance_project_review; no command is named when no formal version is free.
+    """
+    refused = _advance_refused(task_id, 'PROJECT_REVIEW_PENDING')
+    version = review_classify.recorded_version(current)
+    live = _older_attempt_may_be_live(current) or any(
+        type(claim) is dict and claim is not current and
+        claim.get('pr') == number and claim.get('head_sha') == head and
+        _older_attempt_may_be_live(claim) for claim in _claims(record))
+    if live:
+        refused['message'] = (
+            f'Review version {version} for PR #{number} at {head} is still pending. '
+            'Please wait while the review program still runs, then run '
+            f'llmtool task advance {task_id} again.')
+        return refused
+    next_version = _next_version(versions, True)
+    if not review_classify.version_fits_kind(
+            next_version, review_classify.KIND_FORMAL):
+        refused['message'] = (
+            f'Review version {version} for PR #{number} at {head} is unfinished and '
+            'surely no longer runs. No formal review version is free, so no '
+            'command is given. Continue after another path.')
+        return refused
+    command = (f'llmtool task review-dispatch {task_id} --executor-task {executor} '
+               f'--pr {number} --version {next_version}')
+    refused['message'] = (
+        f'Review version {version} for PR #{number} at {head} is unfinished and '
+        'surely no longer runs. Start the next formal review with: '
+        f'{command}. Then run llmtool task advance {task_id} again.')
+    return refused
+
+
 def _advance_project_review(project, record, store, plan, dispatch, repair):
     """Return a step to stop here, or an exact-head FormalPass for the decision."""
     from .merge_gate_decision import FormalPass
@@ -6410,7 +6463,8 @@ def _advance_project_review(project, record, store, plan, dispatch, repair):
             return refused, None
     if current is not None:
         if current.get('state') != 'COMPLETED':
-            return _advance_refused(task_id, 'PROJECT_REVIEW_PENDING'), None
+            return _project_review_pending(
+                task_id, record, number, head, executor, current, versions), None
         verdict = review_classify.classify_stored_verdict(current)
         if verdict == review_classify.WORD_FAIL:
             return _advance_project_repair(project, record, store, plan, current, repair), None
