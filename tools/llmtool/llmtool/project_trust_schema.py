@@ -133,6 +133,58 @@ def _validate_declaration(value):
         seen.add(provider)
 
 
+def _project_ci_trust_for_legacy(ci_trust):
+    """Return a ci_trust view that llmtool's own both-kinds rule accepts.
+
+    A project needs at least one check name across its workflows, while the
+    rule for llmtool's own settings requires both a code and a docs name. When
+    a project names only one kind, fill the missing kind in this temporary view
+    only; the caller's document and every value it stores stay as written.
+    """
+    if ci_trust is None:
+        return _PLACEHOLDER_CI_TRUST
+    if type(ci_trust) is not dict:
+        return ci_trust
+    workflows = ci_trust.get("workflows")
+    if type(workflows) is not list or not workflows:
+        return ci_trust
+    workflow_keys = {
+        "path", "name", "runner_names", "runner_labels", "code_check", "docs_check",
+    }
+    names = set()
+    has_code = has_docs = False
+    for workflow in workflows:
+        if type(workflow) is not dict or set(workflow) != workflow_keys:
+            return ci_trust
+        for field in ("code_check", "docs_check"):
+            check = workflow[field]
+            if check is None:
+                continue
+            if type(check) is not str:
+                return ci_trust
+            names.add(check)
+            if field == "code_check":
+                has_code = True
+            else:
+                has_docs = True
+    if has_code and has_docs:
+        return ci_trust
+    if not has_code and not has_docs:
+        return ci_trust
+    missing_field = "docs_check" if has_code else "code_check"
+    filler = "llmtool-legacy-check"
+    while filler in names:
+        filler += "-x"
+    filled_workflows = []
+    filled = False
+    for workflow in workflows:
+        if not filled and workflow[missing_field] is None:
+            workflow = {**workflow, missing_field: filler}
+            filled = True
+        filled_workflows.append(workflow)
+    return {**ci_trust, "workflows": filled_workflows}
+
+
 def _build_legacy_view(value):
     repository = value["repository"]
     if type(repository) is not dict or set(repository) not in (
@@ -146,7 +198,7 @@ def _build_legacy_view(value):
         repo_for_legacy = {**repository, "approval_refs": _PLACEHOLDER_APPROVAL_REFS}
 
     ci_trust = value["ci_trust"]
-    ci_for_legacy = _PLACEHOLDER_CI_TRUST if ci_trust is None else ci_trust
+    ci_for_legacy = _project_ci_trust_for_legacy(ci_trust)
 
     return {
         "schema_version": 1,
