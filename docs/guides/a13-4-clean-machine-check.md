@@ -8,10 +8,13 @@ Sources read:
 - [A13 version 1 install and first-run guide](./a13-install-guide-draft.md)
 - [A13.4 installed freshness design note](../design/a13-4-installed-freshness.md) (the design note merged in pull request 4578)
 - `tools/llmtool/npm/package.json`
+- `tools/llmtool/npm/LICENSE`
+- `tools/llmtool/npm/README.md`
 - `tools/llmtool/npm/bin/llmtool.js`
 - `tools/llmtool/npm/build_tree.py`
 - `tools/llmtool/npm/pack_manifest.py`
 - `tools/llmtool/npm/python_bootstrap.py`
+- `tools/llmtool/npm/release_preflight.py`
 - `tools/llmtool/npm/vendor_yaml.py`
 - `tools/llmtool/llmtool/developer_routes/__init__.py`
 - `tools/llmtool/llmtool/developer_routes/base.py`
@@ -51,12 +54,12 @@ Run from a source checkout (outside the clean user's home). Choose an empty or a
    ```
    Needs the checkout's `tools/llmtool` directory, an empty or absent output directory outside the repository, and `--commit` with the exact full commit id. It writes only `<tree>/python` and prints the written relative paths (`tools/llmtool/npm/build_tree.py` `build_tree`, `main`).
 
-2. **Copy the launcher files into the tree root:**
+2. **Copy the launcher files, the licence text and the README into the tree root:**
    ```sh
-   cp tools/llmtool/npm/package.json tools/llmtool/npm/python_bootstrap.py <tree>/
+   cp tools/llmtool/npm/package.json tools/llmtool/npm/LICENSE tools/llmtool/npm/README.md tools/llmtool/npm/python_bootstrap.py <tree>/
    cp -R tools/llmtool/npm/bin <tree>/bin
    ```
-   Needs `package.json`, `python_bootstrap.py`, and the `bin` directory from `tools/llmtool/npm`; it prints nothing when both copies succeed.
+   Needs `package.json`, `LICENSE`, `README.md`, `python_bootstrap.py`, and the `bin` directory from `tools/llmtool/npm`; it prints nothing when both copies succeed. `LICENSE` and `README.md` go in here, before the manifest is written in item 4, because the manifest lists them.
 
 3. **Vendor PyYAML:**
    ```sh
@@ -76,8 +79,9 @@ Run from a source checkout (outside the clean user's home). Choose an empty or a
    ```
    Needs the completed `<tree>` and prints the `npm pack` output lines (including the tarball filename).
 
+- **Release check before packing:** [step 5 of the release build procedure](./a13-release-build-draft.md#5-run-the-read-only-release-check-before-packing) runs `tools/llmtool/npm/release_preflight.py` (`preflight`, `main`) on `<tree>` between items 4 and 5. The only finding left is `NPM_RELEASE_PRIVATE_TRUE` (so it exits `1`), because `"private": true` is taken out only after the Owner's release GO. Any other finding is a failure.
 - **Stop on refusal:** Stop at any printed refusal code and record that step as a failure; do not continue to the next step.
-- **Success answer:** All five steps exit `0`, and `npm pack` writes a local `.tgz` tarball. `tools/llmtool/npm/package.json` declares `"name": "llmtool-placeholder"`, `"version": "0.0.0-placeholder"`, `"private": true`, `"bin": { "llmtool": "bin/llmtool.js" }`, and `"files": ["bin", "python_bootstrap.py", "python", "artifact-manifest.json"]`.
+- **Success answer:** All five steps exit `0`, and `npm pack` writes the local tarball `davidcatcat-llmtool-0.1.0.tgz`. `tools/llmtool/npm/package.json` declares `"name": "@davidcatcat/llmtool"`, `"version": "0.1.0"`, `"license": "MIT"`, a `"repository"` entry with the address `git+https://github.com/davidcatcat/llmtool.git`, `"private": true`, `"publishConfig": { "access": "public" }`, `"bin": { "llmtool": "bin/llmtool.js" }`, and `"files": ["bin", "python_bootstrap.py", "python", "artifact-manifest.json"]`; npm packs `package.json`, `LICENSE` and `README.md` without an entry there.
 - **What to record:** Commands (with any private path redacted), exit statuses, the non-secret output lines including the recorded artifact digest, and the non-secret `npm pack` output lines (redacting any local directory path).
 
 ### 1b. Install from the packed file on the clean user account
@@ -85,7 +89,7 @@ Run from a source checkout (outside the clean user's home). Choose an empty or a
 Copy only the `.tgz` file to the clean user account and install it into a per-user prefix inside that account's home, with no administrator rights and without any original repository checkout. Choose `<home>` for that account's home directory and `<prefix>` for a directory inside it:
 
 ```sh
-npm install --global --prefix <home>/<prefix> ./llmtool-placeholder-0.0.0-placeholder.tgz
+npm install --global --prefix <home>/<prefix> ./davidcatcat-llmtool-0.1.0.tgz
 export PATH="<home>/<prefix>/bin:$PATH"
 llmtool --help
 ```
@@ -326,9 +330,9 @@ llmtool uninstall-report
 
 | Exit evidence item ([A13.4 setup status](../design/a13-4-setup-status.md)) | Status on status page | Steps in this guide | Command(s) | Success answer (or `UNKNOWN`) | What to record |
 | --- | --- | --- | --- | --- | --- |
-| Install from a locally packed npm artifact on a clean supported machine | `missing` | Step 1a, Step 1b | `python3 tools/llmtool/npm/build_tree.py ...`; `python3 tools/llmtool/npm/vendor_yaml.py ...`; `python3 tools/llmtool/npm/pack_manifest.py <tree>`; `npm pack <tree>`; `npm install --global --prefix <home>/<prefix> ./llmtool-placeholder-0.0.0-placeholder.tgz`; `llmtool --help` | All Step 1a steps exit `0`; `pack_manifest.py` prints the artifact digest (recorded); `npm pack` exits `0`; `npm install --global --prefix` exits `0` into a per-user prefix without administrator rights (exact `npm` output text `UNKNOWN`; `install-metadata.json` and `artifact-manifest.json` are inside the package per [Step 2 of the install guide](./a13-install-guide-draft.md#step-2-install-the-npm-package)); `llmtool --help` exits `0` with no launcher refusal (`choosePython`, `main` in `tools/llmtool/npm/bin/llmtool.js`) | Commands, exit statuses, non-secret output lines including artifact digest (no home/install path) |
+| Install from a locally packed npm artifact on a clean supported machine | `missing` | Step 1a, Step 1b | `python3 tools/llmtool/npm/build_tree.py ...`; `python3 tools/llmtool/npm/vendor_yaml.py ...`; `python3 tools/llmtool/npm/pack_manifest.py <tree>`; `npm pack <tree>`; `npm install --global --prefix <home>/<prefix> ./davidcatcat-llmtool-0.1.0.tgz`; `llmtool --help` | All Step 1a steps exit `0`; `pack_manifest.py` prints the artifact digest (recorded); `npm pack` exits `0`; `npm install --global --prefix` exits `0` into a per-user prefix without administrator rights (exact `npm` output text `UNKNOWN`; `install-metadata.json` and `artifact-manifest.json` are inside the package per [Step 2 of the install guide](./a13-install-guide-draft.md#step-2-install-the-npm-package)); `llmtool --help` exits `0` with no launcher refusal (`choosePython`, `main` in `tools/llmtool/npm/bin/llmtool.js`) | Commands, exit statuses, non-secret output lines including artifact digest (no home/install path) |
 | Setup, preview/apply, registration, and doctor work with no original repo, no Owner-specific path, and no internal file edits | `in work` | Step 2a, Step 2b, Step 2c, Step 4, Step 5a, Step 5b | `llmtool setup --plan ...`; `llmtool setup --apply --plan-digest <digest> ...`; `llmtool doctor`; `llmtool roles` | `setup --plan` exits `0` (`appliable=yes`, `setup_cli.py` `run_setup`); `setup --apply` exits `0` (`result=applied`; in Part 2c `worker-dispatch.json` stays `PAUSED` and existing keys stay unchanged, not yet run on a clean machine); `llmtool doctor` prints the offline readiness report and exits `0` unless metadata is degraded, a store error occurs, or `--strict` sees `not-ready` (`doctor.py` `run_doctor`, `doctor_output`); `llmtool roles` exits `1` after Step 2b (`ROUTE_CONFIG_INVALID` on `claude-developer`/`gw-agent-developer`, `ROLE_MODEL_NOT_ALLOWED` on reviewer/debug) and after Part 2c (`gw-agent-developer` still `ROUTE_CONFIG_INVALID`, while `claude-developer` and the five reviewer/debug roles resolve), printing one line per role with no path, credential, or account secret (`roles_cli.py` `role_lines`, `run_roles`; `role_config.py` `resolve_role`) | Commands, exit statuses, non-secret plan/apply/diagnostic/role lines (no home path or real account) |
 | Interruption recovery | `missing` | Step 6b | `llmtool setup --apply --plan-digest <digest> ...` (mid-plan refusal), then `llmtool setup --plan ...` | `setup_cli.py` (`_apply_plan`) halts at first refusal and marks later steps `not_attempted`; full cross-run interruption recovery `UNKNOWN` | Commands, exit statuses, non-secret `step=... result=...` lines |
 | Human and noninteractive paths each shown once | `in work` | Step 2a, Step 2b, Step 3 | `llmtool setup --plan --user-config user-config.json`; `llmtool setup --apply --plan-digest <digest> --user-config user-config.json`; `llmtool setup` | Both paths exit `0` and print `step=... result=applied` (`setup_cli.py` `run_setup`; `setup_guided.py` `run_guided_setup`) | Commands, exit statuses, non-secret prompt/plan/result lines |
 | Paused/blocked readiness where authorization or prerequisites are missing | `in work` | Step 6a | `llmtool setup --plan --user-config missing-file.json`; `llmtool setup --apply --plan-digest <digest> ...`; `llmtool setup run < /dev/null` | All Workers default to `PAUSED`; refusals exit `1` with `SETUP_CLI_INPUT_INVALID`, `SETUP_CLI_PLAN_NOT_APPLIABLE`, `SETUP_CLI_PLAN_DIGEST_MISMATCH`, or `SETUP_GUIDED_TTY_REQUIRED` (bare `llmtool setup` without a terminal exits `2` with the usage error, `setup_cli.py` `run_setup`) and write nothing | Commands, exit statuses, non-secret refusal code lines |
-| Public npm publication and package-name availability separately verified/authorized | `missing` | Out of scope of clean-machine checks (Owner release decision) | None (no public publish command is authorized or run here) | `UNKNOWN` (package name and publication remain pending Owner release decision and separate verification per [A13 install guide draft](./a13-install-guide-draft.md)) | Separate Owner release decision and verification record when authorized (not a clean-machine command run) |
+| Public npm publication and package-name availability separately verified/authorized | `missing` | Out of scope of clean-machine checks (Owner release decision) | None (no public publish command is authorized or run here) | `UNKNOWN` (the Owner chose the name `@davidcatcat/llmtool`; its availability check and the publication remain pending the Owner's release GO and separate verification per the [release build procedure](./a13-release-build-draft.md)) | Separate Owner release decision and verification record when authorized (not a clean-machine command run) |

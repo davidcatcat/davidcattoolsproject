@@ -3,7 +3,9 @@
 The product files are the ones ``build_tree.py`` selects from that commit;
 this module holds no second list of them. Added are the files of this npm
 folder that the release build uses. Each file is written at the place it has
-in the repository, so the package tree can be built again from the export.
+in the repository, so the package tree can be built again from the export. The
+licence text and the README of the npm folder are written a second time at the
+top of the export, where a reader of the public repository looks for them.
 
 Only stored files of the commit are exported, never the working folder. The
 helper files that choose the files and make the digest must be the ones stored
@@ -33,6 +35,8 @@ import build_tree  # noqa: E402
 # Files of the npm folder that the release build uses. They are not product
 # files, so build_tree.py does not select them.
 NPM_BUILD_FILES = (
+    'npm/LICENSE',
+    'npm/README.md',
     'npm/bin/llmtool.js',
     'npm/build_tree.py',
     'npm/pack_manifest.py',
@@ -41,6 +45,12 @@ NPM_BUILD_FILES = (
     'npm/release_preflight.py',
     'npm/vendor_yaml.py',
 )
+# Files of the list above that are also written at the top of the export, by
+# the name they get there.
+TOP_LEVEL_COPIES = {
+    'LICENSE': 'npm/LICENSE',
+    'README.md': 'npm/README.md',
+}
 
 
 def _repository_path(prefix, source_rel):
@@ -95,7 +105,7 @@ def _require_running_files(repo_root, prefix, entries):
 
 
 def _select_files(repo_root, source_resolved, commit):
-    """Return ``{repository path: object id}`` for the public source."""
+    """Return ``{export path: object id}`` for the public source."""
     commit = build_tree._require_exact_commit(repo_root, commit)
     prefix = build_tree._commit_source_prefix(repo_root, source_resolved)
     entries = _commit_entries(repo_root, commit)
@@ -130,13 +140,15 @@ def _select_files(repo_root, source_resolved, commit):
                 f'non-regular entry in commit: {source_rel}'
             )
         selected[path] = oid
+    for top_name, source_rel in TOP_LEVEL_COPIES.items():
+        selected[top_name] = selected[_repository_path(prefix, source_rel)]
     return selected
 
 
 def export_source(source_dir, commit, output_dir):
     """Write the public source of ``commit`` under ``output_dir``.
 
-    Returns ``(paths, digest)``: the sorted repository paths written and the
+    Returns ``(paths, digest)``: the sorted export paths written and the
     SHA-256 of the canonical manifest of their paths, sizes and file digests.
     A refusal raises ``build_tree.BuildTreeError`` before anything is written.
     """

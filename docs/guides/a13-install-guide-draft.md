@@ -1,13 +1,12 @@
 # A13 version 1 install and first-run guide
 
-**Status: DRAFT. Not published. Nothing in this note is released.**
+This guide is for a person who installs the npm package `@davidcatcat/llmtool`.
 For the fixed refusal codes a user meets while setting up and using an own project, see [Project refusal codes](./a13-project-refusals.md).
 
-This is a draft guide. No npm package has been published yet. The npm package
-name is shown only as `<PACKAGE_NAME>`; the real name is an Owner release
-decision. `llmtool` below is the CLI command name declared by
-`tools/llmtool/npm/package.json`, not the npm package name. Where a value is
-not settled yet, this guide says `UNKNOWN` instead of guessing.
+The npm package name is `@davidcatcat/llmtool`. `llmtool` below is the CLI
+command name declared by `tools/llmtool/npm/package.json`, not the npm package
+name. Where a value is not settled yet, this guide says `UNKNOWN` instead of
+guessing.
 
 With a locally packed package, recorded runs cover Linux ARM64 (with Python
 3.9: install, setup, `doctor`, `llmtool roles`, and `llmtool uninstall-report`)
@@ -36,9 +35,9 @@ macOS on ARM, or Linux `x86_64`. Native Windows is not supported in version 1.
   is no separate setup program, runtime provisioning step, or generated Python
   environment; the launcher does not create state, policy, route files, or
   shell configuration.
-- **No public publication implied.** Publishing, dist-tags, package-name
-  availability, provenance, and release approval need separate Owner
-  authorization and verification.
+- **No permission to publish.** Nothing in this guide authorizes a publication
+  of llmtool. Publishing, dist-tags, provenance, and release approval need
+  separate Owner authorization and verification.
 - **No external-write authority from registration.** Registration, a trust
   file, or a policy value never authorizes a real write to an external
   repository or to GitHub; that needs separate Owner authorization.
@@ -87,18 +86,14 @@ Install for one user into a folder in your own home directory, with no
 administrator rights, and add its `bin` folder to `PATH`:
 
 ```sh
-npm install --global --prefix <home>/<prefix> '<PACKAGE_NAME>'
+npm install --global --prefix <home>/<prefix> '@davidcatcat/llmtool'
 export PATH="<home>/<prefix>/bin:$PATH"
 ```
 
-**Before you run this:** replace `<PACKAGE_NAME>` with the published package
-name, and `<home>/<prefix>` with a directory inside your home directory.
-`<PACKAGE_NAME>` is UNKNOWN until an Owner release decision and no package has
-been published yet, so the command cannot be used literally as written now.
-Once installed with
-`<home>/<prefix>/bin` on `PATH`, `tools/llmtool/npm/package.json` provides the
-`llmtool` command (`"bin": { "llmtool": "bin/llmtool.js" }`). Pure-Python
-PyYAML is vendored inside the package (`python/_vendor`, added to `sys.path` by
+**Before you run this:** replace `<home>/<prefix>` with a directory inside your
+home directory. Once installed with `<home>/<prefix>/bin` on `PATH`,
+`tools/llmtool/npm/package.json` provides the `llmtool` command
+(`"bin": { "llmtool": "bin/llmtool.js" }`). Pure-Python PyYAML is vendored inside the package (`python/_vendor`, added to `sys.path` by
 `tools/llmtool/npm/python_bootstrap.py`), so you do not need to install any
 Python library for the commands in this guide.
 
@@ -179,7 +174,7 @@ folder: it checks no sign-in, and a `PASS` is no proof of one. The exit status
 is `1`, among other cases, when the stored metadata is damaged or the store
 cannot be read; with the option `--strict` it is also `1` when the readiness
 is not ready. A ready report proves neither a sign-in nor that a model
-answers. No package is published yet.
+answers.
 
 **Refusals** (`tools/llmtool/npm/bin/llmtool.js` `REFUSALS`):
 
@@ -1138,10 +1133,10 @@ There is no update or rollback command of `llmtool` itself. An update or a retur
 2. Install the wanted version with npm, using the same folder option as Step 2:
 
    ```sh
-   npm install --global --prefix <home>/<prefix> '<PACKAGE_NAME>@<new-version>'
+   npm install --global --prefix <home>/<prefix> '@davidcatcat/llmtool@<new-version>'
    ```
 
-   npm changes only the package tree and its command link; it runs no package scripts and leaves per-user files untouched. `<PACKAGE_NAME>` is still a placeholder until an Owner release decision.
+   npm changes only the package tree and its command link; it runs no package scripts and leaves per-user files untouched.
 3. Run `llmtool doctor` and `llmtool lifecycle inventory` to check the state.
 
 **To go back to an earlier version:**
@@ -1149,7 +1144,7 @@ There is no update or rollback command of `llmtool` itself. An update or a retur
 1. Install the earlier version with npm, using the same folder option as Step 2:
 
    ```sh
-   npm install --global --prefix <home>/<prefix> '<PACKAGE_NAME>@<earlier-version>'
+   npm install --global --prefix <home>/<prefix> '@davidcatcat/llmtool@<earlier-version>'
    ```
 
    The same folder as for install is needed: without `--global` and `--prefix`
@@ -1160,7 +1155,7 @@ There is no update or rollback command of `llmtool` itself. An update or a retur
 
 **After an interrupted install:** the commands that write user files refuse with an `LLMTOOL_ARTIFACT_*` code until the package is installed again completely, while the reading commands still answer. Reinstall the complete package with npm, then check the state with `llmtool doctor` and `llmtool lifecycle inventory`. While the package is incomplete, `llmtool doctor` and `llmtool setup --plan --user-config <file>` can give `WORKER_POLICY_INVALID` for a policy file that is right, so install the package again completely first and look at the policy file only when the code is still there. npm's own partial-tree state after an interruption is UNKNOWN.
 
-**Shown by run R3 and still open:** run R3 ([issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769)) showed on 2026-12-24, on macOS on Intel in a separate user account that earlier runs had used with locally packed `0.0.1` and `0.0.2`, a backup and update, an incomplete package with its refusals, going back with a restore, and uninstall with npm; settings, consents, check records and one unfinished Task were unchanged at each of the four later points. Its limits: four starts of the run script and not one uninterrupted run, not a clean account, one Mac on Intel, one remote host, one small check, and the incomplete package was made by renaming one file, not by an npm run that was really interrupted. Still open: a clean-machine run, a non-placeholder package and an install from the public npm registry, and an npm install or update that is really interrupted end to end.
+**Shown by run R3 and still open:** run R3 ([issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769)) showed on 2026-12-24, on macOS on Intel in a separate user account that earlier runs had used with locally packed `0.0.1` and `0.0.2`, a backup and update, an incomplete package with its refusals, going back with a restore, and uninstall with npm; settings, consents, check records and one unfinished Task were unchanged at each of the four later points. Its limits: four starts of the run script and not one uninterrupted run, not a clean account, one Mac on Intel, one remote host, one small check, and the incomplete package was made by renaming one file, not by an npm run that was really interrupted. Still open: a clean-machine run, an install from the public npm registry, and an npm install or update that is really interrupted end to end.
 
 ## Uninstalling
 
@@ -1176,11 +1171,11 @@ and that every listed item is kept. On failure it prints
 want a record of what stays, and do not share it where home paths are private.
 
 ```sh
-npm uninstall --global --prefix <home>/<prefix> '<PACKAGE_NAME>'
+npm uninstall --global --prefix <home>/<prefix> '@davidcatcat/llmtool'
 ```
 
-Use the same folder as for the install (the package-name placeholder is as in
-Step 2): without `--global` and `--prefix`, npm works on another place and the
+Use the same folder as for the install in Step 2: without `--global` and
+`--prefix`, npm works on another place and the
 installed package stays. `npm uninstall` removes only the npm package tree and
 its command link. It runs no package script. It keeps every per-user
 configuration and state file, including `<home>/.config/llmtool` and its
@@ -1268,7 +1263,7 @@ These are the four fixed refusal names printed by
 
 ## UNKNOWN and open items
 
-- `<PACKAGE_NAME>`: the npm package name is an Owner release decision.
+- Installation from the public npm registry: not yet shown by a recorded run.
 - Clean-machine verification on macOS on ARM and Linux `x86_64`: not yet
   verified (macOS on Intel has recorded runs R1,
   [issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985),

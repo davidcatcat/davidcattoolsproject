@@ -11,8 +11,9 @@ starts no subprocess and uses no network. Only the separate fingerprint
 cross-check reads owner anchors through the reader.
 
 Today's hits sit on an exact, labelled allowlist. A new hit fails, and so does
-an allowlist entry that no longer matches any line, so the list can only
-shrink.
+an allowlist entry that no longer matches any line. The list only shrinks,
+apart from the lines of ``npm/package.json`` that are the public name of the
+product.
 """
 
 import hashlib
@@ -65,10 +66,15 @@ LABELS = frozenset((RETAIN_RELEASE_REFS,))
 _WORKER_DISPATCH = 'tools/llmtool/llmtool/worker_dispatch.py'
 _GITHUB_IDENTITY = 'tools/llmtool/llmtool/github_identity.py'
 _D6_LIFECYCLE = 'tools/llmtool/scripts/d6_worktree_lifecycle.py'
+_PACKAGE_JSON = 'tools/llmtool/npm/package.json'
 
 ALLOWLIST = {
     (_D6_LIFECYCLE,
      r'r"https://github\.com/" + re.escape(trust["slug"]) + r"/issues/(?:" +'):
+        RETAIN_RELEASE_REFS,
+    # The public name and the public repository of the product.
+    (_PACKAGE_JSON, '"name": "@davidcatcat/llmtool",'): RETAIN_RELEASE_REFS,
+    (_PACKAGE_JSON, '"url": "git+https://github.com/davidcatcat/llmtool.git"'):
         RETAIN_RELEASE_REFS,
 }
 
