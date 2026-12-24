@@ -36,15 +36,15 @@ Before starting a Task, finish installation, setup, sign-in, project registratio
 
 `llmtool setup` creates `<home>/.config/llmtool/worker-dispatch.json` with every Worker set to `PAUSED`. Edit `<home>/.config/llmtool/worker-dispatch.json` by hand to set one Worker (for example `claude-developer`, `opencode-developer`, or `agy`) to `ALLOWED` as a local user setting, as described in [worker-dispatch.json](./optional-user-settings.md#worker-dispatchjson-which-workers-may-run). In an installed copy, `gw-agent` can only be `PAUSED`.
 
-Check that the policy and setup are valid:
+Check that the policy file and setup are valid with `llmtool doctor --json` (the text form `llmtool doctor` does not read `worker-dispatch.json`):
 
 ```sh
-llmtool doctor
+llmtool doctor --json
 ```
 
-**Answer to wait for:** exit `0` and no required component failed (`doctor.py` `Readiness.required_failures`, `run_doctor`). `overall` comes from the older provider setting in `doctor.py` `doctor_output` (and `readiness`), so it can stay `not-ready` when only that older provider setting is missing, as in R1.
+**Answer to wait for:** in the JSON output, the component `dispatch_policy` (`doctor.py` `_check_dispatch_policy`) has `"status": "PASS"` (`"code": "DISPATCH_POLICY_OK"`), and no required component failed (`doctor.py` `Readiness.required_failures`, `run_doctor`). When `dispatch_policy` fails (`"status": "FAIL"`), its `code` and `remediation` say what is wrong. `overall` comes from the older provider setting in `doctor.py` `doctor_output` (and `readiness`), so it can stay `not-ready` when only that older provider setting is missing, as in R1.
 
-**On refusal:**
+**On refusal:** when a start (`llmtool task delegate --mode direct`) is denied by the dispatch policy, it prints `worker dispatch denied; details omitted (<CODE>)` with the fixed refusal code in parentheses (`worker_dispatch.py` `WorkerDispatchDenied`):
 
 - `OWNER_PAUSED` — the Worker's row is still `PAUSED` in `worker-dispatch.json`. Edit that Worker's row to `ALLOWED` with `"decided_by": "User"` and `"evidence": "local-setting"`.
 - `WORKER_POLICY_MISSING`, `WORKER_POLICY_INVALID`, `WORKER_POLICY_ENTRY_MISSING`, or `WORKER_REPOSITORY_CONFIG_INVALID` — see [Section 2](./a13-project-refusals.md#2-doctor) and [Section 6](./a13-project-refusals.md#6-starting-a-developer-for-the-project) of the refusal guide.
