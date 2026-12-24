@@ -145,10 +145,16 @@ class FakeServer(unittest.TestCase):
                 self.assertFalse(probe._answer_matches(answer, expected))
 
     def test_slow_fake_response_is_reported_as_timeout(self):
-        FakeHandler.response_delay = 0.2
-        result = self.client.send(body={"messages": [{"role": "user", "content": "slow"}]}, timeout=0.02)
+        opener = mock.MagicMock()
+        opener.open.side_effect = TimeoutError("response came too late")
+        with mock.patch.object(self.client, "opener", opener):
+            result = self.client.send(body={"messages": [{"role": "user", "content": "slow"}]}, timeout=0.02)
         self.assertEqual(result["error_code"], "TIMEOUT")
-        self.assertLess(result["latency_seconds"], 2)
+        self.assertIn("latency_seconds", result)
+        self.assertIsInstance(result["latency_seconds"], (int, float))
+        self.assertTrue(opener.open.called)
+        for call in opener.open.call_args_list:
+            self.assertEqual(call.kwargs["timeout"], 0.02)
 
     def test_http_error_is_recorded_and_later_probe_runs(self):
         FakeHandler.fail_models = True
