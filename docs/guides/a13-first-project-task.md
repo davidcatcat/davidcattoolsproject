@@ -89,9 +89,12 @@ Record a Task once and from one session: a second `llmtool task record-pm` for t
 
 Creating the worktree does not fetch from `origin`, so fetch the project's `main` branch in your registered project checkout (`<project-checkout>`, the `canonical_root` from registration) and note the commit SHA:
 
+Fetching `main` of a private repository needs the AI sign-in, which a plain `git fetch` does not have. The command that worked in the run is:
+
 ```sh
-git -C <project-checkout> fetch origin main
-git -C <project-checkout> rev-parse origin/main
+cd <project-checkout>
+GH_CONFIG_DIR="$HOME/.config/gh-ai" git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch origin main
+git rev-parse origin/main
 ```
 
 **Answer to wait for:** exit `0` and a 40-character commit SHA (`<main-commit>`).
