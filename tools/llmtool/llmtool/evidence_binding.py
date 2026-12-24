@@ -1,4 +1,4 @@
-"""#2793 A13.2: automated check evidence binding. Pure; not wired in.
+"""#2793 A13.2: automated check evidence binding. Pure.
 
 Design: docs/design/a13-test-execution-modes.md, section "Evidence binding".
 One automated check's evidence is accepted only when its project or repository
@@ -6,8 +6,11 @@ identity, exact full commit, selected execution mode and configured test
 selection (with one outcome per selected test) all match the expected values.
 Missing, mismatched, ambiguous or unverifiable bindings are refused; a refusal
 returns only a fixed upper-case code and never the offending value. The
-function does no file, Git, gh or network access and is not called by any
-other module.
+function does no file, Git, gh or network access.
+
+``github_check_gate``, ``local_check_gate`` and ``remote_check_gate`` call it
+for the evidence each of them builds. It only accepts or refuses that one
+evidence; it decides no merge and opens nothing by itself.
 """
 
 MODES = frozenset(('local', 'github', 'remote'))

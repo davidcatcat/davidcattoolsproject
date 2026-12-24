@@ -2,7 +2,9 @@
 
 This is the A13.2 bridge between the ``NOT_TESTED`` record and the merge-gate
 decision described in ``docs/design/a13-test-execution-modes.md``.  It reads no
-file, repository, GitHub or network state and is not wired into any caller.
+file, repository, GitHub or network state.  ``check_evidence_assembly`` calls it
+for every project's configured checks.  It only builds the status; it decides no
+merge and opens nothing by itself.
 
 An empty configured-check list is the only no-test path: the existing record
 builder produces the bounded record and its scope and reason become the active

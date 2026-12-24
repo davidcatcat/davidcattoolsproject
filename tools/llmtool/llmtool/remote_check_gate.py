@@ -14,8 +14,10 @@ the merge gate's existing fail-closed state words (``unknown`` for invalid
 input or an evidence-binding refusal, ``mismatched`` for a test selection that
 is not exactly the check name). No file, Git, ``gh``, network or process access.
 
-This module opens no way by itself: the publish step and the advance command
-still refuse a project with a remote check.
+``check_evidence_assembly`` calls it for each check run on the user's own host.
+The checks themselves are run by ``project_remote_checks``, which
+``task_advance`` calls in the merge step. This module only builds evidence; it
+runs no check, decides no merge and opens nothing by itself.
 """
 
 from .evidence_binding import evidence_binding_status
