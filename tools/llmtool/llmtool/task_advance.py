@@ -6337,6 +6337,45 @@ def _failed_security_claim(record, number, head, executor, store):
             review_classify.WORD_FAIL else None)
 
 
+def _project_repair_end_refusal(project, record, ended):
+    """The repair chain refusal with what ended and the way on in a new Task.
+
+    Only for a known end of the one repair of a pull request. ``ended`` holds
+    fixed words, the pull request number and the review version, nothing else.
+    """
+    return dict(
+        _advance_refused(record['task_id'], PROJECT_REPAIR_CHAIN_UNSUPPORTED),
+        message=(
+            f'{ended} Go on in a new Task: make it from the present target branch '
+            f'{project.target_branch} and take the findings into its goal. After that this '
+            'pull request can be closed.'))
+
+
+def _second_review_failure_refusal(project, record, current):
+    """Refuse a FAIL after the one repair of the pull request was used.
+
+    The caller has checked the repair chain. A stored result that does not
+    belong to this Task and commit gets the code without a message. Nothing is
+    read here, so the place of a security finding on GitHub is not claimed.
+    """
+    result = current.get('review_result')
+    binding = record.get('task_binding')
+    if (type(result) is not dict or type(binding) is not dict or
+            (result.get('task_id'), result.get('run_id'), result.get('contract_digest'),
+             result.get('head')) !=
+            (record['task_id'], record.get('run_id'), binding.get('contract_digest'),
+             current['head_sha'])):
+        return _advance_refused(record['task_id'], PROJECT_REPAIR_CHAIN_UNSUPPORTED)
+    if review_classify.classify_item_kind(current) == review_classify.KIND_SECURITY:
+        name, place = 'security review', 'stored result of that review'
+    else:
+        name, place = 'formal review', 'review of the pull request'
+    return _project_repair_end_refusal(project, record, (
+        f'The review of pull request #{current["pr"]} failed again ({name} version '
+        f'{review_classify.recorded_version(current)}). The one repair of this pull request '
+        f'is used and nothing was merged. The findings are in the {place}.'))
+
+
 def _advance_project_repair(project, record, store, plan, current, repair):
     """Start the one repair of the formal or security FAIL that ``current`` holds.
 
@@ -6345,7 +6384,9 @@ def _advance_project_repair(project, record, store, plan, current, repair):
     result is recorded by the repair itself (``review_repair.repair_review``).
     """
     task_id = record['task_id']
-    if record.get('review_repair_claims') or record.get('merge_attempt'):
+    if record.get('review_repair_claims'):
+        return _second_review_failure_refusal(project, record, current)
+    if record.get('merge_attempt'):
         return _advance_refused(task_id, PROJECT_REPAIR_CHAIN_UNSUPPORTED)
     number, head = current['pr'], current['head_sha']
     executor = current['executor_task']
@@ -6545,6 +6586,15 @@ def _project_repair_step(project, record, store, guard, plan, record_result_call
                 'DEVELOPER_PENDING', 'DEVELOPER_RUNNING')):
             return dict(task_id=task_id, step='WAITING_REPAIR', next='ADVANCE',
                         result=None, codes=[], acked=[])
+        # DEVELOPER_RESPONDED is here only with an empty recorded diff. Any other
+        # state is still running or has an end that is not known: no message.
+        if (published == failed and not record.get('merge_attempt') and
+                developer.get('state') in ('DEVELOPER_UNAVAILABLE', 'DEVELOPER_OUTPUT_REJECTED',
+                                           'DEVELOPER_RESPONDED')):
+            return _project_repair_end_refusal(project, record, (
+                f'The one repair of pull request #{record["published_pr"]["pr"]} ended '
+                'without a usable change. The repair published nothing and nothing was '
+                'merged. The findings are those of the review that failed before it.'))
         return _advance_refused(task_id, PROJECT_REPAIR_CHAIN_UNSUPPORTED)
     d6 = _d6_snapshot(record, executor, project=project)
     if d6.get('state') == 'D6_BINDING_UNAVAILABLE':
@@ -13218,6 +13268,7 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
             planned['next'] = result['next']
         if (('MERGE_PR_CONFLICT' in planned['codes'] or
                 'PROJECT_PULL_REQUEST_CONFLICT' in planned['codes'] or
+                PROJECT_REPAIR_CHAIN_UNSUPPORTED in planned['codes'] or
                 NOT_TESTED_AUTO_MERGE_FORBIDDEN in planned['codes'] or
                 formal_review_setting.SECURITY_REVIEW_REQUIRED in planned['codes']) and
                 type(result.get('message')) is str):
