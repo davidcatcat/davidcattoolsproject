@@ -163,9 +163,16 @@ class ProjectTrustSchemaTest(unittest.TestCase):
         with_ci["ci_trust"] = _sample_ci_trust()
         self._validate(with_ci)
 
+        code_only = copy.deepcopy(self.data)
+        code_only["ci_trust"] = _sample_ci_trust()
+        code_only["ci_trust"]["workflows"][1]["docs_check"] = None
+        self._validate(code_only)
+
         bad_ci = copy.deepcopy(self.data)
         bad_ci["ci_trust"] = _sample_ci_trust()
-        bad_ci["ci_trust"]["workflows"][1]["docs_check"] = None
+        for workflow in bad_ci["ci_trust"]["workflows"]:
+            workflow["code_check"] = None
+            workflow["docs_check"] = None
         self._assert_error(bad_ci, "TRUST_CI_INVALID")
 
     def test_checks_missing_invalid_empty_and_valid(self):
