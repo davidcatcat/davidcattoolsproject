@@ -104,6 +104,23 @@ class ProjectReviewerChoiceTests(unittest.TestCase):
         with mock.patch.object(single_ai_mode, 'enabled', return_value=True):
             self.refused(NOT_ALLOWED, task=task)
 
+    def test_same_family_only_setting_uses_same_family_code_not_project_code(self):
+        task = {'task_id': 'c' * 32, 'project_id': 'sample',
+                'developer': {'provider_profile': 'claude'}}
+        self.config.allowed_providers = ('claude', 'opencode')
+        with mock.patch.object(single_ai_mode, 'enabled', return_value=False), \
+                mock.patch.object(review_dispatch.reviewer_setting, 'reviewers',
+                                  return_value=(CLAUDE,)):
+            self.refused('REVIEWER_SAME_FAMILY', kind='formal', task=task)
+            self.refused('SECURITY_REVIEWER_SAME_FAMILY', kind='security', task=task)
+
+    def test_default_order_with_agy_alone_refuses_without_project_code(self):
+        self.config.data_class = None
+        with mock.patch.object(review_dispatch.repair_policy,
+                               'formal_reviewer_order',
+                               return_value=['agy-reviewer']):
+            self.refused('REVIEWER_NOT_ALLOWED', kind='formal')
+
 
 if __name__ == '__main__':
     unittest.main()

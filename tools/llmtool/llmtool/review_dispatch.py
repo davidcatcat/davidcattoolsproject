@@ -459,13 +459,13 @@ def _first_usable_reviewer(task, families, store, *, keys, same_family, formal=F
     """The first eligible, authorized Reviewer without a quota hold."""
     candidate = _formal_candidate if formal else _security_candidate
     candidates = [key for key in keys if candidate(task, families, key)]
+    if not candidates:
+        _refuse(same_family)
     if project_config is not None:
         candidates = [key for key in candidates
                       if _project_choice_allows(project_config, key)]
         if not candidates:
             _refuse_project_choice(project_config)
-    if not candidates:
-        _refuse(same_family)
     quota_blocked = False
     for key in candidates:
         if not _policy(task, key).allowed:
@@ -541,6 +541,8 @@ def _select_reviewer(task, requested=None, *, store=None, kind='formal'):
         if 'codex-reviewer' in candidates:
             candidates = ['codex-reviewer'] + [
                 key for key in candidates if key != 'codex-reviewer']
+        if not candidates:
+            _refuse('REVIEWER_NOT_ALLOWED')
         if project_config is not None:
             candidates = [key for key in candidates
                           if _project_choice_allows(project_config, key)]
