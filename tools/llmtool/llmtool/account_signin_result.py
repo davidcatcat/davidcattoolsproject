@@ -3,9 +3,11 @@
 Part 1 of Issue #3645 decides, from plain probe facts, whether a Claude start
 must be refused before it begins. The Claude route on main runs one minimal
 probe call and reads the final JSON result object it prints. That object is a
-JSON object with a boolean field ``is_error``, a string field ``subtype``
-(``"success"`` on a good run), and, on an API error, an integer field
-``api_error_status``.
+JSON object with a boolean field ``is_error``, a string field ``subtype`` and
+a field ``api_error_status``. A good run of the real program sends ``is_error``
+false, ``subtype`` ``"success"`` and ``api_error_status`` null. A refused
+sign-in sends ``is_error`` true and ``api_error_status`` 401, also with
+``subtype`` ``"success"``: that subtype alone does not mean a good run.
 
 This standalone module takes that raw result text (or ``None`` when the call
 produced no output) and returns an immutable value carrying the two facts a
@@ -16,8 +18,9 @@ or 403).
 It uses only the standard library, does no process, file, network or
 environment access, and never raises on any input -- including very long
 text and non-string input. Text that is not one JSON object, a missing or
-wrongly typed ``is_error``, a non-integer ``api_error_status``, or any other
-shape yields a value marked unreadable; the module never guesses.
+wrongly typed ``is_error``, a non-integer ``api_error_status`` (null is read
+only on a good run), or any other shape yields a value marked unreadable; the
+module never guesses.
 """
 
 import json
@@ -81,10 +84,12 @@ def parse_account_signin_result(raw: Optional[str]) -> AccountSigninResult:
     call, or ``None`` when the call produced no output. Inputs that do not
     yield the shape the Claude route reads -- text that is not one JSON
     object, a nonstandard numeric literal (NaN, Infinity), a missing or
-    non-boolean ``is_error``, a missing or
-    non-string ``subtype``, a ``subtype`` that contradicts ``is_error``
-    (``"success"`` is a good run), a duplicate key in the result object,
-    or a non-integer ``api_error_status`` -- return an unreadable result.
+    non-boolean ``is_error``, a missing or non-string ``subtype``,
+    ``is_error`` false with another ``subtype`` than ``"success"``, a
+    duplicate key in the result object, or a non-integer
+    ``api_error_status`` -- return an unreadable result. A null
+    ``api_error_status`` is read only when ``is_error`` is false; an error
+    is read the same way with every ``subtype``, ``"success"`` included.
     The facts are never guessed.
     """
     if not isinstance(raw, str):
@@ -113,10 +118,12 @@ def parse_account_signin_result(raw: Optional[str]) -> AccountSigninResult:
         return AccountSigninResult(is_error=None, auth_error=False)
     if "api_error_status" in result:
         status = result["api_error_status"]
-        if type(status) is not int:
-            # A present but non-integer api_error_status (null, string,
-            # float, boolean) is not the shape the Claude route reads; do
-            # not guess. This applies to a success result too.
+        if type(status) is not int and (status is not None or is_error):
+            # A present but non-integer api_error_status (string, float,
+            # boolean) is not the shape the Claude route reads; do not
+            # guess. This applies to a success result too. Null is what
+            # the real program sends on a good run, so it is unreadable
+            # only on an error.
             return AccountSigninResult(is_error=None, auth_error=False)
     else:
         status = None
@@ -129,10 +136,8 @@ def parse_account_signin_result(raw: Optional[str]) -> AccountSigninResult:
         # A success result reads as no error; a well-typed status does
         # not make it an authentication error.
         return AccountSigninResult(is_error=False, auth_error=False)
-    if subtype == "success":
-        # An error result reporting the "success" subtype (a good run)
-        # is a contradictory shape; do not guess.
-        return AccountSigninResult(is_error=None, auth_error=False)
+    # The subtype does not matter for an error: the real program answers a
+    # refused sign-in with is_error true and the "success" subtype.
     if status is None:
         # An error whose result object has no status field at all reads
         # as an error that is not an authentication error.

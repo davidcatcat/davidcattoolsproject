@@ -42,13 +42,16 @@ tearDownModule = wiring.tearDownModule
 
 
 def answer(**fields):
-    value = {'type': 'result', 'subtype': 'success', 'is_error': False, 'result': PRIVATE}
+    """An answer in the shape of the real program; a good one has a null status."""
+    value = {'type': 'result', 'subtype': 'success', 'is_error': False,
+             'api_error_status': None, 'result': PRIVATE}
     value.update(fields)
     return json.dumps(value).encode('utf-8')
 
 
 def api_error(status):
-    return answer(subtype='api_error', is_error=True, api_error_status=status)
+    """The real program keeps the subtype success on an API error."""
+    return answer(is_error=True, api_error_status=status)
 
 
 class SmallStartTests(unittest.TestCase):
