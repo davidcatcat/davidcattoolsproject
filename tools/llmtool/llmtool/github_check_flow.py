@@ -17,7 +17,9 @@ gate's fail-closed evidence while the remaining checks are still judged.
 Pure apart from calling the injected read: no network, file, Git, ``gh``,
 environment or process access.  The single public entry never raises, and no
 reader answer text or input value is carried in an answer outside the gate's
-own evidence fields.  Nothing calls this module yet.
+own evidence fields.  ``check_evidence_assembly._github_evidence`` calls
+``build_required_check_evidence``; nothing calls the whole-flow entry points
+yet.
 """
 
 from dataclasses import dataclass

@@ -10,8 +10,9 @@ Each worktree is reported as deleted, already gone, or kept with the reason.
 A worktree whose registry record already says it was removed, and whose folder
 is absent, is reported as already gone without reading facts or calling the
 lifecycle script; a record that says removed while its folder still exists is
-handled as it was before.  Nothing calls this module yet; the value it returns
-is the whole contract.
+handled as it was before.  ``task_submission_cli.cleanup_task_worktrees`` runs
+``default_environment`` and ``end_task_worktrees`` when a Task ends; the value
+``end_task_worktrees`` returns is the whole contract.
 
 The facts are worked out from the Task records, the D6 registry, Git and the
 running processes.  When the ended Task was merged, its repair Tasks and the

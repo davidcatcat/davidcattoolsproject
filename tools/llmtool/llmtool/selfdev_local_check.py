@@ -1,7 +1,10 @@
 """Preparation and execution of one local self-development check (#3560 S2).
 
-Nothing calls this module yet. Given a repository and the exact commit to
-test, it:
+``remote_test_local._run_local`` runs exact-head local tests through
+``run_selfdev_local_check`` (with ``remote_test_local._local_tree`` using
+``_git_program`` and ``_git``), and ``project_check_step.run_project_local_check``
+runs a project's declared local check through ``run_exported_local_check``.
+Given a repository and the exact commit to test, it:
 
 - refuses a commit that does not resolve, or that resolves to another commit,
   and a working tree with uncommitted or untracked changes, before anything is

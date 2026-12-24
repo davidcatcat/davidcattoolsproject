@@ -26,7 +26,9 @@ made where this function is wired, not here.  Nothing is printed or stored,
 and no error carries ``gh`` output, a header or an environment value: an
 error's text is its code alone and it chains no other exception.
 
-Nothing calls this module yet, and the reader does not load it.
+``project_merge_decision._github_read`` builds its GitHub read function with
+:func:`github_check_read` (catching :class:`GithubCheckFetchError`), and
+``github_check_reader`` does not load this module.
 """
 
 from collections.abc import Mapping

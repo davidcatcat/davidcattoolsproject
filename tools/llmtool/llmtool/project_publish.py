@@ -36,8 +36,9 @@ with its cause and reason words) is raised as it is, so a caller cannot
 mistake a refusal for an answer.
 
 ``merge_project_pull_request`` (#2793 piece 3 of the review-and-merge note,
-section 4) merges one project pull request at an exact head. It has no caller
-yet. Like the pull request call of publish it runs ``gh`` through
+section 4) merges one project pull request at an exact head;
+``task_advance._advance_project_merge`` calls it when merging a project's pull
+request. Like the pull request call of publish it runs ``gh`` through
 ``project_publish_gh``: repository-explicit API paths only, from a private
 empty working directory.
 
@@ -323,7 +324,7 @@ def _same_repository(ref, slug):
 def merge_project_pull_request(target, *, number, task_number, repository, base,
                                target_branch, permissions, trust_digest,
                                decided_trust_digest, head):
-    """Squash-merge the Task's own pull request at exactly ``head``; no caller yet.
+    """Squash-merge the Task's own pull request at exactly ``head`` (called by ``task_advance._advance_project_merge``).
 
     ``target`` is the project's ``ProjectTarget`` (its ``slug`` the project's
     repository, its ``branch`` the pull request's head branch). ``number`` is

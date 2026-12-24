@@ -3,9 +3,11 @@
 The grant source is the reviewed in-repository rule file
 ``tools/llmtool/workflow-grants.json`` at the caller-supplied Task base commit.
 The file is read from the Git object store, never from the working tree, so an
-uncommitted edit cannot widen a grant. This module only answers a grant
-question; it has no caller yet and grants no authority beyond an exact Issue,
-mode and workflow-file path match.
+uncommitted edit cannot widen a grant.
+``developer_routes.base.validate_workflow_grants`` and
+``opencode_direct_developer._workflow_grant_allows`` ask
+``evaluate_workflow_grant``; this module only answers that grant question and
+grants no authority beyond an exact Issue, mode and workflow-file path match.
 """
 
 from __future__ import annotations
