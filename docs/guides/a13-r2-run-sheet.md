@@ -116,7 +116,7 @@ Accepted by `user_config_plan.py` (`INPUT_DECLARATION`, `_check_document`), `use
 
 ### Prepared second-project config (`project-config-r2.json`, synthetic values only)
 
-Accepted by `project_register_plan.py` (`CONFIG_FIELDS`, `build_register_plan`), `project_trust_schema.py` (`validate_project_trust`), and `project_checks.py` (`validate_project_checks`, `_covered_github_checks`). Put this file outside `canonical_root` and `workspace_root` with mode `0600`. The three root directories must already exist and be owned by you (`0700`, non-symlink), with `tasks_root` a strict child of `workspace_root` and disjoint from R1's project roots. A `local` check is needed alongside the `github` check because `publish_checks` in `project_check_step.py` refuses a project with `github` checks alone before the push, so `task advance` would answer `PROJECT_DECLARED_CHECKS_REFUSED`.
+Accepted by `project_register_plan.py` (`CONFIG_FIELDS`, `build_register_plan`), `project_trust_schema.py` (`validate_project_trust`), and `project_checks.py` (`validate_project_checks`, `_covered_github_checks`). Put this file outside `canonical_root` and `workspace_root` with mode `0600`. The three root directories must already exist and be owned by you (`0700`, non-symlink), with `tasks_root` a strict child of `workspace_root` and disjoint from R1's project roots. The second project declares both a `local` check and a `github` check so that the run shows both; a project with `github` checks alone is accepted too (`publish_checks` in `project_check_step.py` and `decide_project_task_merge` in `project_merge_decision.py`).
 
 ```json
 {
