@@ -329,12 +329,19 @@ _GITHUB_POLICY_LINK = re.compile(
     r'/(?:issues|pull)/[1-9][0-9]*(?:#issuecomment-[1-9][0-9]*)?\Z'
 )
 _UNSET = object()
+_DEFAULT_DENIED_MESSAGE = 'worker dispatch denied; details omitted'
+_DENIED_CODE_RE = re.compile(r'[A-Z0-9_]{1,64}\Z')
 
 
 class WorkerDispatchDenied(LLMToolError):
     """A worker dispatch was denied or could not be durably audited."""
 
-    def __init__(self, code, message='worker dispatch denied; details omitted'):
+    def __init__(self, code, message=None):
+        if message is None:
+            if type(code) is str and _DENIED_CODE_RE.fullmatch(code) is not None:
+                message = f'{_DEFAULT_DENIED_MESSAGE} ({code})'
+            else:
+                message = _DEFAULT_DENIED_MESSAGE
         super().__init__(message)
         self.dispatch_code = code
 
