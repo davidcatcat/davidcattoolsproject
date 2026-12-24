@@ -517,8 +517,10 @@ not recorded yet.
   - `USER_CONFIG_PLAN_INPUT_INVALID` (`user_config_plan.py` `_check_value`,
     `_apply_routes`) — wrong type, missing required key, unknown key, unknown
     role name, or fewer than all five roles when `developer-routes.json` has
-    no `roles` section yet. Fix the input JSON structure or include all five
-    roles, then re-run `llmtool setup --plan`.
+    no `roles` section yet. When a declared field is at fault, `llmtool setup
+    --plan` also names that field in its text and JSON output. Fix the input
+    JSON structure or include all five roles, then re-run `llmtool setup
+    --plan`.
   - `ROUTE_CONFIG_INVALID` (`developer_routes/__init__.py` `load_route_config`,
     called from `user_config_plan.py` `_route_loader_check`) — a model ID,
     `default_effort`, `limits`, or `timeout` value is not accepted for that

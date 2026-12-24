@@ -219,12 +219,15 @@ _FEED_JOIN_SECONDS = 10
 class UserConfigPlanError(ValueError):
     """A plan refusal carrying one fixed ``code`` and no value or path.
 
-    ``text`` is an optional fixed sentence in general words.
+    ``text`` is an optional fixed sentence in general words.  ``field`` is an
+    optional dotted path of declared input field names for
+    ``USER_CONFIG_PLAN_INPUT_INVALID``.
     """
 
-    def __init__(self, code, text=None):
+    def __init__(self, code, text=None, field=None):
         super().__init__(code if text is None else code + ': ' + text)
         self.code = code
+        self.field = field
 
 
 # -- input declaration ------------------------------------------------------
@@ -336,41 +339,45 @@ CODEX_DECLARATION = _object({
 }, required=False)
 
 
-def _input_invalid():
-    return UserConfigPlanError(USER_CONFIG_PLAN_INPUT_INVALID)
+_TOP_LEVEL_FIELD = 'input'
 
 
-def _check_value(value, field):
+def _input_invalid(field=None):
+    return UserConfigPlanError(USER_CONFIG_PLAN_INPUT_INVALID, field=field)
+
+
+def _check_value(value, field, path=''):
     """Refuse ``value`` unless it matches the declared ``field`` exactly."""
     kind = field.kind
     if kind == OBJECT:
         if type(value) is not dict or not set(value) <= set(field.fields):
-            raise _input_invalid()
+            raise _input_invalid(path or _TOP_LEVEL_FIELD)
         for name, child in field.fields.items():
+            child_path = name if not path else path + '.' + name
             if name in value:
-                _check_value(value[name], child)
+                _check_value(value[name], child, child_path)
             elif child.required:
-                raise _input_invalid()
+                raise _input_invalid(child_path)
     elif kind == STRING:
         if type(value) is not str:
-            raise _input_invalid()
+            raise _input_invalid(path or None)
     elif kind == NULLABLE_STRING:
         if value is not None and type(value) is not str:
-            raise _input_invalid()
+            raise _input_invalid(path or None)
     elif kind == INTEGER:
         # type() is exact: a bool is never accepted as a number.
         if (type(value) is not int or
                 (field.minimum is not None and value < field.minimum) or
                 (field.allowed and value not in field.allowed)):
-            raise _input_invalid()
+            raise _input_invalid(path or None)
     elif kind == STRING_LIST:
         if type(value) is not list or any(type(item) is not str for item in value):
-            raise _input_invalid()
+            raise _input_invalid(path or None)
     elif kind == BOOLEAN:
         if type(value) is not bool:
-            raise _input_invalid()
+            raise _input_invalid(path or None)
     else:
-        raise _input_invalid()
+        raise _input_invalid(path or None)
 
 
 def _depth_within(text, limit):
@@ -459,10 +466,10 @@ def _check_reviewers_input(value):
     """Validate the optional reviewers section shape before planning."""
     if (type(value) is not dict or not value or
             set(value) - set(reviewer_setting.KINDS)):
-        raise _input_invalid()
-    for keys in value.values():
+        raise _input_invalid(REVIEWERS_KEY)
+    for kind, keys in value.items():
         if type(keys) is not list or any(type(key) is not str for key in keys):
-            raise _input_invalid()
+            raise _input_invalid(REVIEWERS_KEY + '.' + kind)
 
 
 def _check_document(document):
@@ -473,16 +480,16 @@ def _check_document(document):
     for name, value in document.items():
         if name == SINGLE_AI_MODE_KEY:
             if type(value) is not bool:
-                raise _input_invalid()
+                raise _input_invalid(SINGLE_AI_MODE_KEY)
         elif name == REVIEWERS_KEY:
             _check_reviewers_input(value)
         elif name == CODEX_KEY:
-            _check_value(value, CODEX_DECLARATION)
+            _check_value(value, CODEX_DECLARATION, CODEX_KEY)
         elif name == CLAUDE_KEY:
             user_config_claude_plan.check_section(value)
         elif name == FORMAL_REVIEW_KEY:
             if type(value) is not str or value not in FORMAL_REVIEW_VALUES:
-                raise _input_invalid()
+                raise _input_invalid(FORMAL_REVIEW_KEY)
         elif name in (PLACES_KEY, DEPLOYMENT_KEY, REMOTE_CHECKS_KEY):
             continue
         else:
@@ -768,8 +775,10 @@ def _apply_routes(current, routes_input, roles_input=None):
     if roles_input is not None:
         roles = document.get('roles')
         if roles is None:
-            if set(roles_input) != set(_ROLE_NAMES):
-                raise UserConfigPlanError(USER_CONFIG_PLAN_INPUT_INVALID)
+            missing = next((role for role in _ROLE_NAMES if role not in roles_input),
+                           None)
+            if missing is not None:
+                raise _input_invalid('roles.' + missing)
             roles = {}
             document['roles'] = roles
         elif type(roles) is not dict:
@@ -888,7 +897,7 @@ def _reviewer_reader_check(raw):
             reviewer_setting.KINDS[0],
             path=_FD_DIRECTORY + '/' + str(read_fd))
     except LLMToolError:
-        raise _input_invalid() from None
+        raise _input_invalid(REVIEWERS_KEY) from None
     finally:
         os.close(read_fd)
         feeder.join(_FEED_JOIN_SECONDS)

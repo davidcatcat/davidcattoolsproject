@@ -56,6 +56,8 @@ REFUSED = 'refused'
 NOT_ATTEMPTED = 'not_attempted'
 _CODE = re.compile(r'[A-Z][A-Z0-9_]{0,99}')
 _ENTRY_NAME = re.compile(r'[a-z][a-z0-9_]{0,63}')
+_FIELD_NAME = re.compile(
+    r'[A-Za-z][A-Za-z0-9_-]{0,63}(?:\.[A-Za-z][A-Za-z0-9_-]{0,63}){0,7}')
 
 
 @dataclass(frozen=True)
@@ -215,6 +217,23 @@ def _refused_entry(step):
     return None
 
 
+def _refused_field(step):
+    """Return the declared input field path of ``step``, or ``None``.
+
+    Only a ``user_config`` step refused with
+    ``USER_CONFIG_PLAN_INPUT_INVALID`` has one, and only when it matches the
+    shape of declared field names.
+    """
+    if (step.name != setup_plan.USER_CONFIG_STEP or
+            step.state != setup_plan.REFUSED or
+            step.refusal != user_config_plan.USER_CONFIG_PLAN_INPUT_INVALID):
+        return None
+    field = getattr(step, 'field', None)
+    if type(field) is str and _FIELD_NAME.fullmatch(field):
+        return field
+    return None
+
+
 def _folder_line(steps, *, env, home):
     """Return the ``folder_mode_hint`` line for the refused ``steps``.
 
@@ -255,6 +274,9 @@ def _step_json(step):
     entry = _refused_entry(step)
     if entry is not None:
         item['entry'] = entry
+    field = _refused_field(step)
+    if field is not None:
+        item['field'] = field
     return item
 
 
@@ -286,6 +308,9 @@ def _format_text(plan, roles_report=None):
             entry = _refused_entry(step)
             if entry is not None:
                 line += ' entry=' + entry
+            field = _refused_field(step)
+            if field is not None:
+                line += ' field=' + field
         lines.append(line)
     if roles_report is not None:
         lines.extend(_roles_report_text(roles_report))

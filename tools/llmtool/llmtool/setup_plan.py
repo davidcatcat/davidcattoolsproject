@@ -82,6 +82,7 @@ class SetupStep:
     plan: object = None
     digest: str | None = None
     refusal: str | None = None
+    field: str | None = None
 
     @property
     def state(self):
@@ -175,7 +176,10 @@ def _user_config_step(input_bytes, environ, home):
         plan = user_config_plan.build_user_config_plan(
             input_bytes, env=environ, home=home)
     except _USER_CONFIG_ERRORS as error:
-        return SetupStep(USER_CONFIG_STEP, refusal=error.code)
+        field = (getattr(error, 'field', None)
+                 if error.code == user_config_plan.USER_CONFIG_PLAN_INPUT_INVALID
+                 else None)
+        return SetupStep(USER_CONFIG_STEP, refusal=error.code, field=field)
     return SetupStep(USER_CONFIG_STEP, plan=plan, digest=plan.plan_digest)
 
 

@@ -31,30 +31,34 @@ CLAUDE_ENTRY_BY_HAND_TEXT = (
     'account entry by hand as the install guide shows')
 
 
-def _input_invalid():
+def _input_invalid(field=None):
     from . import user_config_plan
-    return user_config_plan._input_invalid()
+    return user_config_plan._input_invalid(field)
 
 
 def check_section(section):
     """Validate the input section, including the real account-folder check."""
-    if type(section) is not dict or set(section) != {'config_dir', 'roles'}:
-        raise _input_invalid()
+    if type(section) is not dict or set(section) - {'config_dir', 'roles'}:
+        raise _input_invalid(CLAUDE_KEY)
+    if 'config_dir' not in section:
+        raise _input_invalid(CLAUDE_KEY + '.config_dir')
+    if 'roles' not in section:
+        raise _input_invalid(CLAUDE_KEY + '.roles')
     config_dir = section['config_dir']
     roles = section['roles']
     if type(config_dir) is not str:
-        raise _input_invalid()
+        raise _input_invalid(CLAUDE_KEY + '.config_dir')
     if type(roles) is not list or not roles:
-        raise _input_invalid()
+        raise _input_invalid(CLAUDE_KEY + '.roles')
     seen = set()
     for role in roles:
         if type(role) is not str or role not in CLAUDE_ROLES or role in seen:
-            raise _input_invalid()
+            raise _input_invalid(CLAUDE_KEY + '.roles')
         seen.add(role)
     try:
         role_config._validate_account_dir(config_dir)
     except LLMToolError:
-        raise _input_invalid() from None
+        raise _input_invalid(CLAUDE_KEY + '.config_dir') from None
     return section
 
 
