@@ -16,6 +16,16 @@ Source inspection basis: [A13.4 packaging resources design](../design/a13-4-pack
 
 The helpers named in these steps are on main. The exact commands for the file steps and the local install are held in the [clean-machine check guide](./a13-4-clean-machine-check.md) and are linked, not repeated. No step below has been run, so no step has evidence yet.
 
+### 0. Export the public source of one commit
+
+- **Helper and call:** `tools/llmtool/npm/export_source.py` (`export_source`, `main`), run from a checkout of that same commit, because the file selection is that of the `build_tree.py` beside it:
+  ```sh
+  python3 tools/llmtool/npm/export_source.py tools/llmtool <commit> <source>
+  ```
+  `<commit>` is the exact full commit id and `<source>` an empty or absent folder outside the repository.
+- **Prints:** the written paths in order and, as the last line, one SHA-256 digest over all paths, sizes and file digests, so that a person can approve exactly this source. A refusal exits 1 with an `error:` line.
+- **No permission:** running it publishes nothing and is no permission to publish. The licence text, the README and the names are not in the export; they are added in the release step.
+
 ### 1. Build the packed Python tree with the tree builder
 
 - **Helper:** `tools/llmtool/npm/build_tree.py` (`build_tree`, `build_tree_from_commit`, `main`); the command is item 1 of [clean-machine Step 1a](./a13-4-clean-machine-check.md#1a-pack-the-npm-artifact).
