@@ -30,7 +30,8 @@ standard input:
   argument list on either machine shows it.
 
 Practice repository (#4950). ``prepare``, ``collect`` and ``changed_counts``
-take ``practice``, off unless asked for; nothing in llmtool asks for it yet.
+take ``practice``, off unless asked for; a Claude run on a remote host with the
+command tool asks for it (``developer_routes/claude.py``).
 With it, ``prepare`` makes a Git repository at the top of ``files`` for the
 Developer to compare, save a state and go back: one branch, one starting commit
 of every file written there, a neutral author, no remote, no hooks, no link to
@@ -68,8 +69,11 @@ shell gives no meaning to. The host program runs as the login user, never
 with sudo, su or root. The SSH process gets a minimal environment, no agent
 or X11 forwarding, and SSH's own connection limit and alive check (#3718), so
 a peer that stops answering ends the call well before the caller's limit.
-The operation itself runs within the ``timeout`` the caller passes. Nothing
-in llmtool calls this module yet.
+The operation itself runs within the ``timeout`` the caller passes.
+
+Users. The remote Developer run (``remote_developer_run``), the test request
+of such a run (``test_request_offer``) and the runner of declared remote checks
+(``remote_check_runner``) use this module.
 
 Every operation returns a dict. ``ok`` is True on success; otherwise
 ``code`` holds one fixed code. A failed prepare or collect also carries
