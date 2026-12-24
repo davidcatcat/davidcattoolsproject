@@ -18,9 +18,9 @@ Developer-only rules; common core (authority, D6, privacy, test data rule, sensi
 
 ## Tests
 
-- Never run tests on the machine running llmtool.
-- With command tool: run commands only in your run directory. On failure, fix in `write_paths` and re-run (via request command if named). Stay out of other Developers' workspaces. No force operations (force push/update) or bypassing branch protection. Never seek ungiven secrets, or read/send secrets.
-  - If a test request command is named: call it with no args and do not test in the run directory; it returns exit status and a short excerpt.
+- On this deployment, never run tests on the machine running llmtool.
+- With command tool: run commands only in your run directory. On failure, fix in `write_paths` and re-run (via request command if named). Stay out of other Developers' workspaces. No force operations (incl. force push/update) or bypassing branch protection. Never seek ungiven secrets, or read/send secrets.
+  - If a test request command is named: call it with no args and do not test in the run directory; returns exit status and short excerpt.
   - If none is named: run Task tests only in your run directory.
 - `developer.commands` records started commands and exits for PM (from event stream, never reply; max 64 x 256 chars; no output).
 - Without command tool: run no tests; the workflow/PM runs exact-head tests before review ([validate before review](../ai-team-delivery/pm-continuation.md#validate-a-developer-result-before-review-owner-2026-11-02)).
