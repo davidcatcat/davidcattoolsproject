@@ -278,6 +278,39 @@ holds the old workflow file and no `push` run can come for it; for any other
 unknown result, check the AI account's `gh` sign-in and access to the
 repository, then try the advance again.
 
+## When a check does not count: `check_causes`
+
+When a check does not count, the answer of `llmtool task advance <task-id>`
+refuses with `REQUIRED_CHECK_UNKNOWN` and, since pull request 5066, carries a
+field `check_causes`: a list with the configured name of each check that did
+not count and a fixed cause code, or `null` for a cause outside the fixed
+lists (`task_advance.py` `_with_check_causes`; the plan answer shows the same
+field). A stored check record that cannot be read gives one entry without a
+`check` name, with `STORED_CHECK_RECORD_UNREADABLE`
+(`project_merge_decision.py`); the merge step keeps
+`PROJECT_MERGE_RECORD_INVALID` for such a record and has no `check_causes`
+field. A workflow run that no `push` event started
+(`GITHUB_RUN_BINDING_EVENT_NOT_PUSH`) also gives a `message` in the answer.
+
+Read `check_causes` first, then use this table for the cause code of each
+entry. Codes in one row are handled the same way.
+
+| Cause code | What it means | What to do |
+|---|---|---|
+| `GITHUB_RUN_BINDING_EVENT_NOT_PUSH` | The workflow run behind the check was started by an event other than `push` (for example `pull_request`), so it does not prove that the workflow tested the exact head commit (`github_run_binding.py` `run_binding`). | Change the workflow trigger on the target branch to `push` (covering Task branches) and start a new Task from there, as [What to look up on GitHub first](#what-to-look-up-on-github-first) says. The old Task's commit still holds the old workflow file, so no `push` run can come for it. |
+| `GITHUB_RUN_BINDING_CHECK_HEAD_MISMATCH`, `GITHUB_RUN_BINDING_RUN_HEAD_MISMATCH` | The check run, or the workflow run behind it, names a commit other than the exact published head. | Let the workflow run on a `push` at the exact published head, then run `llmtool task advance <task-id>` again; if the published head cannot get such a run, publish a new head through the Task flow and advance again. |
+| `GITHUB_RUN_BINDING_WORKFLOW_MISMATCH` | The workflow run names a workflow file path other than the configured `ci_trust.workflows[].path`. | Make the workflow file path in the repository match the configured path (and the `github_check` name match the check) on the target branch, then start a new Task from there. `ci_trust` cannot be changed by `project update`; if the registration named the wrong path, register a new project under a new key with the right `ci_trust`. |
+| `GITHUB_RUN_BINDING_REPOSITORY_MISMATCH`, `GITHUB_RUN_BINDING_HEAD_REPOSITORY_MISMATCH` | The workflow run's repository, or its head repository, is not the registered repository (for example the check comes from a fork). | Confirm that the workflow runs in the registered repository itself, not a fork; if the project registration named the wrong repository, register the correct project under a new key and start a new Task there. |
+| `GITHUB_RUN_BINDING_APP_MISMATCH` | The check run comes from a GitHub app other than the trusted `github_actions_app_id`. | Confirm that the check is a GitHub Actions check and that `ci_trust.github_actions_app_id` is `15368`; if the registration has the wrong app id, register a new project under a new key with the right `ci_trust`. |
+| `GITHUB_RUN_BINDING_NO_RUN` | The workflow-runs listing for the check run's check suite holds no workflow run (`github_run_binding.py` `run_binding`). | Confirm that the check comes from an Actions workflow run on `push` at the exact head and still appears under that run's check suite on GitHub; run the workflow again and then run `llmtool task advance <task-id>` again. If the check comes from another source, configure a check that a trusted workflow covers. |
+| `GITHUB_RUN_BINDING_INCOMPLETE`, `GITHUB_RUN_BINDING_AMBIGUOUS`, `GITHUB_RUN_BINDING_SUITE_MISMATCH`, `GITHUB_RUN_BINDING_INVALID` | GitHub's answer for the check run or workflow run was incomplete, held more than one workflow run, named another check suite, or was malformed. | Inspect the check run and workflow run on GitHub, then run `llmtool task advance <task-id>` again. Keep the code and report it if it repeats. |
+| `GITHUB_CHECK_READER_PERMISSION_DENIED` | GitHub refused the read for lack of permission or authentication (`github_check_reader.py` `read_check_result`). | Check the AI account's `gh` sign-in in `<home>/.config/gh-ai` and its access to the repository as described in the install guide, then run `llmtool task advance <task-id>` again. |
+| `GITHUB_CHECK_READER_RATE_LIMITED` | GitHub answered the read with a rate-limit refusal. | Wait until GitHub allows reads again, then run `llmtool task advance <task-id>` again; if it repeats, check the AI account's `gh` sign-in and access. |
+| `GITHUB_CHECK_READER_READ_FAILED` | A GitHub read failed with no usable answer, for example a network or `gh` failure, an HTTP error, or an unavailable `gh` sign-in. | Check the AI account's `gh` sign-in, the `gh` program, the network, and access to the repository as described in the install guide, then run `llmtool task advance <task-id>` again; keep the code and report it if it repeats. |
+| `GITHUB_CHECK_READER_INVALID`, `GITHUB_CHECK_READER_NOT_OBJECT`, `GITHUB_CHECK_READER_TOO_LARGE`, `GITHUB_CHECK_READER_INCOMPLETE` | GitHub's check-runs or workflow-runs answer was malformed, not a JSON object, larger than the size bound, or could not be read completely. | Check the configured repository, head, check name, app id and workflow path, and GitHub's availability; then run `llmtool task advance <task-id>` again. Keep the code and report it if it repeats. |
+| `STORED_CHECK_RECORD_UNREADABLE` | A stored local or remote check record could not be read (`project_merge_decision.py` `_record_cause`); the entry has no `check` name. In the review-start check judgment this gives `REQUIRED_CHECK_UNKNOWN` with this entry; at the merge step the same record gives `PROJECT_MERGE_RECORD_INVALID` without `check_causes`. | Run `llmtool task advance <task-id>` again to run and record the current checks; do not edit check records by hand. |
+| `null` (no fixed code) | The unknown GitHub check's read answer gave a cause outside the fixed lists of `github_check_reader.py` and `github_run_binding.py`, so `cause` is `null`. | Check the AI account's `gh` sign-in and repository access, and the configured workflow and check name as described above, then run `llmtool task advance <task-id>` again; keep the code and report it if it repeats. |
+
 ## What cannot be changed later with `project update`
 
 `llmtool project update` can change only `checks`, `data_class` and
