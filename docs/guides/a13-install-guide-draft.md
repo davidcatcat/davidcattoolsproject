@@ -3,68 +3,57 @@
 **Status: DRAFT. Not published. Nothing in this note is released.**
 For the fixed refusal codes a user meets while setting up and using an own project, see [Project refusal codes](./a13-project-refusals.md).
 
-This is a first draft only. It describes the version 1 pieces that are on main
-(the npm package files under `tools/llmtool/npm`, setup with its plan, apply,
-and guided form, and the fresh source check that admits a verified installed
-tree) together with the proposed behaviour from the design notes below. No npm
-package has been published; clean-machine testing of a locally packed artifact
-has run on Linux arm64 with Python 3.9, while macOS is not yet verified
-([A13.4 setup status](../design/a13-4-setup-status.md)). The read design notes
-do not establish that every command in this guide exists yet. The npm package
+This is a draft guide. No npm package has been published yet. The npm package
 name is shown only as `<PACKAGE_NAME>`; the real name is an Owner release
 decision. `llmtool` below is the CLI command name declared by
-`tools/llmtool/npm/package.json`, not the npm package name.
+`tools/llmtool/npm/package.json`, not the npm package name. Where a value is
+not settled yet, this guide says `UNKNOWN` instead of guessing.
 
-Sources read for this draft:
-
-| Source | Used for |
-|---|---|
-| [A13 npm launcher design](../design/a13-npm-launcher-design.md) | Python discovery, launcher responsibilities, install record, pack layout, non-claims |
-| [A13.1 registration and trust design](../design/a13-1-registration-trust-design.md) | Project registration, confirmation, trust and policy, refusal names in that design |
-| [A13.0 test execution modes](../design/a13-test-execution-modes.md) | `NOT_TESTED`, validation checks, merge gates |
-| [llmtool ROADMAP](../../tools/llmtool/ROADMAP.md) | A13.4 doctor diagnostics, platform target, publication boundary |
-
-The design notes are proposed. Statements below cite the design section that
-supports them; where the read set does not settle a value, this guide says
-UNKNOWN instead of guessing.
+With a locally packed package, recorded runs cover Linux ARM64 (with Python
+3.9: install, setup, `doctor`, `llmtool roles`, and `llmtool uninstall-report`)
+and macOS on Intel (run R1 on macOS 15.8 on Intel in a clean separate account on
+a public practice repository with Claude as Developer without a command tool
+and formal review set to not required,
+[issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985),
+and run R2 on macOS on Intel with OpenCode and Claude as Developer, Codex and
+Claude as formal Reviewer, a private repository, a GitHub check, two projects
+at once, and project removal). No real run has shown installation from the
+public npm registry, updating, an interrupted update, going back to an earlier
+version, uninstalling with npm, tests on a remote host, AGY or Codex or the
+home LLM as Developer, AGY as Reviewer, a remote Developer host (not part of
+version 1), macOS on ARM, or Linux `x86_64`. Native Windows is not supported
+in version 1.
 
 ## What version 1 does not include
 
-- **No native Windows support.** Native Windows remains deferred
-  (ROADMAP, A13.4 milestone row; npm launcher design §3 lists a Windows
-  `py -3` question as open, not as shipped support).
+- **No native Windows support.** Native Windows is not supported in version 1.
 - **No bundled Python runtime.** There is no embedded interpreter, vendored
-  Python distribution, or runtime download during install or first run
-  (npm launcher design §1, §3, §7).
+  Python distribution, or runtime download during install or first run.
 - **No installer.** npm's own package install is the only install step. There
   is no separate setup program, runtime provisioning step, or generated Python
   environment; the launcher does not create state, policy, route files, or
-  shell configuration (npm launcher design §1, §2, §3, §7).
+  shell configuration.
 - **No public publication implied.** Publishing, dist-tags, package-name
   availability, provenance, and release approval need separate Owner
-  authorization and verification (npm launcher design §7; ROADMAP, A13.4
-  milestone row).
+  authorization and verification.
 - **No external-write authority from registration.** Registration, a trust
   file, or a policy value never authorizes a real write to an external
-  repository or to GitHub; that needs separate Owner authorization
-  (A13.1 design §1).
+  repository or to GitHub; that needs separate Owner authorization.
 
 ## Before you start
 
-Planned design targets are macOS (Intel and ARM) and Linux x86_64 and ARM64;
-Windows is deferred (ROADMAP, A13.4 milestone row). Clean-machine evidence for
-a locally packed artifact so far covers Linux arm64 with Python 3.9 only; macOS
-is not verified ([A13.4 setup status](../design/a13-4-setup-status.md)), and
-macOS filesystem and ACL behaviour is unverified (A13.1 design O12).
+Target systems are macOS (Intel and ARM) and Linux (`x86_64` and ARM64);
+native Windows is not supported in version 1. Recorded runs with a locally
+packed package cover Linux ARM64 with Python 3.9 and macOS on Intel (run R1,
+[issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985),
+and run R2). macOS on ARM and Linux `x86_64` are not yet verified.
 
 You need:
 
 - Python 3.9 or newer, available to the launcher (`python3` or `python` on
   `PATH`, or `LLMTOOL_PYTHON` set to an absolute path; `tools/llmtool/npm/bin/llmtool.js`).
-- npm, because npm install is the only install step (npm launcher design §1,
-  §3, §5).
-- A GitHub identity and repository you are authorized to register
-  (A13.1 design §3.2, §4.2).
+- npm, because npm install is the only install step.
+- A GitHub identity and repository you are authorized to register.
 
 ## Step 1: Confirm Python 3.9 or newer
 
@@ -92,8 +81,7 @@ not from `python3 --version` itself.
 ## Step 2: Install the npm package
 
 Install for one user into a folder in your own home directory, with no
-administrator rights, and add its `bin` folder to `PATH`
-([A13.4 clean-machine check](./a13-4-clean-machine-check.md)):
+administrator rights, and add its `bin` folder to `PATH`:
 
 ```sh
 npm install --global --prefix <home>/<prefix> '<PACKAGE_NAME>'
@@ -103,8 +91,8 @@ export PATH="<home>/<prefix>/bin:$PATH"
 **Before you run this:** replace `<PACKAGE_NAME>` with the published package
 name, and `<home>/<prefix>` with a directory inside your home directory.
 `<PACKAGE_NAME>` is UNKNOWN until an Owner release decision and no package has
-been published yet, so the command cannot be used literally as written now
-(npm launcher design §7; ROADMAP, A13.4 milestone row). Once installed with
+been published yet, so the command cannot be used literally as written now.
+Once installed with
 `<home>/<prefix>/bin` on `PATH`, `tools/llmtool/npm/package.json` provides the
 `llmtool` command (`"bin": { "llmtool": "bin/llmtool.js" }`). Pure-Python
 PyYAML is vendored inside the package (`python/_vendor`, added to `sys.path` by
@@ -751,8 +739,8 @@ Before registering a project in Step 6, configure your two GitHub logins in
 `owner-anchors.json` and sign in the AI account in its own `gh` configuration
 folder.
 
-**Write `owner-anchors.json` by hand:** `setup` does not write this file
-(`a13-4-github-identity.md`). Create `<home>/.config/llmtool/owner-anchors.json`
+**Write `owner-anchors.json` by hand:** `setup` does not write this file.
+Create `<home>/.config/llmtool/owner-anchors.json`
 yourself with two required fields:
 
 - `schema_version` — integer `1`.
@@ -789,7 +777,7 @@ the machine stays as it is (`github_identity.py`):
 GH_CONFIG_DIR="$HOME/.config/gh-ai" gh auth login
 ```
 
-You run this sign-in alone; `llmtool` never asks for it (`a13-4-github-identity.md`).
+You run this sign-in alone; `llmtool` never asks for it.
 During project registration, `llmtool` checks the signed-in login of
 `<home>/.config/gh-ai` against the `ai` login in `owner-anchors.json`
 (`ai_github_exec.py` `verified_ai_env`, `project_observers.py`), so
@@ -877,8 +865,7 @@ GH_CONFIG_DIR="$HOME/.config/gh-ai" gh auth logout
 ```
 
 This removes the sign-in from `<home>/.config/gh-ai` only and takes nothing
-back at GitHub. Whether a user with one GitHub account is supported is open
-(`a13-4-github-identity.md`).
+back at GitHub. Whether a user with one GitHub account is supported is open.
 
 ## Step 6: Register a project
 
@@ -1140,7 +1127,7 @@ Nothing is deleted by these actions: earlier backup sets and per-user files outs
 
 ## Updating and going back to an earlier version
 
-There is no update or rollback command of `llmtool` itself. An update or a return to an earlier version uses npm and the lifecycle commands (`a13-6-gap-on-main-2793.md`, section 2; `a13-6-npm-lifecycle-effects.md`).
+There is no update or rollback command of `llmtool` itself. An update or a return to an earlier version uses npm and the lifecycle commands.
 
 **To update:**
 
@@ -1168,7 +1155,7 @@ There is no update or rollback command of `llmtool` itself. An update or a retur
 
 **After an interrupted install:** the commands that write user files refuse with an `LLMTOOL_ARTIFACT_*` code until the package is installed again completely, while the reading commands still answer. Reinstall the complete package with npm, then check the state with `llmtool doctor` and `llmtool lifecycle inventory`. npm's own partial-tree state after an interruption is UNKNOWN.
 
-**Not shown yet:** none of these steps has been shown on a clean machine yet, and no non-placeholder package exists to test an interrupted npm upgrade end to end (`a13-6-gap-on-main-2793.md`, section 2).
+**Not shown yet:** none of these steps has been shown on a clean machine yet, and no non-placeholder package exists to test an interrupted npm upgrade end to end.
 
 ## Uninstalling
 
@@ -1192,8 +1179,7 @@ uninstall addendum of pull request 4577.
 ## First run when no checks are configured (NOT_TESTED)
 
 This is an outcome, not a separate numbered command step. A project may be
-configured with an empty `checks` list (`"checks": []`; A13.1 design §4.2,
-§4.3).
+configured with an empty `checks` list (`"checks": []`).
 
 **What `llmtool task advance` does:** when a project has no configured checks,
 `llmtool task advance` publishes the pull request without running a check, and
@@ -1201,10 +1187,9 @@ no check record is written. Where the machine requires a formal review, the
 review is asked for first, and the refusal follows its `PASS`.
 
 **Why it does not merge:** automatic merge is refused with
-`NOT_TESTED_AUTO_MERGE_FORBIDDEN` (A13.0 test-execution-modes note, "No-test
-path"; A13.1 design §4.3), and the answer says that the project has no checks
-and that you can merge the pull request on GitHub. No check does not mean that
-the change passed.
+`NOT_TESTED_AUTO_MERGE_FORBIDDEN`, and the answer says that the project has no
+checks and that you can merge the pull request on GitHub. No check does not
+mean that the change passed.
 
 **Two ways forward:**
 
@@ -1267,9 +1252,10 @@ These are the four fixed refusal names printed by
 
 ## UNKNOWN and open items
 
-- `<PACKAGE_NAME>`: the npm package name is an Owner release decision
-  (npm launcher design §7; ROADMAP, A13.4 milestone row).
-- Clean-machine verification on macOS (Intel and ARM): not yet verified
-  ([A13.4 setup status](../design/a13-4-setup-status.md)).
+- `<PACKAGE_NAME>`: the npm package name is an Owner release decision.
+- Clean-machine verification on macOS on ARM and Linux `x86_64`: not yet
+  verified (macOS on Intel has recorded runs R1,
+  [issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985),
+  and R2).
 - Native Windows support, bundled Python, and an installer: not supported in
-  version 1 (npm launcher design §1, §3, §7; ROADMAP, A13.4 milestone row).
+  version 1.
