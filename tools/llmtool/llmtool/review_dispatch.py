@@ -423,10 +423,47 @@ def _security_candidate(task, families, key):
             same_family_verdict.security_allowed(task, families, key))
 
 
-def _first_usable_reviewer(task, families, store, *, keys, same_family, formal=False):
+def _project_choice_config(task):
+    """#2793: the selected project's setting for implicit Reviewer choice, or None.
+
+    A Task of llmtool's own repository (no project_id) reads no project settings.
+    """
+    if type(task) is not dict:
+        return None
+    project = task.get('project_id')
+    if type(project) is not str or not project:
+        return None
+    try:
+        return trust.load_trust()
+    except Exception:
+        return None
+
+
+def _project_choice_allows(project_config, reviewer_key):
+    """#2793: the same project provider decision used by _refuse_unless_project_allows."""
+    if project_config is None:
+        return True
+    from .project_provider_allowance import config_provider_allowance
+    return config_provider_allowance(project_config, reviewer_key).allowed is True
+
+
+def _refuse_project_choice(project_config):
+    """#2793: refuse with the project decision's code when no chosen Reviewer is allowed."""
+    from .project_provider_allowance import config_provider_allowance
+    decision = config_provider_allowance(project_config, None)
+    _refuse(decision.code or 'PROJECT_PROVIDER_NOT_ALLOWED')
+
+
+def _first_usable_reviewer(task, families, store, *, keys, same_family, formal=False,
+                           project_config=None):
     """The first eligible, authorized Reviewer without a quota hold."""
     candidate = _formal_candidate if formal else _security_candidate
     candidates = [key for key in keys if candidate(task, families, key)]
+    if project_config is not None:
+        candidates = [key for key in candidates
+                      if _project_choice_allows(project_config, key)]
+        if not candidates:
+            _refuse_project_choice(project_config)
     if not candidates:
         _refuse(same_family)
     quota_blocked = False
@@ -453,6 +490,7 @@ def _select_reviewer(task, requested=None, *, store=None, kind='formal'):
         task if type(task) is dict else None, store)
     if families is None:
         _refuse('REVIEWER_FAMILY_UNSUPPORTED')
+    project_config = _project_choice_config(task) if requested is None else None
     if kind == review_classify.KIND_SECURITY:
         # Owner 2026-12-10: a security review is tied to no AI; the user chooses
         # who does it. An explicit request is never replaced by another Reviewer.
@@ -462,14 +500,18 @@ def _select_reviewer(task, requested=None, *, store=None, kind='formal'):
         return _first_usable_reviewer(
             task, families, store, same_family='SECURITY_REVIEWER_SAME_FAMILY',
             keys=((requested,) if requested is not None else
-                  reviewer_setting.reviewers('security') or _SECURITY_REVIEWERS))
+                  reviewer_setting.reviewers('security') or _SECURITY_REVIEWERS),
+            project_config=project_config)
     if requested is None:
         chosen = reviewer_setting.reviewers('formal')
         if chosen is not None:
             return _first_usable_reviewer(task, families, store, keys=chosen, formal=True,
-                                          same_family='REVIEWER_SAME_FAMILY')
+                                          same_family='REVIEWER_SAME_FAMILY',
+                                          project_config=project_config)
         order = _formal_reviewer_order()
         mapped = _mapped_reviewer(task, families, store=store)
+        if mapped is not None and not _project_choice_allows(project_config, mapped):
+            mapped = None
         if mapped == 'codex-reviewer':
             return mapped
         if mapped is not None:
@@ -479,7 +521,8 @@ def _select_reviewer(task, requested=None, *, store=None, kind='formal'):
                     (order is None or 'codex-reviewer' in order) and
                     _policy(task, 'codex-reviewer').allowed and
                     not (store is not None and
-                         worker_availability.fresh_quota_fail(store, 'codex-reviewer'))):
+                         worker_availability.fresh_quota_fail(store, 'codex-reviewer')) and
+                    _project_choice_allows(project_config, 'codex-reviewer')):
                 return 'codex-reviewer'
             return mapped
         # #289, #1019, #3572: when formal_reviewer_order is absent, default to
@@ -498,6 +541,11 @@ def _select_reviewer(task, requested=None, *, store=None, kind='formal'):
         if 'codex-reviewer' in candidates:
             candidates = ['codex-reviewer'] + [
                 key for key in candidates if key != 'codex-reviewer']
+        if project_config is not None:
+            candidates = [key for key in candidates
+                          if _project_choice_allows(project_config, key)]
+            if not candidates:
+                _refuse_project_choice(project_config)
         quota_blocked = False
         for key in candidates:
             if not _policy(task, key).allowed:
