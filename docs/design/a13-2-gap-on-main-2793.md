@@ -9,17 +9,16 @@ File names without a folder are in `tools/llmtool/llmtool/`. **UNKNOWN** means
 the deciding code was not in the read paths for this Task. This page changes
 no code, no setting, and no other page, and decides nothing for the Owner.
 
-**In short.** Local checks for a registered project are now wired end-to-end
-from `task_advance.py` through `project_check_step.py`,
-`project_local_checks_run.py`, `project_check_store.py`,
-`project_merge_decision.py`, `project_merge_gate.py`, and
-`merge_gate_decision.py`. `check_evidence_assembly.py` joins the `local`,
-`github`, and `NOT_TESTED` builders. Three gaps remain in what row A13.2 or its
-exit evidence asks for: `task_advance.py` stops a `NOT_TESTED` project at
-publish instead of letting it reach the merge gate's `NOT_TESTED` automatic-merge
-refusal; `project_merge_decision.py` refuses GitHub reads (`_refuse_read`), so
-project `github` checks cannot pass at merge; and no `remote` runner or glue
-exists yet.
+**In short.** The tables in sections 1 to 3 below record the state of `main`
+at `f4c603cb0886282e158a8de89d1de2255871777a`, not the current state on `main`.
+All three gaps named at that commit (`NOT_TESTED` stopping at publish,
+`github` checks refused at merge, and missing `remote` runner and glue) have
+since been closed on `main`: `local` checks and `NOT_TESTED` are shown in
+real run R1, `github` checks at merge are shown alongside a `local` check in
+real run R2, and `remote` checks are on `main` shown by automatic tests
+waiting for run R3. See
+[State after run R2, 2026-12-24](#state-after-run-r2-2026-12-24) for the
+present state of each item and rejection.
 
 ## 1. Missing glue and open questions from a13-2-check-flow.md
 
@@ -222,6 +221,37 @@ Where it differs from the text above and from question 1 below, this section app
    planned to make one.
 6. One piece is open: a review that the user starts by hand does not
    yet read the record of the remote checks.
+
+Where it differs from the text above, this section applies.
+
+## State after run R2, 2026-12-24
+
+Real run R1 is recorded in
+[issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985)
+and real run R2 is recorded in
+[issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649).
+`remote` checks are on `main` and wait for run R3; no real run has shown them.
+
+### Missing glue (7 items), state on main
+
+| # | Item | What main does now | Shown by |
+| --- | --- | --- | --- |
+| 1 | Configuration-to-decision loader / adapter | `task_advance.py` (`_load_project`, `_declared_checks`) loads the project trust document and calls `project_checks.py` (`validate_project_checks`). `project_merge_gate.py` (`_configured_checks`, called by `decide_project_merge`) converts all `ProjectCheck` entries (`local`, `github`, `remote`) to `ConfiguredCheck`, using `github_check_plan.py` (`plan_github_checks`) for `github` checks. | Run R1 (`NOT_TESTED` and `local`), Run R2 (`local` and `github`); `remote` by automatic tests only (waits for R3) |
+| 2 | Live `gh` fetch and `ci_trust` app-id resolution for `github` checks | `project_merge_decision.py` (`decide_project_task_merge`, `decide_project_github_only_checks`) builds `read` via `_github_read` (`_signed_in_gh` and `github_check_fetch.github_check_read`) instead of `_refuse_read` whenever `github` checks are declared. `project_merge_gate.py` (`_decide`) calls `github_check_plan.py` (`plan_github_checks`) and `github_check_reader.py` (`read_check_result`). | Run R2 (exact-head `github` check via a `push` run alongside a `local` check); GitHub-only projects by automatic tests only |
+| 3 | `local` runner-to-merge-gate glue | `task_advance.py` (`_publish_task`, `_require_project_checks`) calls `project_check_step.py` (`publish_checks` -> `run_project_local_check`, `run_project_local_checks`) and stores outcomes in `project_check_store.py`. `task_advance.py` (`_advance_project_merge`) calls `project_merge_decision.py` (`decide_project_task_merge`), reaching `local_check_gate.py` (`build_required_check_evidence`) via `project_merge_gate.py` and `check_evidence_assembly.py` (`assemble_check_evidence`, `_local_evidence`). | Run R1 (failed and passed `local` checks) and Run R2 (`local` check) |
+| 4 | `remote` runner and glue | `remote_check_runner.py` (`run_remote_check` with `remote_run_dir.py` `prepare` / `remove`) runs each declared `remote` check on the user's SSH host. `project_remote_checks.py` (`run_project_remote_checks`) runs them in order and saves results in `project_check_store.py`. `task_advance.py` (`_advance_project_merge`) runs them in the merge step; `project_merge_decision.py` (`decide_project_task_merge`) loads the remote record and reaches `remote_check_gate.py` (`build_required_check_evidence`) via `project_merge_gate.py` and `check_evidence_assembly.py` (`_remote_evidence`). | Automatic tests only (stand-in SSH host and runner; waits for R3) |
+| 5 | Evidence-binding wiring | `evidence_binding.py` (`evidence_binding_status`) is called by `local_check_gate.py` (`build_required_check_evidence`), `github_check_gate.py` (`build_required_check_evidence`), and `remote_check_gate.py` (`build_required_check_evidence`). `check_evidence_assembly.py` (`_assemble` via `assemble_check_evidence`) joins `_local_evidence`, `_github_evidence`, and `_remote_evidence` for `project_merge_gate.py` (`_decide`). | Run R1 (`local`), Run R2 (`local` and `github`); `remote` by automatic tests only (waits for R3) |
+| 6 | `NOT_TESTED` wiring | `task_advance.py` (`_require_project_checks`) lets a `checks: []` project publish its PR with no check record. `project_merge_decision.py` (`decide_project_task_merge`) passes `NO_CHECKS_SCOPE`, `NO_CHECKS_REASON`, and `MERGE_KIND_AUTOMATIC` to `project_merge_gate.py` (`decide_project_merge`), reaching `check_evidence_assembly.py` (`_assemble` -> `build_not_tested_status`) and `merge_gate_decision.py` (`decide_merge_gate` / `_automatic_without_review`), which refuses `NOT_TESTED_AUTO_MERGE_FORBIDDEN`. `project_publish.py` (`read_merged_pull_request`, `require_found_merge`) detects a subsequent manual merge on GitHub. | Run R1 (PR publish, `NOT_TESTED_AUTO_MERGE_FORBIDDEN`, and manual merge detection; formal-review-first path by automatic tests only) |
+| 7 | Merge-caller wiring | `task_advance.py` (`_advance_step`, `_advance_project_merge`) runs `remote` checks if declared, calls `project_merge_decision.py` (`decide_project_task_merge`), which calls `project_merge_gate.py` (`decide_project_merge`) -> `merge_gate_decision.py` (`decide_merge_gate` or `_automatic_without_review`), and on `allowed=True` calls `project_publish.py` (`merge_project_pull_request`). | Run R1 (`local`, formal review off) and Run R2 (`local` and `local` + `github`, formal review on); `remote` by automatic tests only (waits for R3) |
+
+### The four named rejections, state on main
+
+| Rejection | What main does now | Shown by |
+| --- | --- | --- |
+| Unauthorized target | `task_advance.py` (`_project_mode`, `_d6_snapshot`, `_publish_task`, `advance`) and `project_publish.py` (`merge_project_pull_request`, `ProjectTarget`) refuse unregistered or mismatched projects (`PROJECT_MODE_MISMATCH` / `PROJECT_CONTEXT_MISMATCH`), missing permissions (`PROJECT_PERMISSION_DENIED`), unsupported target branches (`TARGET_BRANCH_MISMATCH`), and disallowed origins. | Run R2 (`PROJECT_CONTEXT_MISMATCH` on `task advance --plan`); other unauthorized-target refusals by automatic tests only |
+| Failed or missing required evidence | `project_check_step.py` (`publish_checks`) saves `DECISION_FAILED` / `DECISION_NOT_FINISHED` and `task_advance.py` (`_require_project_checks`) stops with `PROJECT_CHECK_FAILED` / `PROJECT_CHECK_NOT_FINISHED`. `project_remote_checks.py` (`run_project_remote_checks`) and `remote_check_runner.py` (`run_remote_check`) stop the merge step on failure, timeout, or refusal. `project_merge_decision.py` (`decide_project_task_merge`, `decide_project_github_only_checks`) refuses `PROJECT_MERGE_RECORD_INVALID` or reads `github` checks via `_github_read`, reaching `merge_gate_decision.py` (`decide_merge_gate`) to refuse `REQUIRED_CHECK_FAILED` / `REQUIRED_CHECK_MISSING` / `REQUIRED_CHECK_PENDING` / `REQUIRED_CHECK_UNKNOWN` or `FORMAL_PASS_MISSING`. | Run R1 (`PROJECT_CHECK_FAILED` before push for a failed `local` check); `github` and `remote` failure/missing refusals and merge-time missing-review refusals by automatic tests only |
+| Cross-project evidence | `task_advance.py` (`_project_mode`, `_project_registration_refusal`) refuses mismatched project context (`PROJECT_MODE_MISMATCH` / `PROJECT_CONTEXT_MISMATCH`); `project_check_store.py` (`_parse_record`) refuses `PROJECT_CHECK_MISMATCHED`; `evidence_binding.py` (`evidence_binding_status`) refuses `EVIDENCE_PROJECT_MISMATCH`; `merge_gate_decision.py` (`_check_single_required_check`) refuses `REQUIRED_CHECK_MISMATCHED`; `project_publish.py` (`merge_project_pull_request`) refuses `MERGE_PULL_REQUEST_REFUSED`. | Run R2 (`PROJECT_CONTEXT_MISMATCH` on `task advance --plan`); store-level and gate-level cross-project evidence refusals by automatic tests only |
+| `NOT_TESTED` automatic merge | `task_advance.py` (`_require_project_checks`) allows a `checks: []` project to publish its PR, and `project_merge_decision.py` (`decide_project_task_merge`) reaches `project_merge_gate.py` (`decide_project_merge`) -> `check_evidence_assembly.py` (`_assemble`) -> `merge_gate_decision.py` (`decide_merge_gate` / `_automatic_without_review`), refusing automatic merge with `NOT_TESTED_AUTO_MERGE_FORBIDDEN` (after formal review PASS if required). | Run R1 (`NOT_TESTED_AUTO_MERGE_FORBIDDEN` with formal review off; formal-review-first path by automatic tests only) |
 
 Where it differs from the text above, this section applies.
 
