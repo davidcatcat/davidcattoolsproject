@@ -2,7 +2,8 @@
 once per under-lock recheck when the shared list does not hold its root Task.
 
 Real TaskStore in a temporary directory, with a project selected, so
-``TaskStore.task_ids()`` reads every Task record to filter by project.
+``TaskStore.task_ids()`` reads Task records to filter by project: each record
+once per store object while its file is unchanged (#5086).
 Nothing is timed.
 
 Synthetic data only; no password-, API-key-, token- or other
@@ -199,8 +200,9 @@ class GwSessionSweepOneListingTests(unittest.TestCase):
 
         # 1 shared listing + 2 under-lock rechecks for the 2 unlisted ORPHAN_EXPIRED homes.
         self.assertEqual(list_calls, 3)
-        # 3 listings * 5 tasks = 15, plus get() reads: 1 per OPEN, 2 per ENDED.
-        self.assertEqual(sum(raw_reads.values()), 15 + 2 + 4)
+        # The first listing reads the 5 tasks and the other 2 read no unchanged
+        # record again (#5086), plus get() reads: 1 per OPEN, 2 per ENDED.
+        self.assertEqual(sum(raw_reads.values()), 5 + 2 + 4)
 
     def test_classify_and_sweep_decisions_match_main(self):
         open_tid = self._create_task(ended=False)

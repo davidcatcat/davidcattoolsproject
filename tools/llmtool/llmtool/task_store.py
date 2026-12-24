@@ -6135,6 +6135,9 @@ class TaskStore:
         self._validated_reads = set()
         # #4380 piece 4b: None until the first read that needs the setting.
         self._validated_read_cache_state = None
+        # #5086: (selection, {task_id: (file key, listed)}) of the last
+        # task_ids() in a command. Per instance, never persisted.
+        self._listed_records = None
 
     @staticmethod
     def _selected_trust():
@@ -6146,9 +6149,16 @@ class TaskStore:
             _fail(exc.code)
 
     def for_command(self):
+        before = self._project_selection()
         self._project = self._selected_trust()
         self._command = True
+        if self._project_selection() != before:
+            self._listed_records = None
         return self
+
+    def _project_selection(self):
+        """The values _matches_project() decides on, apart from the record."""
+        return self._command, getattr(self._project, 'project_id', None)
 
     def check_command_project(self, task_id):
         """Report mismatches before caller checks translate any read error.
@@ -6665,7 +6675,13 @@ class TaskStore:
         return denial
 
     def task_ids(self):
-        """Scope command scans without hiding unreadable files from their callers."""
+        """Scope command scans without hiding unreadable files from their callers.
+
+        #5086: whether a record is listed is kept in this object for the
+        current project selection, so an unchanged record file is not read
+        again. An answer is kept only when the file key taken before the read
+        equals the one taken after it; an unreadable record is never kept.
+        """
         ids = self._all_task_ids()
         if not self._command or not ids:
             return ids
@@ -6673,18 +6689,45 @@ class TaskStore:
         if directory is None:
             return []
         try:
-            visible = []
+            selection = self._project_selection()
+            kept = self.__dict__.get('_listed_records')
+            known = kept[1] if kept is not None and kept[0] == selection else {}
+            # A new map per listing: a removed Task leaves nothing behind.
+            visible, fresh = [], {}
             for task_id in ids:
-                try:
-                    record, _ = self._read_raw_at(directory, task_id)
-                except LLMToolError:
+                key = self._listing_key_at(directory, task_id)
+                entry = known.get(task_id)
+                if (key is None or entry is None or entry[0] != key or
+                        self._project_selection() != selection):
+                    try:
+                        record, _ = self._read_raw_at(directory, task_id)
+                    except LLMToolError:
+                        visible.append(task_id)
+                        continue
+                    entry = (key, self._matches_project(record))
+                    if (key is not None and
+                            self._listing_key_at(directory, task_id) == key and
+                            self._project_selection() == selection):
+                        fresh[task_id] = entry
+                else:
+                    fresh[task_id] = entry
+                if entry[1]:
                     visible.append(task_id)
-                    continue
-                if self._matches_project(record):
-                    visible.append(task_id)
+            self._listed_records = (selection, fresh)
             return visible
         finally:
             os.close(directory)
+
+    def _listing_key_at(self, directory, task_id):
+        """The file key of one record as task_index.record_key takes it, or None.
+
+        Taken in the opened store directory, the one the record is read from.
+        """
+        try:
+            info = os.stat(self._name(task_id), dir_fd=directory, follow_symlinks=False)
+        except OSError:
+            return None
+        return self._continues_file_identity(info) if stat.S_ISREG(info.st_mode) else None
 
     def _all_task_ids(self):
         """List stored Task IDs (names only; each record is validated on read)."""

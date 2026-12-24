@@ -142,7 +142,9 @@ class OnePassScanTests(unittest.TestCase):
 
     def test_one_scan_of_each_caller_reads_each_record_once(self):
         every_file = self.own + [self.other]
-        before = {self.other: 1, **{task_id: 2 for task_id in self.own}}
+        # setUp listed the store with this object, so the listing reads no
+        # unchanged record again (#5086): only the get() of each own record.
+        before = {task_id: 1 for task_id in self.own}
         after = {task_id: 1 for task_id in every_file}
         for name, call in self._callers().items():
             with self.subTest(caller=name):
