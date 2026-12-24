@@ -63,6 +63,7 @@ from . import repair_policy
 from . import formal_review_setting
 from .developer_output_normalize import _HUNK
 from . import card_source
+from . import claude_signin_start
 from . import own_repository_cards
 from .own_repository_trust import load_own_repository_trust
 from . import packaged_session_bind
@@ -290,6 +291,13 @@ def _quota_gate(store, provider, **gate_args):
     return refusal, _quota_basis(provider, read.view)
 
 
+# #2793: the way out of an auth hold, added to both messages that name it.
+_AUTH_HOLD_NEXT_STEP = (
+    '; next: sign in to Claude again, write a new recovery comment on an Issue of the '
+    'repository, then run llmtool worker-quota-recovered claude-developer --owner-relay '
+    '<comment link>; all steps: llmtool guide ai-program-sign-in')
+
+
 def _quota_gate_message(store, worker, code):
     """The refusal text of a dispatch quota gate; a Claude auth hold names its own code.
 
@@ -303,7 +311,7 @@ def _quota_gate_message(store, worker, code):
             if start_failure.is_auth_hold(entry):
                 return (f'{start_failure.AUTH_HOLD_REFUSAL_CODE}: {worker} is held after '
                         'an authentication refusal until a worker quota recovery is '
-                        'recorded; no Task or D6 write was made')
+                        'recorded; no Task or D6 write was made' + _AUTH_HOLD_NEXT_STEP)
         except Exception:
             pass
     return (f'{code}: a fresh quota observation for {worker} is FAIL; '
@@ -11974,10 +11982,20 @@ def _claude_mac_write_boundary(route_config, root, write_paths, *, common_dir=No
     return boundary_impl
 
 
+def _claude_signin_failed():
+    """The refusal of a run whose small start ended with an authentication error."""
+    code = claude_signin_start.SIGNIN_FAILED_CODE
+    return _prelaunch_error(
+        f'{code}: Claude answered with an authentication error before the Developer run; '
+        'no Task or worktree write was made and claude-developer is not held; next: sign '
+        'in to Claude again for the account folder of the role claude-developer, then '
+        'give the same command again; steps: llmtool guide ai-program-sign-in', code)
+
+
 def run_task_claude_delegate(args, *, store, route_runner=None,
                              expected_failed_developer=None, d6_unchanged=None,
                              route_setting_path=None, remote_dir_transport=None,
-                             remote_process_transport=None):
+                             remote_process_transport=None, signin_start=None):
     """Run Claude CLI in its Owner-assigned, registered D6 worktree.
 
     #2188 design section 3: with ``expected_failed_developer`` D (only from
@@ -12037,7 +12055,20 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     _recover_direct_child_dispatch with expected_agent ``claude-developer``,
     as the AGY delegate does. Every other Claude DISPATCHING record keeps the
     ambiguity refusal, except the #4378 PREPARED retry.
+
+    #2793: a run on the Mac first starts Claude once outside the write boundary
+    (claude_signin_start), so that Claude can renew its own sign-in. An
+    authentication error there refuses with CLAUDE_ACCOUNT_SIGNIN_FAILED before
+    any Task write; every other result changes nothing. A run on a named host
+    has no such start. A run that goes to the Mac only because every named host
+    was full has it then; the Task is already written there, so its result
+    decides nothing and the run is judged as before. ``signin_start(route,
+    model)`` is a stand-in for tests; a caller with its own ``route_runner``
+    and no stand-in starts nothing.
     """
+    if signin_start is None:
+        signin_start = (claude_signin_start.signin_refused if route_runner is None
+                        else lambda _route, _model: False)
     retry = expected_failed_developer is not None
     owner_ref = getattr(args, 'owner_ref', None)
     # #1502 WP-C: Claude Developer is PM-selected (ALLOWED); --owner-ref is optional
@@ -12105,7 +12136,8 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     if auth_hold is not None:
         error = LLMToolError(f'{auth_hold}: claude-developer is held after an '
                              'authentication refusal until a worker quota recovery is '
-                             'recorded; no Task or D6 write was made')
+                             'recorded; no Task or D6 write was made' +
+                             _AUTH_HOLD_NEXT_STEP)
         error.code = auth_hold
         raise error
     read_paths, write_paths = _assignment_paths(args.read_path, args.write_path, route='claude')
@@ -12219,6 +12251,9 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     prompt = instructions + card_prefix + task_json
     if len(prompt.encode('utf-8')) > claude_max_prompt_bytes:
         raise LLMToolError('CLAUDE_SKILL_PROMPT_TOO_LARGE')
+    if (claude_route == CLAUDE_ROUTE_MAC and setting_refusal is None and
+            signin_start(route, model)):
+        raise _claude_signin_failed()
     provider_input_bytes = len(prompt.encode('utf-8'))
     test_policy = _remote_receipt_test_policy(task, read_paths=read_paths)
     developer = {
@@ -12466,6 +12501,8 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                     raise RouteError('BLOCKED_WRITE_ISOLATION') from None
                 route.config['executable'] = executable
                 route_request = dict(route_request, executable=executable)
+                # #2793: only the renewal; the Task is written, so no refusal.
+                signin_start(route, model)
             if local.enabled:
                 route_request[claude_run_commands.REQUEST_KEY] = True
             execute = run_route if route_runner is None else route_runner

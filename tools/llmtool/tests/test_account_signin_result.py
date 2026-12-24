@@ -107,6 +107,47 @@ class ParseOtherErrorTests(unittest.TestCase):
         self.assertFalse(parsed.auth_error)
 
 
+class RealProgramShapeTests(unittest.TestCase):
+    """The real program sends the "success" subtype on an API error too."""
+
+    def _read(self, **fields):
+        return parse_account_signin_result(
+            _success_result(type="result", **fields)
+        )
+
+    def test_error_with_success_subtype_reads_like_every_other_error(self):
+        for status, auth_error in ((401, True), (403, True),
+                                   (429, False), (500, False)):
+            with self.subTest(status=status):
+                self.assertEqual(
+                    self._read(is_error=True, api_error_status=status),
+                    AccountSigninResult(is_error=True, auth_error=auth_error),
+                )
+
+    def test_error_with_success_subtype_and_no_status_is_no_auth_error(self):
+        self.assertEqual(
+            self._read(is_error=True),
+            AccountSigninResult(is_error=True, auth_error=False),
+        )
+
+    def test_error_with_success_subtype_and_wrong_status_is_unreadable(self):
+        for status in (None, "401", 401.0, True):
+            with self.subTest(status=status):
+                self.assertFalse(
+                    self._read(is_error=True, api_error_status=status).readable
+                )
+
+    def test_null_status_reads_as_no_error_only_on_a_good_answer(self):
+        self.assertEqual(
+            self._read(is_error=False, api_error_status=None),
+            AccountSigninResult(is_error=False, auth_error=False),
+        )
+        self.assertFalse(
+            self._read(subtype="api_error", is_error=False,
+                       api_error_status=None).readable
+        )
+
+
 class UnreadableTests(unittest.TestCase):
     def _assert_unreadable(self, raw):
         parsed = parse_account_signin_result(raw)
@@ -171,14 +212,6 @@ class UnreadableTests(unittest.TestCase):
         self._assert_unreadable(
             json.dumps({"is_error": False,
                         "subtype": "error_during_execution"})
-        )
-
-    def test_error_with_success_subtype_is_unreadable(self):
-        # An error result reporting the "success" subtype (a good run)
-        # is a contradictory shape.
-        self._assert_unreadable(
-            json.dumps({"is_error": True, "subtype": "success",
-                        "api_error_status": 401})
         )
 
     def test_duplicate_key_is_unreadable(self):

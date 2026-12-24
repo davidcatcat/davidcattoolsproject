@@ -66,7 +66,9 @@
   ```
 
 - **What `llmtool` shows when nobody is signed in:**
-  When `claude` returns a structured API authentication or authorization error (`401` or `403`), `llmtool` stops the run with `CLAUDE_AUTH_REFUSED` and holds the worker until a recovery is recorded. (A separate standalone probe module defines `CLAUDE_ACCOUNT_SIGNIN_FAILED` and `CLAUDE_ACCOUNT_PROBE_UNKNOWN`, but running that probe is not wired into dispatch in the read files.)
+  When `claude` returns a structured API authentication or authorization error (`401` or `403`), `llmtool` stops the run with `CLAUDE_AUTH_REFUSED` and holds the worker until a recovery is recorded; the steps are under [What to do when a run stops for a missing sign-in](#what-to-do-when-a-run-stops-for-a-missing-sign-in). When the small start described next already ends with such an error, the command refuses with `CLAUDE_ACCOUNT_SIGNIN_FAILED` instead, and nothing is held.
+- **The small start before each run on your own machine:**
+  The Developer run of `claude` may write only the files of the `Task` and a private temporary folder. A part of the sign-in is short-lived; `claude` renews it by itself and has to store it, which it most likely cannot do inside that limit. So `llmtool` first starts the same `claude` once outside the limit (`tools/llmtool/llmtool/claude_signin_start.py` `signin_refused`), with the same model, account folder and environment, a fixed short text, no tools, no stored session and an empty temporary folder; nothing of your `Task` or project goes into it. It ends after 60 seconds at the latest and uses a very small part of your quota. `llmtool` does not read the sign-in and does not show or store the answer. Only an authentication error (`401` or `403`) that `llmtool` can read stops the command; after every other result the run starts as usual. A run on a remote host has no such start. A run that comes to your own machine only because every remote host was full has it too, but there its result stops nothing, because the `Task` is already written.
 
 ---
 
@@ -149,3 +151,34 @@
 
 1. **Sign in yourself with that AI program on the machine where the run was**—on your own machine if the run was local, or on the remote host if the run was remote. If you configured a separate folder (such as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`), sign in with that folder set.
 2. **Start again as the message says**—for example, follow any recovery step named in the refusal message if a worker was held, then re-run your command.
+
+**`CLAUDE_ACCOUNT_SIGNIN_FAILED`:** sign in again with `claude` for the account folder of `claude-developer`, then give the same command again. No `Task` was written and nothing is held, so no recovery is needed.
+
+**`CLAUDE_AUTH_REFUSED`, and after it `WORKER_AUTH_UNAVAILABLE` (`claude-developer` is held).** The steps for your own project:
+
+1. Sign in again with the account folder of `claude-developer`:
+
+   ```sh
+   CLAUDE_CONFIG_DIR=/path/to/private/claude-config claude auth login
+   ```
+
+2. Write a **new** comment on an Issue of your project's repository on GitHub. Write it after the refusal and do not edit it later; an older or edited comment is refused. It needs this marker as a line of its own, and the word `claude-developer`, for example:
+
+   ```text
+   <!-- activity: type=pm_progress actor=PM target=Owner status=ANSWERED -->
+   The sign-in of claude-developer was renewed.
+   ```
+
+3. Record the recovery with the link of that comment (the link ends with `#issuecomment-` and a number), with your project selected:
+
+   ```sh
+   LLMTOOL_PROJECT=<key> llmtool worker-quota-recovered claude-developer --owner-relay "<comment link>"
+   ```
+
+4. Start the stopped `Task` again. `--executor-task` is the worktree's Task id that the first start was given:
+
+   ```sh
+   LLMTOOL_PROJECT=<key> llmtool task retry-start <task-id> --executor-task <executor-task-id>
+   ```
+
+   A `Task` that was refused with `WORKER_AUTH_UNAVAILABLE` before its first start has nothing to retry: give its `llmtool task delegate` command again instead.
