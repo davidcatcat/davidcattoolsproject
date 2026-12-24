@@ -226,7 +226,12 @@ remote checks must have a stored check record that is `PASSED` and covers
 exactly its declared local or remote checks. A project with GitHub checks
 alone needs no stored record, and a stored local or remote record for the same
 project, Task, head and trust digest is refused because it does not belong to
-the declared checks. If the project has any `"mode": "github"` checks, llmtool
+the declared checks. In a project whose declared checks are all `"mode":
+"github"`, `task_advance.py` (`_advance_project_review`, via
+`project_merge_decision.decide_project_github_only_checks`) also reads those
+GitHub checks before starting a formal review: the review starts only when
+these checks have passed at the published head. If the project has any
+`"mode": "github"` checks, llmtool
 builds a read function through the AI account's verified `gh` sign-in and
 asks the merge decision to judge the GitHub checks at the pull request's
 exact head commit.
