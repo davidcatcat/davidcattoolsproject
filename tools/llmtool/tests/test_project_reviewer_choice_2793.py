@@ -114,6 +114,13 @@ class ProjectReviewerChoiceTests(unittest.TestCase):
             self.refused('REVIEWER_SAME_FAMILY', kind='formal', task=task)
             self.refused('SECURITY_REVIEWER_SAME_FAMILY', kind='security', task=task)
 
+    def test_default_order_with_agy_alone_refuses_without_project_code(self):
+        self.config.data_class = None
+        with mock.patch.object(review_dispatch.repair_policy,
+                               'formal_reviewer_order',
+                               return_value=['agy-reviewer']):
+            self.refused('REVIEWER_NOT_ALLOWED', kind='formal')
+
 
 if __name__ == '__main__':
     unittest.main()
