@@ -377,8 +377,8 @@ class ClaudeRoute(DeveloperRoute):
     _commands_not_listed = None
     # #4950: True when the last run had a practice repository on its host. Set
     # off for each new run (validate_request, and run_remote_claude before it
-    # asks a host), so it can only be set once the run's request was accepted.
-    # Nothing sets it yet.
+    # asks a host). Only run_remote_claude sets it on, after the attempt and
+    # only when the remote run's own result says so.
     practice_repository = False
     # #4139: the sandbox evidence the last remote run's supervisor received
     # (run_remote_claude), else None. A run on the Mac never sets it.
@@ -978,11 +978,17 @@ def run_remote_claude(route, request, *, host_entry, account_name, gate, snapsho
     (remote_developer_run.SANDBOX_EVIDENCE_KEY), else None; it is also set on
     ``route.sandbox_evidence`` (None first, so a host run without evidence
     carries none from an earlier one). Nothing decides anything from it.
+
+    #4950: with ``command_tool`` True the run directory is asked for with a
+    practice repository, and this attempt's test request is told of it. When
+    it cannot be made the remote run starts nothing and is not tried without
+    it. ``route.practice_repository`` is True afterwards only when the remote
+    result says that the directory was prepared so, however the run ended.
     """
     from .. import remote_developer_run as remote_run
     execute = run_route if run_route_fn is None else run_route_fn
     _set_sandbox_evidence(route, None)
-    _clear_practice_repository(route)
+    _set_practice_repository(route, False)
     observed = {'result': None, 'error': None}
     boundary = RemoteRunBoundary(gate)
     run_request = dict(request)
@@ -1011,13 +1017,14 @@ def run_remote_claude(route, request, *, host_entry, account_name, gate, snapsho
         return result
 
     from .. import place_run, test_request_offer
+    practice = {'practice': True} if command_tool is True else {}
     offer = test_request_offer.options(
         selection, position, host_entry, request['expected_head'],
-        request.get('read_paths', ()), request['write_paths'], dir_transport)
+        request.get('read_paths', ()), request['write_paths'], dir_transport, **practice)
     prepared = place_run.PreparedExecutor(
         host_entry=host_entry, account_name=account_name, run_fn=run_fn,
         dir_transport=dir_transport, process_transport=process_transport,
-        required_points=required_points, **offer)
+        required_points=required_points, **practice, **offer)
     record = place_run.run(place_run.RunRequest(
         role='claude-developer', route='claude',
         d6_root=request['root'], head_sha=request['expected_head'],
@@ -1038,6 +1045,8 @@ def run_remote_claude(route, request, *, host_entry, account_name, gate, snapsho
                 'result': None, 'error': observed['error'], 'sandbox_evidence': None,
                 'refused_before_host': before_start}
     remote = record['remote']
+    _set_practice_repository(
+        route, type(remote) is dict and remote.get(remote_run.PRACTICE_KEY) is True)
     kind, code = remote_outcome(remote)
     if kind == REMOTE_OUTCOME_FAILED and code == 'CLAUDE_TIMEOUT' and command_tool:
         # #4950: the stopped run's list comes without a number.
@@ -1052,10 +1061,10 @@ def run_remote_claude(route, request, *, host_entry, account_name, gate, snapsho
             'sandbox_evidence': evidence}
 
 
-def _clear_practice_repository(route):
-    """#4950: no earlier run's practice repository counts for this one."""
+def _set_practice_repository(route, value):
+    """#4950: keep on the route whether this attempt had a practice repository."""
     try:
-        route.practice_repository = False
+        route.practice_repository = value
     except Exception:
         pass
 

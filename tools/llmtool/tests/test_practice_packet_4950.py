@@ -3,8 +3,8 @@
 Pins: how many started commands the full list leaves out, and that the run had
 a practice repository, go into the Developer record of that run only and into
 the PM's packet; both are dropped, never the result, when they do not fit.
-Nothing turns a practice repository on yet, so a test sets the route's
-attribute itself, after the run, as the later piece will.
+A host run with the command tool has a practice repository, so these runs
+record the fact by themselves; no test sets the route's attribute for them.
 
 No SSH, network, host access or provider process: the host runs go through the
 injected transports of test_claude_host_commands_4139, the refusals through the
@@ -82,25 +82,15 @@ def _full_route():
 
 
 class HostRunTests(host._TmpCase):
-    def _run(self, name, events, *, practice=False, result=host.RESULT_EVENT,
-             remove=None):
+    def _run(self, name, events, *, result=host.RESULT_EVENT, remove=None):
         """One real delegate run on a scripted host whose CLI prints ``events``."""
         run = host._with_records(host._Run(
             self.tmp, name=name, setting=host._remote(commands_on=True),
             dir_transport=host._DirTransport(remove=remove),
             process_transport=host._ProofTransport()),
             self.tmp / ('records-' + name))
-        real = cli.run_remote_claude
-
-        def remote(route, *args, **kwargs):
-            outcome = real(route, *args, **kwargs)
-            self.assertIs(route.practice_repository, False)
-            route.practice_repository = practice
-            return outcome
-
         with mock.patch.object(host, '_command_stream',
-                               return_value=host._lines([*events, result])), \
-                mock.patch.object(cli, 'run_remote_claude', side_effect=remote):
+                               return_value=host._lines([*events, result])):
             status = run.run()
         _check_store(run.developer)
         return status, run.developer
@@ -110,11 +100,11 @@ class HostRunTests(host._TmpCase):
         self.assertEqual((status, developer['state']), (0, 'DEVELOPER_RESPONDED'))
         self.assertEqual(developer[LIST], _listed(64))
         self.assertEqual(developer[MORE], 1)
-        self.assertNotIn(PRACTICE, developer)
+        self.assertIs(developer[PRACTICE], True)
         packet = _packet(developer)
         self.assertEqual(packet['developer_commands'], {
             'label': 'Developer-runtime, unverified', 'commands': _listed(64), MORE: 1})
-        self.assertNotIn('developer_practice_repository', packet)
+        self.assertEqual(packet['developer_practice_repository'], PRACTICE_PART)
 
     def test_the_practice_fact_of_a_host_run_is_stored_and_shown(self):
         # A result, a known failure, and an outcome that is not known because
@@ -126,7 +116,7 @@ class HostRunTests(host._TmpCase):
                 ('c', host.RESULT_EVENT, 'FAIL', 'DEVELOPER_OUTCOME_UNKNOWN')):
             with self.subTest(state=state):
                 _status, developer = self._run(
-                    name, _started(65), practice=True, result=result, remove=remove)
+                    name, _started(65), result=result, remove=remove)
                 self.assertEqual((developer['state'], developer[MORE]), (state, 1))
                 self.assertEqual(developer['run_place'], HOST)
                 self.assertIs(developer[PRACTICE], True)
@@ -167,6 +157,7 @@ class HostRunTests(host._TmpCase):
         self.assertEqual(developer['error_code'], 'CLAUDE_TIMEOUT')
         self.assertEqual(developer[LIST], _listed(64))
         self.assertNotIn(MORE, developer)
+        self.assertIs(developer[PRACTICE], True)
         _check_store(developer)
         self.assertEqual(_packet(developer)['developer_commands'][MORE], 'UNKNOWN')
 

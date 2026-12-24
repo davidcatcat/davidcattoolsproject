@@ -30,15 +30,21 @@ from test_opencode_host_commands_4139 import BASH
 setUpModule = claude.setUpModule
 tearDownModule = claude.tearDownModule
 
-# Main's text, character for character.
+# The prompts' text, character for character. Git in the practice repository is
+# bound to the command tool; publication is forbidden in every case (#4950).
+CLAUDE_GIT = (
+    'When a command tool is offered, your run directory holds a practice repository: '
+    'you may use Git in it, and only in it, commits included, to compare, save and go '
+    'back; only the finished files are taken, committed or not. Without a command tool, '
+    'do not use Git. In every case, do not add a remote address, push, publish in any '
+    'other way, or use network services. ')
 MAIN_CLAUDE_HEAD = ('You are the Claude Developer for this bounded llmtool Task. Work only '
                     'in the registered D6 worktree. Read only read_paths and edit only '
                     'write_paths. ')
 MAIN_CLAUDE_COMMANDS = (
     'Use your file tools. If a command tool is offered (only on a remote host), you may '
     'use it to build what you need and run the project\'s tests inside your run '
-    'directory; otherwise do not run tests. Do not use Git, publish, or use network '
-    'services. ')
+    'directory; otherwise do not run tests. ' + CLAUDE_GIT)
 MAIN_CLAUDE_FILES = ('Use only your file tools. Do not run tests, use Git, publish, or use '
                      'network services. ')
 MAIN_CLAUDE_TAIL = ('Make the requested changes directly in the worktree. Follow the '
@@ -123,10 +129,11 @@ class _Case(claude._TmpCase):
         else:
             self.assertTrue(prompt.startswith(MAIN_OPENCODE + cli.TEST_DATA_RULE))
 
-    def _assert_no_tests(self, prompt):
+    def _assert_no_tests(self, route, prompt):
         for words in MAY_TEST:
             self.assertNotIn(words, prompt)
-        self.assertIn(NO_TESTS, prompt)
+        self.assertIn(NO_TESTS + (' ' + CLAUDE_GIT + MAIN_CLAUDE_TAIL
+                                  if route == 'claude' else ''), prompt)
         self.assertNotIn('test request', prompt.lower().split('required_skill')[0])
 
 
@@ -149,7 +156,7 @@ class NewSettingsTests(_Case):
             for index, (case, settings) in enumerate(cases):
                 with self.subTest(route=route, case=case):
                     prompt = self._deployed_prompt(route, name + str(index), **settings)
-                    self._assert_no_tests(prompt)
+                    self._assert_no_tests(route, prompt)
                     if route == 'opencode':
                         self.assertIn(NO_TESTS + ' ' + OPENCODE_OVERRIDE, prompt)
 

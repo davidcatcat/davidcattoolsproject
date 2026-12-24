@@ -12,7 +12,8 @@ import test_opencode_remote_route_3987 as opencode
 import test_remote_claude_route_wiring_3718 as claude
 from test_developer_place_selection_4198 import (
     DIGEST, _ProofTransport, _deploy_tests, _with_records)
-from test_in_run_prompt_4199 import MAIN_CLAUDE_COMMANDS, MAIN_OPENCODE, NO_TESTS, OPENCODE_OVERRIDE
+from test_in_run_prompt_4199 import (
+    CLAUDE_GIT, MAIN_CLAUDE_COMMANDS, MAIN_OPENCODE, NO_TESTS, OPENCODE_OVERRIDE)
 
 setUpModule = claude.setUpModule
 tearDownModule = claude.tearDownModule
@@ -105,6 +106,10 @@ class OfferTests(claude._TmpCase):
         return calls, developer, prompt
 
     def _check_callback(self, call, developer, test_host):
+        # A Claude attempt with the command tool has a practice repository, and
+        # its test request is told of it (#4950); an OpenCode attempt has none.
+        practice = ({'practice': True} if developer['provider_profile'] == 'claude' else {})
+        self.assertEqual({key: call[key] for key in call if key == 'practice'}, practice)
         callback = call['request_tests']
         reply = ({'exit_code': 2, 'excerpt': 'failed'}, PAIRS[0])
         with patch.object(test_request_run, 'run_test_request', return_value=reply) as runner:
@@ -116,7 +121,8 @@ class OfferTests(claude._TmpCase):
                 test_commands=test_request_commands.test_request_commands({'developer': developer}),
                 dirs=remote_run_dir, limit=remote_test._FAILURE_EXCERPT_LIMIT,
                 summarize=test_request_record.summarize_test_request,
-                run_transport=call['dir_transport'], test_transport=call['dir_transport'])
+                run_transport=call['dir_transport'], test_transport=call['dir_transport'],
+                **practice)
 
     def test_each_host_and_both_terminal_outcomes(self):
         for route, name in [('claude', 'a'), ('opencode', 'b')]:
@@ -129,7 +135,7 @@ class OfferTests(claude._TmpCase):
                     for call in calls:
                         self._check_callback(call, developer, 'second-host.example')
                     if route == 'claude':
-                        self.assertIn('build what you need. ' + REQUEST + 'Do not use Git', prompt)
+                        self.assertIn('build what you need. ' + REQUEST + CLAUDE_GIT, prompt)
                     else:
                         self.assertIn('inside the run directory. ' + REQUEST + OPENCODE_OVERRIDE,
                                       prompt)
