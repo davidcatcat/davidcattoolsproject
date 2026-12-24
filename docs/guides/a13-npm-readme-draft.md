@@ -1,31 +1,38 @@
 > **Frame — not part of the README text.** This is a draft. Nothing is
 > published and there is no published npm package. In the release step the text
 > below the line is copied into the package as `README.md`; this frame is not
-> copied.
+> copied. The release step still has to settle three points: the npm package
+> name, the licence text, and the result of run R3.
 
 ---
 
 # llmtool
 
 llmtool is a command-line tool that helps you run software Tasks with AI
-programs on your own machine. Every AI Worker starts paused until you allow it,
-and external writes such as pushing a branch need your separate consent. For a
-registered project it runs your configured checks, keeps Task records, and can
-open a pull request on your GitHub repository. The package name is
-`<PACKAGE_NAME>` and the version is a placeholder until the release decision;
-nothing is published, so the install command cannot be used literally yet.
+programs on your own machine. You talk in chat to an AI session that acts as the
+project manager (PM) for your registered project; llmtool records the Task,
+starts a Developer AI on your machine when you allow it, runs your project's
+configured checks, keeps Task records, and can open a pull request on your
+GitHub repository. The source lives at https://github.com/davidcatcat/llmtool.
+The first version is 0.1.0. The package name is `<PACKAGE_NAME>` until the
+release step decides it, and nothing is published yet, so the install command
+cannot be used literally now.
+
+Every AI Worker starts paused until you allow it, and external writes such as
+pushing a branch need your separate consent.
 
 ## What you need
 
 - Python 3.9 or newer on `PATH` (`python3` or `python`), or `LLMTOOL_PYTHON`
   set to its absolute path.
-- Node.js 20 or newer and npm (the package file requires Node `>=20`; npm
-  version is `UNKNOWN` in the read files). npm is the only install step.
-- Design targets: macOS (Intel and ARM) and Linux x86_64 and ARM64; Windows is
-  not in version 1. Real runs cover Linux ARM64 and macOS on Intel.
+- Node.js 20 or newer and npm (the package requires Node `>=20`); npm is the
+  only install step.
+- A target system: macOS (Intel or ARM) or Linux x86_64 or ARM64. Native
+  Windows is not part of version 1.
 - At least one of `claude`, `codex`, `agy`, `opencode` on `PATH`; without one,
-  `setup` cannot apply and `doctor` reports required `agent_clis` failed.
-- For registration: a GitHub identity and a repository you may register.
+  `setup` cannot apply and `doctor` reports the required `agent_clis` check as
+  failed.
+- A GitHub identity and a repository you may register.
 
 ## Install and first look
 
@@ -47,12 +54,24 @@ answers.
 
 `llmtool setup` is guided, needs a terminal, shows its plan, and writes only on
 `yes`; non-interactive, use `llmtool setup --plan --user-config <file>` then
-`llmtool setup --apply --plan-digest <digest> --user-config <file>`.
+`llmtool setup --apply --plan-digest <digest> --user-config <file>`. The full
+install, registration, and setup steps are in the guide printed by
+`llmtool guide a13-install-guide-draft`.
 
-An AI session can also act as the PM for your registered project so that you
-only talk in chat: see [AI as PM for your project](./ai-pm-for-your-project.md)
-(an installed copy prints it with `llmtool guide ai-pm-for-your-project`). No
-run by chat alone is recorded yet.
+## Begin by talking to an AI that acts as the PM
+
+After installation and setup, register your project, sign in to the AI program
+and to GitHub, grant external-write consent for the project, and open an Issue
+in the project's GitHub repository. Setup, registration, and consent stay with
+you at a terminal. Then start an AI session in the project's checkout and ask
+it to act as the PM for your project; you only talk in chat while it turns your
+wish into a Task, runs the steps, and brings the change to a merged pull
+request.
+
+The PM guide is `llmtool guide ai-pm-for-your-project`; the full command
+sequence is in `llmtool guide a13-first-project-task`, refusal codes are in
+`llmtool guide a13-project-refusals`, and GitHub checks are explained in
+`llmtool guide a13-github-checks`. Run `llmtool guide` to list the pages.
 
 ## Workers start paused, and sign-in stays yours
 
@@ -64,42 +83,42 @@ llmtool uses the sign-in each AI program already has: you sign in yourself on
 each machine, and llmtool never asks for, copies, or moves it. A setting may
 name the sign-in folder, never its content (never a password, token, or key);
 never put credentials in `developer-routes.json` or `config.yaml`. `doctor`
-does not check local AI sign-ins. See [AI program sign-in](./ai-program-sign-in.md).
+does not check local AI sign-ins. The sign-in steps for each program are in
+`llmtool guide ai-program-sign-in`.
 
 Claude as Developer needs its own private account folder, named in
 `config.yaml`, and one sign-in by you for that folder. `setup` can write the
 name of the folder, but makes no folder and signs in nowhere. On your own
 machine Claude as Developer runs on macOS only, where llmtool has its write
 protection for it; on Linux the start is refused with
-`BLOCKED_WRITE_ISOLATION`. The [AI program sign-in](./ai-program-sign-in.md)
-page has the steps.
+`BLOCKED_WRITE_ISOLATION`. The `llmtool guide ai-program-sign-in` page has the
+steps.
 
 ## What data goes to AI programs you allow
 
-As far as the read files show, text or files given to a command that calls a
-provider, and Task material and prompts sent when you let an AI Worker run, go
-to the configured AI program or provider. A project declares `data_class`
-(`PUBLIC`, `INTERNAL`, `RESTRICTED`, `LOCAL_ONLY`) and `allowed_providers`
-(`claude`, `codex`, `opencode`, `agy`, `gw-agent`). `gw-agent` has
+Text or files you give to a command that calls an AI provider, and Task
+material and prompts sent when you allow an AI Worker to run, go to the
+configured AI program or provider. A project declares `data_class` (`PUBLIC`,
+`INTERNAL`, `RESTRICTED`, `LOCAL_ONLY`) and `allowed_providers` (`claude`,
+`codex`, `opencode`, `agy`, `gw-agent`). `gw-agent` has
 `allowed_data_classes` (example: `SYNTHETIC`; optional `data_class_map` keys
 `SYNTHETIC`, `PUBLIC_REPO`); the home LLM is not offered to others in version
-1 and stays paused. Other data each program receives is `UNKNOWN` in the read
-files.
+1 and stays paused. What else each AI program receives is not described here.
 
 ## What llmtool does not promise
 
 - Its checks are no security boundary against a program of the same user.
-- Ready `doctor` is not proof of sign-in or model answers; `validate context`
-  checks structural support, not factual truth.
+- Ready `doctor` is not proof of sign-in or model answers;
+  `llmtool validate context` checks structural support, not factual truth.
 - Registration, a trust file, or a `permissions` flag never authorizes an
   external write; consent is per project and operation and lapses when project
   settings change.
 - A project with `"checks": []` may publish a pull request without a check and
-  is never auto-merged; no checks does not mean it passed.
-- Version 1 has no remote Developer host for a user's project; no native
-  Windows, no bundled Python, no installer, nothing published.
+  is never merged automatically; no checks does not mean it passed.
+- Version 1 has no remote Developer host for a user's project, no native
+  Windows, no bundled Python, and no installer, and nothing is published.
 - What an interrupted npm install or update leaves, and whether npm uninstall
-  clears its cache, are `UNKNOWN` in the read files.
+  clears its cache, is not documented.
 
 ## Where its files lie
 
@@ -114,9 +133,40 @@ files.
   `setup` can create it when it is absent and never changes one that is
   there), `owner-anchors.json`, `registry.json`, and `lifecycle-backups`;
   `llmtool uninstall-report` lists project, consent, acceptance, and Task data
-  folders.
+  folders. Optional settings files are described in
+  `llmtool guide optional-user-settings`.
 - Task and runtime state: `<home>/.local/state/llmtool` (chat history:
   `<home>/.local/state/llmtool/chat/history.json`).
+
+## Updating and going back
+
+To update, begin with a backup:
+
+1. Run `llmtool lifecycle backup` and note the backup folder path it prints.
+2. Install the wanted version with npm, using the same folder option as for
+   install:
+
+   ```sh
+   npm install --global --prefix <home>/<prefix> '<PACKAGE_NAME>@<new-version>'
+   ```
+
+   npm changes only the package tree and its command link; it runs no package
+   scripts and leaves per-user files untouched. `<PACKAGE_NAME>` is still a
+   placeholder until the release decides it.
+3. Run `llmtool doctor` and `llmtool lifecycle inventory` to check the state.
+
+To go back to an earlier version, install the earlier version with npm, check
+the backup with `llmtool lifecycle check <backup_dir>`, and restore it with
+`llmtool lifecycle restore <backup_dir>`. Restore first backs up the current
+per-user files and prints that backup folder's path; the current list of
+projects is kept when it differs from the backup and names a project.
+
+A backup holds per-user settings files, but not project settings, Task records,
+a project's trust file, consent, acceptance, or other state files. If an
+install or update is interrupted, the commands that write user files refuse
+with an `LLMTOOL_ARTIFACT_*` code until the complete package is installed
+again; `llmtool doctor` and `llmtool lifecycle inventory` check the state. The
+same steps are in `llmtool guide a13-install-guide-draft`.
 
 ## Taking it away
 
@@ -130,41 +180,56 @@ npm uninstall '<PACKAGE_NAME>'
 `npm uninstall` removes only the package tree and its command link; the
 current package has no lifecycle scripts. Every per-user configuration and
 state file stays, including `<home>/.config/llmtool`, project settings, Task
-records, and backups. The read files show no purge command, so removing those
+records, and backups. llmtool provides no purge command, so removing those
 files is manual; reinstalling keeps them. npm's cache may retain package
-content; whether uninstall clears it is `UNKNOWN`.
+content; whether uninstall clears it is not documented.
 
 ## Licence
 
-llmtool is licensed under MIT (the chosen licence). The licence text and the
-package `license` field are added in the release step, so the checked-in
-package file has none yet. The vendored PyYAML licence is at
-`python/_vendor/yaml/LICENSE`.
+llmtool is licensed under MIT. The licence text and the package `license`
+field are added in the release step, so the checked-in package file has none
+yet. The vendored PyYAML licence is at `python/_vendor/yaml/LICENSE`.
 
-## What no real run has shown yet
+## What real runs have shown
 
-The [capability matrix](../design/a13-7-capability-matrix.md) records real
-runs, on Linux ARM64: install from a locally packed file for one user,
-guided and non-interactive `setup`, `doctor`, and `llmtool uninstall-report`
-(run 5). Run 6 (a reused Linux ARM64 host) covered install and setup without
-`doctor` and skipped GitHub sign-in steps. Run R1 (2026-12-23, macOS on Intel)
-covered a package packed locally, `setup`, registration of a project, Claude as
-Developer on the same machine, a check on the same machine, a project without
-checks, a change of the project's settings, and a merge by llmtool. Run R2
-(2026-12-24, macOS on Intel, not a clean run) covered OpenCode alongside Claude
-as Developer, Codex and Claude as formal Reviewer, several AIs, a private
-repository, a GitHub check by a `push` run, two projects at once, a
-cross-project refusal, and taking a project off the list with and without
-unfinished Tasks.
+The A13.7 capability matrix (`docs/design/a13-7-capability-matrix.md`) records
+the real runs to 2026-12-24:
 
-**Not verified:** Linux x86_64; macOS on ARM; Windows (not in version 1);
-public npm registry install; update, interrupted update, or going back; `npm
-uninstall`; AGY, Codex, or home LLM as Developer; AGY as Reviewer; a remote
-Developer host for a user's project (not in version 1); remote tests; a run by
-chat alone.
+- **Run 5 (2026-12-19, fresh Linux ARM64, Python 3.9):** install from a locally
+  packed package for one user, guided and non-interactive `setup`, `doctor`,
+  `llmtool roles`, and `llmtool uninstall-report`; no project was registered
+  and no Issue was worked on. **Run 6, phase A (2026-12-22, reused Linux ARM64
+  host):** install and both forms of setup on new empty homes, without
+  `doctor`; steps needing GitHub sign-in were skipped.
+- **Run R1 (2026-12-23, macOS 15.8 on Intel, clean separate account, locally
+  packed package):** install, setup, registration of a project, Claude as
+  Developer on the same Mac (without a command tool, formal review set to not
+  required), local checks, a project without checks, a change of project
+  settings with consent given again, and a merge by llmtool. Limits: public
+  practice repository; no formal review, GitHub check, private repository,
+  remote host, or other AI as Developer.
+- **Run R2 (2026-12-24, macOS on Intel, separate account, not a clean run: a
+  review was restarted by hand and one project needed three Tasks):** OpenCode
+  alongside Claude as Developer, Codex and Claude as formal Reviewer, several
+  AIs, a private repository, a GitHub check by a `push` run, two projects at
+  once, a cross-project refusal, and taking a project off the list with and
+  without unfinished Tasks. Limits: macOS on Intel only; no remote Developer
+  host and no remote test host.
+- **Chat-only run
+  (https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8031729355):**
+  the user only wrote in the chat; one Issue, one Task and one pull request to
+  the merge, on one Mac, in Claude Code's auto permission mode, with no refusal
+  or failed review. Limits: one Issue, one Task and one pull request to the
+  merge, on one Mac.
 
-**Tested only** (automatic tests, no real run): setup rerun of the guided form
-or setup interruption; one AI only (in part). See the
-[clean-machine check](./a13-4-clean-machine-check.md); the
-[release build procedure](./a13-release-build-draft.md) has not been run
-either.
+**Not shown by a real run yet:** remote checks; update, an interrupted update,
+and going back to an earlier version; uninstall with npm; install from the
+public npm registry (no package is published); Linux x86_64 and macOS on ARM;
+AGY, Codex, or the home LLM as Developer; AGY as Reviewer; OpenCode or the home
+LLM as Reviewer; a remote Developer host for a user's project (not in version
+1); a loop from an Issue to a merge with one AI only. Windows, Android, and iOS
+are not verified and are not part of version 1.
+
+**Covered by automatic tests only, not by a real run:** setup interrupted and
+run again, running the guided form of setup again to change settings, and the
+single-AI mode in part.
