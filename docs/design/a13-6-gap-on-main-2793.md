@@ -176,6 +176,16 @@ Where it differs from the text above and from the questions below, this section 
 
 Where it differs from the text above and from the questions below, this section applies.
 
+## State 2026-12-24
+
+1. The Owner answered in chat, relayed at [#2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8036759174): the public repository is `davidcatcat/llmtool` and the first version is `0.1.0`. The npm account name was not given, so the package name is open.
+2. The export helper `tools/llmtool/npm/export_source.py` (`export_source`, `main`) is merged by pull request 5075, merge `6f73f2ea`. The sentence in point 9 of the section of 2026-12-22 that the export waits for the Owner was too careful, because the helper only writes a local folder.
+3. The order from here: one pull request sets the package name, the version, the `repository` entry, the `license` entry, the licence text, and the README together; the source is exported from the head of that pull request and the Owner approves its digest; that pull request is merged only after this approval, because this repository is public and a licence text in it counts at once; after the merge, the export is made again and must give the same digest. The entry `"private": true` stays in `tools/llmtool/npm/package.json` until the Owner's release GO.
+4. Each of these four steps needs its own Owner word: the publication of the source, the workflow file, the npm access, and the release GO.
+5. What the npm pages state, read on 2026-12-24: publishing from a GitHub workflow without a stored npm credential (trusted publishing) needs npm `11.5.1` or later, Node.js `22.14.0` or later, and a GitHub-hosted runner, and the `repository` entry in `package.json` must match the public repository (`davidcatcat/llmtool`) exactly ([trusted-publishers](https://docs.npmjs.com/trusted-publishers/)); the `npm trust` command page states that the package must already exist on npm ([npm-trust](https://docs.npmjs.com/cli/v11/commands/npm-trust)); a new setting of this kind expires when no publish succeeds with it within 2 days; and a package under an account name is private unless it is published with public access. Two things are not settled by these pages: whether the very first version can be published this way at all, and whether a finished package file can be published this way with a record of its origin. So the first publish may need the Owner's own npm sign-in, and this is checked again before the Owner is asked for npm access. Nothing has been published.
+
+Where it differs from the text above and from the questions below, this section applies.
+
 ## Questions only the Owner can answer
 
 Questions 1 and 2 are open and belong to the release, questions 3 and 4 are
