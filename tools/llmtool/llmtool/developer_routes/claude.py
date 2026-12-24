@@ -372,6 +372,14 @@ class ClaudeRoute(DeveloperRoute):
     # commands its stream shows (parse_output), else None.
     _command_tool = False
     _run_commands = None
+    # #4950: how many commands the same stream started beyond that list
+    # (parse_output), else None: not known.
+    _commands_not_listed = None
+    # #4950: True when the last run had a practice repository on its host. Set
+    # off for each new run (validate_request, and run_remote_claude before it
+    # asks a host), so it can only be set once the run's request was accepted.
+    # Nothing sets it yet.
+    practice_repository = False
     # #4139: the sandbox evidence the last remote run's supervisor received
     # (run_remote_claude), else None. A run on the Mac never sets it.
     sandbox_evidence = None
@@ -426,6 +434,8 @@ class ClaudeRoute(DeveloperRoute):
         # #4139: no earlier request's command tool or command list carries over.
         self._command_tool = False
         self._run_commands = None
+        self._commands_not_listed = None
+        self.practice_repository = False
         value = super().validate_request(request)
         # #3236: Claude Code protects its own .claude directory, so a headless
         # run cannot edit it even when the Task write list names it. Refuse the
@@ -461,6 +471,7 @@ class ClaudeRoute(DeveloperRoute):
         self.cli_fields = {}
         self._outside_reads = None
         self._run_commands = None
+        self._commands_not_listed = None
         try:
             text = stdout.decode('utf-8')
             events = []
@@ -483,6 +494,7 @@ class ClaudeRoute(DeveloperRoute):
             # #4139: from the run's own event stream, also when the result
             # object is missing or refused below.
             self._run_commands = claude_run_commands.collect_commands(events)
+            self._commands_not_listed = claude_run_commands.count_not_listed(events)
         obj = None
         for event in events:
             if event.get('type') == 'result':
@@ -523,6 +535,15 @@ class ClaudeRoute(DeveloperRoute):
         """
         value = self._run_commands
         return [dict(item) for item in value] if type(value) is list else None
+
+    def commands_not_listed(self):
+        """#4950: how many started commands run_commands() leaves out, else None.
+
+        Counted from the same events as that list; 0 when it holds them all.
+        None (not known) for a run without the command tool, for a new request
+        and where the list came from a run stopped by its time limit.
+        """
+        return self._commands_not_listed
 
     def stdout_collector(self):
         """#3484: Incremental collector that discards verbose tool_result volume."""
@@ -961,6 +982,7 @@ def run_remote_claude(route, request, *, host_entry, account_name, gate, snapsho
     from .. import remote_developer_run as remote_run
     execute = run_route if run_route_fn is None else run_route_fn
     _set_sandbox_evidence(route, None)
+    _clear_practice_repository(route)
     observed = {'result': None, 'error': None}
     boundary = RemoteRunBoundary(gate)
     run_request = dict(request)
@@ -1018,7 +1040,9 @@ def run_remote_claude(route, request, *, host_entry, account_name, gate, snapsho
     remote = record['remote']
     kind, code = remote_outcome(remote)
     if kind == REMOTE_OUTCOME_FAILED and code == 'CLAUDE_TIMEOUT' and command_tool:
+        # #4950: the stopped run's list comes without a number.
         route._run_commands = remote.get('stop_commands')
+        route._commands_not_listed = None
     launch_state = remote.get('launch_state') if type(remote) is dict else None
     evidence = (remote_run.received_sandbox_evidence(
         remote.get(remote_run.SANDBOX_EVIDENCE_KEY)) if type(remote) is dict else None)
@@ -1026,6 +1050,14 @@ def run_remote_claude(route, request, *, host_entry, account_name, gate, snapsho
     return {'remote': remote, 'kind': kind, 'code': code, 'result': observed['result'],
             'error': observed['error'], 'launch_state': launch_state,
             'sandbox_evidence': evidence}
+
+
+def _clear_practice_repository(route):
+    """#4950: no earlier run's practice repository counts for this one."""
+    try:
+        route.practice_repository = False
+    except Exception:
+        pass
 
 
 def _set_sandbox_evidence(route, evidence, test_requests=None):
