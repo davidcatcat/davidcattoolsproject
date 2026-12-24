@@ -96,6 +96,7 @@ class ProjectSameAiSecurityTests(unittest.TestCase):
         patch(single_ai_mode, 'enabled', side_effect=lambda: self.mode)
         patch(trust, 'load_trust', return_value=SimpleNamespace(
             project_id='sample', canonical_root=str(root), sha256='a' * 64,
+            data_class='INTERNAL', allowed_providers=('claude', 'codex'),
             repository={'slug': 'example/sample'}))
         patch(own_repository_trust, 'load_own_repository_trust', side_effect=lambda: self.own)
         patch(task_advance, '_load_project', return_value=project)
