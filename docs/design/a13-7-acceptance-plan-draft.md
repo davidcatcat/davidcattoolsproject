@@ -9,12 +9,25 @@ history.
 This plan covers runs R1, R2 and R3 of the
 [2026-12-12 inventory](a13-requirements-inventory-20261212.md) (section 4), in
 the form of [Running two projects at once](../guides/a13-3-two-project-run.md).
-R1 is **done** (recorded on 2026-12-23 in [issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985));
-R2 and R3 are not recorded yet. R4 (Codex-only loop) is out of scope for
-version 1 per the Owner's 2026-12-23 answers on the [readiness page](a13-7-readiness-on-main-2793.md),
-and Android and iOS remain not verified. Commands are not repeated here; each
-step links the page and section that holds its commands. What the read pages do
-not show is marked **open** and not guessed.
+R1 is **done** (recorded on 2026-12-23 in [issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985)).
+R2 is **done** on 2026-12-24 (recorded in [issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649);
+the run was not a clean one and its findings are in the record), except its
+parts on a remote Developer host and on a full or unreachable host, which are
+**out of scope for version 1** per the Owner's 2026-12-24 decision (relayed
+from the chat with the Owner, not a comment by the Owner): version 1 does not
+support the development of a user's own project on a remote host, `#4478` waits
+for a later version, and a project Task on a remote Claude or OpenCode host
+stays refused with `PROJECT_DEVELOPER_ROUTE_UNSUPPORTED`. Checks with mode
+`remote` (covered by R3) and remote hosts for the development of `llmtool`
+itself are not touched by that decision and stay as they are. R3 is not
+recorded yet. On 2026-12-24, the Owner also decided on one further run before
+the release: Claude is the PM in a separate account, the user only talks in the
+chat, and the run fails when the user must paste a command, sign-ins apart. R4
+(Codex-only loop) is out of scope for version 1 per the Owner's 2026-12-23
+answers on the [readiness page](a13-7-readiness-on-main-2793.md), and Android
+and iOS remain not verified. Commands are not repeated here; each step links
+the page and section that holds its commands. What the read pages do not show
+is marked **open** and not guessed.
 
 ---
 
@@ -80,19 +93,28 @@ the setup, consent, local-check and `NOT_TESTED` refusals (tried once here).
 
 ## R2 — Several AIs, remote Developer host, GitHub checks, second project
 
-Covers: several AIs; Developer on a remote host with several hosts and places
-and the full-host setting; GitHub test back end; a second project, isolation
-and equal Issue numbers (with R1's project). Also includes **the removal of a
-project from the list**, plus cross-project, full-host and review refusals
-(tried once here). Run sheet: [A13.7 R2 run sheet](../guides/a13-r2-run-sheet.md).
-On the current code (`task_submission_cli.py`), a project Task on a remote
-Developer host is refused with `PROJECT_DEVELOPER_ROUTE_UNSUPPORTED` (for
-`claude` and `opencode` via `_refuse_project_remote_claude_at_delegate`,
-`_refuse_project_remote_claude`, and `_refuse_project_remote_opencode_at_delegate`;
-`agy` via `run_task_agy_delegate`, `codex` via `run_task_codex_delegate`, and
-`gw-agent` via `run_task_gw_agent_delegate` run locally only and have no remote
-Developer host runner), so the remote-Developer-host part **waits** as [the R2 run sheet](../guides/a13-r2-run-sheet.md)
-says; the rest of R2 can run without it.
+**Done (2026-12-24):** recorded in [issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649).
+The run was not a clean one, and its findings are in the record. Per the
+Owner's 2026-12-24 decision (relayed from the chat with the Owner, not a
+comment by the Owner), version 1 does not support the development of a user's
+own project on a remote host (`#4478` waits for a later version), and a project
+Task on a remote Claude or OpenCode host stays refused with
+`PROJECT_DEVELOPER_ROUTE_UNSUPPORTED` (`task_submission_cli.py`:
+`_refuse_project_remote_claude_at_delegate`, `_refuse_project_remote_claude`,
+`_refuse_project_remote_opencode_at_delegate`; `agy` via
+`run_task_agy_delegate`, `codex` via `run_task_codex_delegate`, and `gw-agent`
+via `run_task_gw_agent_delegate` run locally only and have no remote Developer
+host runner). Therefore, the parts of R2 on a remote Developer host and on a
+full or unreachable host are **out of scope for version 1** and no longer
+waiting; the other points of R2 are **done** with the link above. Checks with
+mode `remote` (covered by R3) and remote hosts for the development of `llmtool`
+itself are not touched by this decision and stay as they are.
+
+Covers: several AIs; GitHub test back end; a second project, isolation and
+equal Issue numbers (with R1's project); and **the removal of a project from the
+list**, plus cross-project and review refusals (tried once here), with the
+remote Developer host and full-host parts out of scope for version 1. Run
+sheet: [A13.7 R2 run sheet](../guides/a13-r2-run-sheet.md).
 
 ### What must be there before
 
@@ -105,27 +127,30 @@ says; the rest of R2 can run without it.
   unregistered account is refused.
 - AI CLIs and accounts for several AIs (local `claude`, `codex`, `opencode`,
   `agy` as configured); remote Developer host(s) with several places and a
-  second host (remote hosts shown for one CLI per Owner 2026-12-23 answer 4)
-  **wait** while project Tasks on a remote Developer host are refused with
-  `PROJECT_DEVELOPER_ROUTE_UNSUPPORTED` (`task_submission_cli.py`).
+  second host are **out of scope for version 1** per the Owner's 2026-12-24
+  decision (`#4478` waits for a later version; project Tasks on a remote Claude
+  or OpenCode host stay refused with `PROJECT_DEVELOPER_ROUTE_UNSUPPORTED` in
+  `task_submission_cli.py`).
 
 ### Steps in order
 
 | # | Step | Page and section with commands | What must be seen to count |
 | --- | --- | --- | --- |
-| 1 | Configure several AIs, remote Developer hosts/places and GitHub test back end | [Install guide draft](../guides/a13-install-guide-draft.md), "Choose models and roles after setup" and "Step 5: Run `llmtool setup`"; [Clean-machine check guide](../guides/a13-4-clean-machine-check.md), Steps 2 and 5; [A13.7 R2 run sheet](../guides/a13-r2-run-sheet.md), Step 1 | `llmtool roles` exits `0` for configured routes and Reviewer/Debug roles; `places.json` and `deployment.json` are planned and applied (local place while remote Developer host execution waits); `llmtool doctor` reports readiness. |
-| 2 | Register the second project and list both projects | [Running two projects at once](../guides/a13-3-two-project-run.md), "What is needed" and "Before the run"; [A13.7 R2 run sheet](../guides/a13-r2-run-sheet.md), Step 2 | `llmtool project list` shows both R1's project and the second project in separate non-overlapping folders. |
-| 3 | Start Tasks on both projects concurrently with equal Issue and branch numbers | [Running two projects at once](../guides/a13-3-two-project-run.md), "The run" (steps 1 and 2); [A13.7 R2 run sheet](../guides/a13-r2-run-sheet.md), Step 3 | Second Task starts before the first Task merges; identical Issue and branch numbers do not collide; remote Developer host execution **waits** (`PROJECT_DEVELOPER_ROUTE_UNSUPPORTED` in `task_submission_cli.py`), while local multi-AI Tasks run without it. |
-| 4 | Try cross-project, full-host and missing-review refusals once | [Running two projects at once](../guides/a13-3-two-project-run.md), "The run" (step 3); [A13.2 gap](a13-2-gap-on-main-2793.md), section 2; [2026-12-12 inventory](a13-requirements-inventory-20261212.md), section 1.1; [A13.7 R2 run sheet](../guides/a13-r2-run-sheet.md), Step 4 | `task advance` with mismatched `LLMTOOL_PROJECT` refuses `PROJECT_MODE_MISMATCH` (`task_advance.py` `_project_mode`; noted as `PROJECT_CONTEXT_MISMATCH` in the two-project guide) and changes nothing; the remote full/unreachable host refusal **waits** because project Tasks on a remote Developer host are refused beforehand with `PROJECT_DEVELOPER_ROUTE_UNSUPPORTED`; missing formal review (when enabled) refuses `FORMAL_PASS_MISSING` / `PROJECT_REVIEW_POST_UNVERIFIED`. |
-| 5 | Complete both PRs to merge with GitHub checks | [Running two projects at once](../guides/a13-3-two-project-run.md), "The run" (step 4) and "When it counts"; [A13.2 gap](a13-2-gap-on-main-2793.md), "Runs made and rulings, 2026-12-22" (item 5) | Exact-head GitHub checks are read and pass; both PRs merge cleanly with nothing from one project appearing in the other. |
-| 6 | **Remove the second project from the list** | [Install guide draft](../guides/a13-install-guide-draft.md), "Taking a project off the list" | `llmtool project unregister <key> --plan` prints the removal plan and `plan_digest=<digest>` without writing; `--apply --plan-digest <digest>` removes only the project's entry from `registry.json` (`project <key> unregistered`, merged by pull request 4834, merge `67a8dd41`), while the project's folder (`projects/<key>/`), Task records, worktrees and repository stay on disk; a project with unfinished Tasks is refused with `PROJECT_TASKS_UNFINISHED` (`unfinished_tasks=<N>`). |
+| 1 | Configure several AIs, remote Developer hosts/places and GitHub test back end | [Install guide draft](../guides/a13-install-guide-draft.md), "Choose models and roles after setup" and "Step 5: Run `llmtool setup`"; [Clean-machine check guide](../guides/a13-4-clean-machine-check.md), Steps 2 and 5; [A13.7 R2 run sheet](../guides/a13-r2-run-sheet.md), Step 1 | **Done** ([issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649), not a clean run; findings in record): `llmtool roles` exits `0` for configured routes and Reviewer/Debug roles; local `places.json` and `deployment.json` are planned and applied (remote Developer host execution is **out of scope for version 1**, `#4478` waits for a later version); `llmtool doctor` reports readiness. |
+| 2 | Register the second project and list both projects | [Running two projects at once](../guides/a13-3-two-project-run.md), "What is needed" and "Before the run"; [A13.7 R2 run sheet](../guides/a13-r2-run-sheet.md), Step 2 | **Done** ([issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649)): `llmtool project list` shows both R1's project and the second project in separate non-overlapping folders. |
+| 3 | Start Tasks on both projects concurrently with equal Issue and branch numbers | [Running two projects at once](../guides/a13-3-two-project-run.md), "The run" (steps 1 and 2); [A13.7 R2 run sheet](../guides/a13-r2-run-sheet.md), Step 3 | **Done** ([issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649), not a clean run; findings in record): second Task starts before the first Task merges; identical Issue and branch numbers do not collide; remote Developer host execution is **out of scope for version 1** (`#4478` waits for a later version; `PROJECT_DEVELOPER_ROUTE_UNSUPPORTED` in `task_submission_cli.py`). |
+| 4 | Try cross-project, full-host and missing-review refusals once | [Running two projects at once](../guides/a13-3-two-project-run.md), "The run" (step 3); [A13.2 gap](a13-2-gap-on-main-2793.md), section 2; [2026-12-12 inventory](a13-requirements-inventory-20261212.md), section 1.1; [A13.7 R2 run sheet](../guides/a13-r2-run-sheet.md), Step 4 | **Done** ([issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649), not a clean run; findings in record): `task advance` with mismatched `LLMTOOL_PROJECT` refuses `PROJECT_CONTEXT_MISMATCH` (as the run gave) and changes nothing; the remote full/unreachable host refusal is **out of scope for version 1** (`#4478` waits for a later version; project Tasks on a remote Claude or OpenCode host stay refused with `PROJECT_DEVELOPER_ROUTE_UNSUPPORTED`); missing formal review (when enabled) refuses `FORMAL_PASS_MISSING` / `PROJECT_REVIEW_POST_UNVERIFIED`. |
+| 5 | Complete both PRs to merge with GitHub checks | [Running two projects at once](../guides/a13-3-two-project-run.md), "The run" (step 4) and "When it counts"; [A13.2 gap](a13-2-gap-on-main-2793.md), "Runs made and rulings, 2026-12-22" (item 5) | **Done** ([issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649), not a clean run; findings in record): exact-head GitHub checks are read and pass; both PRs merge cleanly with nothing from one project appearing in the other. |
+| 6 | **Remove the second project from the list** | [Install guide draft](../guides/a13-install-guide-draft.md), "Taking a project off the list" | **Done** ([issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649)): `llmtool project unregister <key> --plan` prints the removal plan and `plan_digest=<digest>` without writing; `--apply --plan-digest <digest>` removes only the project's entry from `registry.json` (`project <key> unregistered`, merged by pull request 4834, merge `67a8dd41`), while the project's folder (`projects/<key>/`), Task records, worktrees and repository stay on disk; a project with unfinished Tasks is refused with `PROJECT_TASKS_UNFINISHED` (`unfinished_tasks=<N>`). |
 
 ### Evidence to record for R2
 
-- `main` commit at start, both project keys, both Task numbers, both PRs, both
-  merge commits, start and end times, remote host/place outcome, and the
-  observed `PROJECT_CONTEXT_MISMATCH` and other named refusals (no GitHub
-  account name and no private path).
+- Recorded on 2026-12-24 in [issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649)
+  (not a clean run; findings are in the record): `main` commit at start, both
+  project keys, both Task numbers, both PRs, both merge commits, start and end
+  times, and the observed `PROJECT_CONTEXT_MISMATCH` and other named refusals
+  (no GitHub account name and no private path; remote Developer host and
+  full-host parts are out of scope for version 1).
 
 ---
 
@@ -183,9 +208,19 @@ Items marked **Code**, **Owner**, **Provide** or **Earlier run**; the code stops
 
 ### R2
 
-1. **Code:** the code that still stops R2 is listed on the [readiness page](a13-7-readiness-on-main-2793.md#stops-now-2026-12-23) under R2; a project Task on a remote Developer host is refused with `PROJECT_DEVELOPER_ROUTE_UNSUPPORTED` (`task_submission_cli.py`), so that part waits while the rest of R2 can run without it.
-2. **Owner / Provide:** PM confirms the second private repository's name, place and push/merge rights with the Owner before creation (Owner 2026-12-23 answer 11); clean home, GitHub sign-in, and AI CLIs/accounts for several AIs (remote Developer hosts with several places and a second host wait on remote Developer support for project Tasks).
-3. **Earlier run:** **R1** (done: [issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985)), because R2 runs alongside R1's project.
+1. **Code:** none for version 1; **R2 is done** (recorded on 2026-12-24 in
+   [issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649);
+   not a clean run, findings are in the record). Per the Owner's 2026-12-24
+   decision (relayed from the chat with the Owner, not a comment by the Owner),
+   version 1 does not support the development of a user's own project on a
+   remote host (`#4478` waits for a later version), and a project Task on a
+   remote Claude or OpenCode host stays refused with
+   `PROJECT_DEVELOPER_ROUTE_UNSUPPORTED` (`task_submission_cli.py`), so the
+   remote-Developer-host and full/unreachable-host parts of R2 are **out of
+   scope for version 1** and no longer waiting.
+2. **Owner / Provide:** none remaining for R2 (remote Developer hosts with
+   several places and a second host are out of scope for version 1).
+3. **Earlier run:** **R1** (done: [issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985)).
 
 ### R3
 
