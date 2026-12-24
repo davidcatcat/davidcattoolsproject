@@ -215,6 +215,9 @@ class PreparedExecutor:
     route's own run step (as a direct caller of the remote run builds it),
     ``cli`` the route's CLI. ``run_remote`` defaults to the existing remote
     Developer run; it is a parameter only so tests can observe its inputs.
+    ``practice`` (#4950, default False) asks the remote run for a practice
+    repository in the run directory; it is handed on only when it is given,
+    and the remote run refuses a value that is no boolean.
     """
 
     kind = EXECUTOR_PREPARED
@@ -227,6 +230,7 @@ class PreparedExecutor:
                  process_transport: Callable[..., Any] | None = None,
                  request_tests: Callable[..., Any] | None = None,
                  required_points: frozenset[str] | None = None,
+                 practice: bool = False,
                  run_remote: Callable[..., dict[str, Any]] | None = None) -> None:
         self.host_entry = host_entry
         self.account_name = account_name
@@ -239,6 +243,7 @@ class PreparedExecutor:
         self.process_transport = process_transport
         self.request_tests = request_tests
         self.required_points = required_points
+        self.practice = practice
         self.run_remote = (remote_developer_run.run_remote_developer
                            if run_remote is None else run_remote)
 
@@ -288,6 +293,8 @@ class PreparedExecutor:
             kwargs['request_tests'] = self.request_tests
         if self.required_points is not None:
             kwargs['required_points'] = self.required_points
+        if self.practice is not False:
+            kwargs['practice'] = self.practice
         run.launch_state = UNCERTAIN
         run.details['launch_boundary'] = True
         try:

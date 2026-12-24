@@ -11,7 +11,7 @@ from . import test_output_excerpts
 __all__ = ['run_test_request']
 
 
-def _snapshot(dirs, place, directory, sha, timeout, bounds, transport):
+def _snapshot(dirs, place, directory, sha, timeout, bounds, transport, practice):
     # The end-of-run collect wrapper removes the directory on errors. Use
     # only its read operation and answer parser while the run is still live.
     target = dirs._target(place['user'], place['host'])
@@ -19,14 +19,16 @@ def _snapshot(dirs, place, directory, sha, timeout, bounds, transport):
     repo = place['repo_path']
     if (not target or not dirs._directory_ok(base, directory)
             or not dirs._absolute(repo) or not dirs._SHA.fullmatch(sha)
-            or not all(dirs._count(n, 1) for n in bounds)):
+            or not all(dirs._count(n, 1) for n in bounds)
+            or type(practice) is not bool):
         raise dirs._Refused(dirs.ARGUMENT_INVALID)
     _, total, count = bounds
     limit = (dirs._SMALL_ANSWER_LIMIT + count * dirs._ENTRY_ANSWER_BYTES
              + 4 * (total // 3 + count + 1))
-    words = ['collect', str(timeout), base, directory, repo, sha, *map(str, bounds)]
+    words = ['collect', str(timeout), base, directory, repo, sha, *map(str, bounds),
+             *dirs._practice_words(practice)]
     answer = dirs._call(target, words, timeout, limit, transport)
-    return dirs._parse_entries(answer, *bounds)
+    return dirs._parse_entries(answer, *bounds, practice)
 
 
 def _screen(text):
@@ -138,7 +140,7 @@ def _execute(dirs, place, directory, entries, commands, timeout, transport):
 
 def run_test_request(*, head_sha, run_place, directory, write_paths, test_commands,
                      test_place, timeout, limit, dirs, summarize, history_files=None,
-                     run_transport=None, test_transport=None,
+                     run_transport=None, test_transport=None, practice=False,
                      max_file_bytes=developer._DEFAULT_MAX_FILE_BYTES,
                      max_total_bytes=developer._DEFAULT_MAX_TOTAL_BYTES,
                      max_entries=developer._DEFAULT_MAX_ENTRIES):
@@ -149,6 +151,10 @@ def run_test_request(*, head_sha, run_place, directory, write_paths, test_comman
     supplies user, host, repo_path and optionally base. Use a dedicated test
     account isolated from the run and from credentials. The supervisor owns
     serialization and supplies the remaining wall budget in seconds.
+
+    practice (#4950) says that the run's own directory was prepared with a
+    practice repository: exactly that one is left out of the files read from
+    it. The fresh directory in which the tests run never gets one.
     """
     try:
         if not dirs._count(timeout, 1) or type(limit) is not int or limit <= 0:
@@ -175,7 +181,7 @@ def run_test_request(*, head_sha, run_place, directory, write_paths, test_comman
         collection = (max([max_file_bytes, *sizes]), max_total_bytes + sum(sizes),
                       max_entries + len(sizes))
         entries = _snapshot(dirs, run_place, directory, head_sha, remaining(),
-                            collection, run_transport)
+                            collection, run_transport, practice)
         if history_files is not None:
             entries, unchanged = developer._split_history(entries, history_files)
             if not unchanged:
