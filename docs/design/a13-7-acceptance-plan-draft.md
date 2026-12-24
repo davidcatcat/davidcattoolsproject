@@ -9,17 +9,23 @@ history.
 This plan covers runs R1, R2 and R3 of the
 [2026-12-12 inventory](a13-requirements-inventory-20261212.md) (section 4), in
 the form of [Running two projects at once](../guides/a13-3-two-project-run.md).
-R4 (Codex-only loop) is out of scope for version 1 per the Owner's 2026-12-23
-answers on the [readiness page](a13-7-readiness-on-main-2793.md), and Android
-and iOS remain not verified. Commands are not repeated here; each step links
-the page and section that holds its commands. What the read pages do not show
-is marked **open** and not guessed.
+R1 is **done** (recorded on 2026-12-23 in [issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985));
+R2 and R3 are not recorded yet. R4 (Codex-only loop) is out of scope for
+version 1 per the Owner's 2026-12-23 answers on the [readiness page](a13-7-readiness-on-main-2793.md),
+and Android and iOS remain not verified. Commands are not repeated here; each
+step links the page and section that holds its commands. What the read pages do
+not show is marked **open** and not guessed.
 
 ---
 
 ## R1 — Claude only, own machine, local checks, clean install
 
-Follow the prepared files, the seven steps and the record form on [the R1 run sheet](../guides/a13-r1-run-sheet.md).
+**Done (2026-12-23):** recorded in [issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985)
+on the Owner's Mac (macOS 15.8 on Intel) in a clean separate account with a
+locally packed package from `main` after pull request 5021 (merge `720c96f1`),
+in the public practice repository `llmtool-dryrun-game`, with Claude as
+Developer without a command tool and formal review set to not required. Follow
+the prepared files, the seven steps and the record form on [the R1 run sheet](../guides/a13-r1-run-sheet.md).
 
 Covers: Claude only; own machine only (no remote host, no GitHub Actions);
 local test back end; npm install on a clean machine. Also includes **a project
@@ -28,12 +34,17 @@ the setup, consent, local-check and `NOT_TESTED` refusals (tried once here).
 
 ### What must be there before
 
-- A clean user account on a Mac (macOS Intel/ARM; macOS is not yet verified)
-  with no original repository checkout and no Owner-specific paths, plus
-  Python 3.9+, Node.js/npm and the `claude` CLI on `PATH` ([Clean-machine
-  check guide](../guides/a13-4-clean-machine-check.md), "Rules before you
-  start"). The Developer start on the user's own machine is macOS-only,
-  because `for_platform` in `tools/llmtool/llmtool/developer_routes/write_boundary.py`
+- A clean user account on a Mac with no original repository checkout and no
+  Owner-specific paths, plus Python 3.9+, Node.js/npm and the `claude` CLI on
+  `PATH` ([Clean-machine check guide](../guides/a13-4-clean-machine-check.md),
+  "Rules before you start"). Per the [capability matrix](a13-7-capability-matrix.md):
+  macOS on Intel is **Supported** (by R1 on macOS 15.8 x86_64 in a clean
+  separate account on the Owner's Mac, with the limits recorded there); macOS on
+  ARM is **Not verified**; Linux ARM64 is **Supported** for install, setup and
+  `doctor` (without Issue-to-merge development); Linux x86_64 is **Not
+  verified**; and Windows is **Not verified** (not part of version 1). The
+  Developer start on the user's own machine is macOS-only, because
+  `for_platform` in `tools/llmtool/llmtool/developer_routes/write_boundary.py`
   returns the write boundary for macOS only and on Linux the start is refused
   with `BLOCKED_WRITE_ISOLATION`. A Linux machine can still show installation,
   setup, registration of a project and the worktree, but not the start of the
@@ -74,28 +85,38 @@ and the full-host setting; GitHub test back end; a second project, isolation
 and equal Issue numbers (with R1's project). Also includes **the removal of a
 project from the list**, plus cross-project, full-host and review refusals
 (tried once here). Run sheet: [A13.7 R2 run sheet](../guides/a13-r2-run-sheet.md).
+On the current code (`task_submission_cli.py`), a project Task on a remote
+Developer host is refused with `PROJECT_DEVELOPER_ROUTE_UNSUPPORTED` (for
+`claude` and `opencode` via `_refuse_project_remote_claude_at_delegate`,
+`_refuse_project_remote_claude`, and `_refuse_project_remote_opencode_at_delegate`;
+`agy` via `run_task_agy_delegate`, `codex` via `run_task_codex_delegate`, and
+`gw-agent` via `run_task_gw_agent_delegate` run locally only and have no remote
+Developer host runner), so the remote-Developer-host part **waits** as [the R2 run sheet](../guides/a13-r2-run-sheet.md)
+says; the rest of R2 can run without it.
 
 ### What must be there before
 
-- **R1 completed first** (R2 runs alongside R1's registered project).
+- **R1 completed first** (R1 is done: [issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985); R2 runs alongside R1's registered project).
 - Second project: a new small private repository made only for R2, authorized
   for registering, publishing and merging by Owner 2026-12-23 answers 5 and 11
   on the [readiness page](a13-7-readiness-on-main-2793.md), after the PM
   confirms its name, place and push/merge rights with the Owner.
 - Both projects use the same GitHub account (Owner 2026-12-23 answer 6); an
   unregistered account is refused.
-- Remote Developer host(s) with several places and a second host, plus AI CLIs
-  and accounts for several AIs (remote hosts shown for one CLI per Owner
-  2026-12-23 answer 4).
+- AI CLIs and accounts for several AIs (local `claude`, `codex`, `opencode`,
+  `agy` as configured); remote Developer host(s) with several places and a
+  second host (remote hosts shown for one CLI per Owner 2026-12-23 answer 4)
+  **wait** while project Tasks on a remote Developer host are refused with
+  `PROJECT_DEVELOPER_ROUTE_UNSUPPORTED` (`task_submission_cli.py`).
 
 ### Steps in order
 
 | # | Step | Page and section with commands | What must be seen to count |
 | --- | --- | --- | --- |
-| 1 | Configure several AIs, remote Developer hosts/places and GitHub test back end | [Install guide draft](../guides/a13-install-guide-draft.md), "Choose models and roles after setup" and "Step 5: Run `llmtool setup`"; [Clean-machine check guide](../guides/a13-4-clean-machine-check.md), Steps 2 and 5 | `llmtool roles` exits `0` for configured routes and Reviewer/Debug roles; `places.json` and `deployment.json` are planned and applied; `llmtool doctor` reports host reachability. |
-| 2 | Register the second project and list both projects | [Running two projects at once](../guides/a13-3-two-project-run.md), "What is needed" and "Before the run" | `llmtool project list` shows both R1's project and the second project in separate non-overlapping folders. |
-| 3 | Start Tasks on both projects concurrently with equal Issue and branch numbers | [Running two projects at once](../guides/a13-3-two-project-run.md), "The run" (steps 1 and 2) | Second Task starts before the first Task merges; identical Issue and branch numbers do not collide; Developer runs on a configured remote host/place. |
-| 4 | Try cross-project, full-host and missing-review refusals once | [Running two projects at once](../guides/a13-3-two-project-run.md), "The run" (step 3); [A13.2 gap](a13-2-gap-on-main-2793.md), section 2; [2026-12-12 inventory](a13-requirements-inventory-20261212.md), section 1.1 | `task advance` with mismatched `LLMTOOL_PROJECT` refuses `PROJECT_CONTEXT_MISMATCH` and changes nothing; a full/unreachable host follows the explicit host setting with no silent fallback; missing formal review (when enabled) refuses `FORMAL_PASS_MISSING` / `PROJECT_REVIEW_POST_UNVERIFIED`. |
+| 1 | Configure several AIs, remote Developer hosts/places and GitHub test back end | [Install guide draft](../guides/a13-install-guide-draft.md), "Choose models and roles after setup" and "Step 5: Run `llmtool setup`"; [Clean-machine check guide](../guides/a13-4-clean-machine-check.md), Steps 2 and 5; [A13.7 R2 run sheet](../guides/a13-r2-run-sheet.md), Step 1 | `llmtool roles` exits `0` for configured routes and Reviewer/Debug roles; `places.json` and `deployment.json` are planned and applied (local place while remote Developer host execution waits); `llmtool doctor` reports readiness. |
+| 2 | Register the second project and list both projects | [Running two projects at once](../guides/a13-3-two-project-run.md), "What is needed" and "Before the run"; [A13.7 R2 run sheet](../guides/a13-r2-run-sheet.md), Step 2 | `llmtool project list` shows both R1's project and the second project in separate non-overlapping folders. |
+| 3 | Start Tasks on both projects concurrently with equal Issue and branch numbers | [Running two projects at once](../guides/a13-3-two-project-run.md), "The run" (steps 1 and 2); [A13.7 R2 run sheet](../guides/a13-r2-run-sheet.md), Step 3 | Second Task starts before the first Task merges; identical Issue and branch numbers do not collide; remote Developer host execution **waits** (`PROJECT_DEVELOPER_ROUTE_UNSUPPORTED` in `task_submission_cli.py`), while local multi-AI Tasks run without it. |
+| 4 | Try cross-project, full-host and missing-review refusals once | [Running two projects at once](../guides/a13-3-two-project-run.md), "The run" (step 3); [A13.2 gap](a13-2-gap-on-main-2793.md), section 2; [2026-12-12 inventory](a13-requirements-inventory-20261212.md), section 1.1; [A13.7 R2 run sheet](../guides/a13-r2-run-sheet.md), Step 4 | `task advance` with mismatched `LLMTOOL_PROJECT` refuses `PROJECT_MODE_MISMATCH` (`task_advance.py` `_project_mode`; noted as `PROJECT_CONTEXT_MISMATCH` in the two-project guide) and changes nothing; the remote full/unreachable host refusal **waits** because project Tasks on a remote Developer host are refused beforehand with `PROJECT_DEVELOPER_ROUTE_UNSUPPORTED`; missing formal review (when enabled) refuses `FORMAL_PASS_MISSING` / `PROJECT_REVIEW_POST_UNVERIFIED`. |
 | 5 | Complete both PRs to merge with GitHub checks | [Running two projects at once](../guides/a13-3-two-project-run.md), "The run" (step 4) and "When it counts"; [A13.2 gap](a13-2-gap-on-main-2793.md), "Runs made and rulings, 2026-12-22" (item 5) | Exact-head GitHub checks are read and pass; both PRs merge cleanly with nothing from one project appearing in the other. |
 | 6 | **Remove the second project from the list** | [Install guide draft](../guides/a13-install-guide-draft.md), "Taking a project off the list" | `llmtool project unregister <key> --plan` prints the removal plan and `plan_digest=<digest>` without writing; `--apply --plan-digest <digest>` removes only the project's entry from `registry.json` (`project <key> unregistered`, merged by pull request 4834, merge `67a8dd41`), while the project's folder (`projects/<key>/`), Task records, worktrees and repository stay on disk; a project with unfinished Tasks is refused with `PROJECT_TASKS_UNFINISHED` (`unfinished_tasks=<N>`). |
 
@@ -115,10 +136,18 @@ upgrade) and uninstall. Run sheet: [A13.7 R3 run sheet](../guides/a13-r3-run-she
 
 ### What must be there before
 
-- A clean user account on a supported platform with Python 3.9+, Node.js/npm
-  and an authorized repository and GitHub sign-in ([Clean-machine check guide](../guides/a13-4-clean-machine-check.md), "Rules before you start").
-- User-owned remote test host/backend settings (exact remote test provider is
-  **open** in the read pages).
+- A clean user account on a supported platform (per the [capability matrix](a13-7-capability-matrix.md):
+  macOS on Intel is **Supported** by R1; Linux ARM64 is **Supported** for
+  install, setup and `doctor`; macOS on ARM, Linux x86_64 and Windows are
+  **Not verified**) with Python 3.9+, Node.js/npm and an authorized repository
+  and GitHub sign-in ([Clean-machine check guide](../guides/a13-4-clean-machine-check.md),
+  "Rules before you start").
+- The user's own test host reached over SSH from the user's settings: an `ssh`
+  place in `places.json` and a project entry in `remote-checks.json` mapping
+  the project key to `place_id` and `repo_path` (which `llmtool setup` can
+  write from `places` and `remote_checks`, or the user writes by hand with mode
+  `0600`), with `BatchMode=yes` SSH access, `python3`, `git` at the host repo
+  path, writable `/tmp`, and the check command executable on the host ([A13.7 R3 run sheet](../guides/a13-r3-run-sheet.md)).
 - Two versions of the npm package (either two locally packed tarballs or
   published versions once #3182 release decisions are complete).
 
@@ -126,8 +155,8 @@ upgrade) and uninstall. Run sheet: [A13.7 R3 run sheet](../guides/a13-r3-run-she
 
 | # | Step | Page and section with commands | What must be seen to count |
 | --- | --- | --- | --- |
-| 1 | Pack, install and set up with the remote test back end | [Clean-machine check guide](../guides/a13-4-clean-machine-check.md), Steps 1 and 2; [Install guide draft](../guides/a13-install-guide-draft.md), "Step 5: Run `llmtool setup`" | Package installs cleanly; `setup` configures `remote` test location; `llmtool doctor` reports ready. |
-| 2 | Run one real Issue to merged PR with the remote test back end | [A13.2 gap](a13-2-gap-on-main-2793.md), "Missing glue" item 4 and section 3 item 4 | **Open** — remote test runner and merge-gate adapter are not yet implemented (`task_advance.py`, `project_check_step.py` and `check_evidence_assembly.py` refuse `remote` checks). |
+| 1 | Pack, install and set up with the remote test back end | [Clean-machine check guide](../guides/a13-4-clean-machine-check.md), Steps 1 and 2; [Install guide draft](../guides/a13-install-guide-draft.md), "Step 5: Run `llmtool setup`"; [A13.7 R3 run sheet](../guides/a13-r3-run-sheet.md), Step 1 | Package installs cleanly; `setup` configures the user's own SSH test host in `places.json` and `remote-checks.json`, and `project register` declares the `remote` check; `llmtool doctor` reports ready. |
+| 2 | Run one real Issue to merged PR with the remote test back end | [A13.7 R3 run sheet](../guides/a13-r3-run-sheet.md), Step 2 | `publish_checks` in `project_check_step.py` allows `remote` checks at publish; in the merge step at the published commit, `_advance_project_merge` in `task_advance.py` calls `run_project_remote_checks` in `project_remote_checks.py` to run declared `remote` checks on the user's SSH test host from the settings, and `decide_project_task_merge` in `project_merge_decision.py` checks both local and remote check records before merging to `PROJECT_MERGED` / `PROJECT_MERGE_DONE` (not yet recorded in a real run). |
 | 3 | Back up per-user files and update to the newer package version | [Install guide draft](../guides/a13-install-guide-draft.md), "Updating and going back to an earlier version" ("To update") | `llmtool lifecycle backup` creates a verified 12-file backup set; `npm install` updates only the package tree and `bin` link; `llmtool doctor` and `llmtool lifecycle inventory` succeed. |
 | 4 | Try an interrupted upgrade and its write-gate refusals once | [Install guide draft](../guides/a13-install-guide-draft.md), "If an upgrade was interrupted" | Unverified/partial install tree refuses write commands (`setup --apply`, `project register`, `project update`, `lifecycle backup/restore`, `consent grant/revoke`, `task` writes) with `LLMTOOL_ARTIFACT_*`, while read-only commands (`doctor`, `roles`, `uninstall-report`, `lifecycle inventory/check`, `setup --plan`) still run. |
 | 5 | Roll back to the earlier package version and restore the backup | [Install guide draft](../guides/a13-install-guide-draft.md), "Updating and going back to an earlier version" ("To go back to an earlier version") | Reinstalling the earlier version with `npm install`, verifying with `llmtool lifecycle check`, and running `llmtool lifecycle restore` restores the 12 per-user files while keeping `registry.json` projects (`the list of projects was kept`). |
@@ -148,18 +177,18 @@ Items marked **Code**, **Owner**, **Provide** or **Earlier run**; the code stops
 
 ### R1
 
-1. **Code:** the code that still stops R1 is listed on the [readiness page](a13-7-readiness-on-main-2793.md#stops-now-2026-12-23) under R1.
-2. **Provide:** a clean supported machine (macOS verification is still open), different user home, authorized repository, GitHub sign-in, and the user's `claude` CLI and account.
+1. **Code:** none for the recorded run; **R1 is done** (recorded on 2026-12-23 in [issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985)).
+2. **Provide:** macOS on Intel is **Supported** by R1 (with the limits recorded in the [capability matrix](a13-7-capability-matrix.md): public practice repository, no formal review, no Claude as Reviewer, no GitHub check, no private repository, no remote host, no other AI as Developer). For other systems: macOS on ARM, Linux x86_64 and Windows remain **Not verified**, and Linux ARM64 is **Supported** only for install, setup and `doctor`.
 3. **Earlier run:** none.
 
 ### R2
 
-1. **Code:** the code that still stops R2 is listed on the [readiness page](a13-7-readiness-on-main-2793.md#stops-now-2026-12-23) under R2.
-2. **Owner / Provide:** PM confirms the second private repository's name, place and push/merge rights with the Owner before creation (Owner 2026-12-23 answer 11); clean home, GitHub sign-in, remote Developer hosts with several places and a second host, and AI CLIs/accounts for several AIs.
-3. **Earlier run:** **R1** must complete first, because R2 runs alongside R1's project.
+1. **Code:** the code that still stops R2 is listed on the [readiness page](a13-7-readiness-on-main-2793.md#stops-now-2026-12-23) under R2; a project Task on a remote Developer host is refused with `PROJECT_DEVELOPER_ROUTE_UNSUPPORTED` (`task_submission_cli.py`), so that part waits while the rest of R2 can run without it.
+2. **Owner / Provide:** PM confirms the second private repository's name, place and push/merge rights with the Owner before creation (Owner 2026-12-23 answer 11); clean home, GitHub sign-in, and AI CLIs/accounts for several AIs (remote Developer hosts with several places and a second host wait on remote Developer support for project Tasks).
+3. **Earlier run:** **R1** (done: [issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985)), because R2 runs alongside R1's project.
 
 ### R3
 
 1. **Code:** the code that still stops R3 is listed on the [readiness page](a13-7-readiness-on-main-2793.md#stops-now-2026-12-23) under R3.
-2. **Owner / Provide:** #3182 release decisions still open (public repo name, npm package name and initial version, visibility, export authorization, publishing rights and release GO); clean supported machine, different user home, authorized repository, GitHub sign-in and user-owned remote test backend.
+2. **Owner / Provide:** #3182 release decisions still open (public repo name, npm package name and initial version, visibility, export authorization, publishing rights and release GO); clean supported machine, different user home, authorized repository, GitHub sign-in and the user's own SSH test host configured in `places.json` and `remote-checks.json`.
 3. **Earlier run:** none named by the inventory for R3 (testing with a published npm package waits on #3182 release GO).
