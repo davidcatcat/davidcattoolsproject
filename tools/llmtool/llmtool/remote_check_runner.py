@@ -1,11 +1,12 @@
 """#2793 A13.2: run one declared check at one exact commit on the user's own host.
 
 ``run_remote_check`` is the runner behind a check with the mode ``remote``.
-Nothing in llmtool calls it yet; the caller comes with a later change. The
-host does not shield itself from the command: it is the user's own host and
-the user's own declared command, which runs there with everything the login
-user may read and write. The private home and the short environment narrow
-what a check sees by default; they do not contain it.
+The merge step uses it: ``task_advance`` runs a project's declared remote
+checks through ``project_remote_checks``, one call for each check that is
+still to run. The host does not shield itself from the command: it is the
+user's own host and the user's own declared command, which runs there with
+everything the login user may read and write. The private home and the short
+environment narrow what a check sees by default; they do not contain it.
 
 One call is a fixed series of SSH calls, each made through the call function
 of ``remote_run_dir`` (same options, same small environment of the ssh

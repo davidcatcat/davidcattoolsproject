@@ -8,8 +8,10 @@ and the size and count bounds, this module answers either that the set may be
 applied, with the accepted paths in a stable order, or one fixed refusal code.
 
 This is a pure module: it performs no network, file, Git, process or
-environment access and uses only the standard library.  Nothing calls it yet;
-fetching the set and applying it are later packages.  The single public entry,
+environment access and uses only the standard library.  The remote Developer
+run (``remote_developer_run``) calls it after fetching the set and before
+applying it; the test request of such a run calls it before the run's files
+are tested.  The single public entry,
 :func:`check_returned_set`, never raises: for any input it returns
 ``(code, paths)`` where ``code`` is one of the module's constants and
 ``paths`` is a tuple of the accepted paths on acceptance and ``()`` on any

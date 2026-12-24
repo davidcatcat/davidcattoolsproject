@@ -1,7 +1,8 @@
 """Build the ordered commands of an advisory test request for a Task (#4199).
 
 This module is pure data construction: it reads no file of the Task's work,
-starts no subprocess, uses no network and writes nothing. Nothing calls it yet.
+starts no subprocess, uses no network and writes nothing. The test
+request of a remote Developer run uses it, through ``test_request_offer``.
 """
 
 import re
