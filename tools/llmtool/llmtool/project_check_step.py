@@ -59,15 +59,16 @@ def publish_checks(project, task, head, digest, checks, export):
 
     Only ``local`` checks run and are recorded here, before the push.
     ``remote`` checks run later in the merge step at the published commit; a
-    project with remote checks and no local ones gets no local record.
-    A project with only ``github`` checks is refused as before.
+    project with remote checks and no local ones gets no local record.  A
+    project with only ``github`` checks runs nothing here and gets no stored
+    record either; its checks are read later at the merge step.
     """
     keys = project, task, head, digest
     local = tuple(check for check in checks if check.mode == 'local')
     if any(check.mode not in ('local', 'remote', 'github') for check in checks):
         return store.DECISION_REFUSED, None
     if not local:
-        if any(check.mode == 'remote' for check in checks):
+        if any(check.mode in ('remote', 'github') for check in checks):
             return store.DECISION_PASSED, None
         return store.DECISION_REFUSED, None
     names = tuple(check.name for check in local)

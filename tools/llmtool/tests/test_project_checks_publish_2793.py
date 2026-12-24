@@ -197,16 +197,23 @@ class PublishChecksTests(base._Base):
         self.assertEqual([event[0] for event in self.events], ['record'])
 
     def test_invalid_and_github_only(self):
-        github = project_checks.ProjectCheck('ci', 'github', github_check='ci')
-        for declared, code in (
-                (None, 'PROJECT_DECLARED_CHECKS_REFUSED'),
-                (project_checks.ProjectChecksResult(project_checks.CONFIGURED, (github,)),
-                 'PROJECT_DECLARED_CHECKS_REFUSED')):
-            self.project.declared_checks = declared
-            self.assertEqual(self.advance(self.task())['codes'], [code])
-            self.registration = dataclasses.replace(
-                self.registration, result_sha=self.fx.registered_head())
+        self.project.declared_checks = None
+        self.assertEqual(self.advance(self.task())['codes'],
+                         ['PROJECT_DECLARED_CHECKS_REFUSED'])
         self.assertEqual([event[0] for event in self.events], ['record'])
+        self.events.clear()
+        self.registration = dataclasses.replace(
+            self.registration, result_sha=self.fx.registered_head())
+        github = project_checks.ProjectCheck('ci', 'github', github_check='ci')
+        self.project.declared_checks = project_checks.ProjectChecksResult(
+            project_checks.CONFIGURED, (github,))
+        first = self.advance(self.task())
+        head = self.fx.registered_head()
+        self.assertEqual((first['codes'], first['pr'], first['head']), ([], 17, head))
+        self.assertEqual(self.events, [
+            ('push', head, None, ()), ('pr', 'GET'), ('pr', 'POST')])
+        self.assertIsNone(decisions.load_project_check_record(
+            base.KEY, base.TASK_ID, head, self.project.trust_digest))
 
     def test_missing_record_reply(self):
         self.mode = 'missing'
