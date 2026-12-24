@@ -28,6 +28,7 @@ _MAKE_NUMBER_FLAGS = frozenset('jl')  # short options with an optional number ar
 _NUMBER = re.compile(r'\d+(\.\d+)?')
 _INTERPRETER = re.compile(r'(python|pypy)(\d+(\.\d+)*)?[dmu]?(\.exe)?')
 _PYTEST_PROGRAM = re.compile(r'(py\.test|pytest)(-?\d+(\.\d+)*)?')
+_COVERAGE_PROGRAM = re.compile(r'coverage(\d+(\.\d+)*)?')
 _TEST_FILE = re.compile(r'(test_[^/]*|[^/]*_test|tests?)\.py')
 _TEST_IMPORT = re.compile(
     r'(^|[\s;:(])(import\s+[\w.,\s]*?\b(unittest|pytest)\b|from\s+(unittest|pytest)\b)'
@@ -39,14 +40,52 @@ _WORD_BREAK = frozenset(' \t;&|()<>')
 _MAX_DEPTH = 4
 
 
+def _read_heredoc_delimiter(command: str, i: int) -> tuple[str, int]:
+    """Read a here-document end word starting at i, returning (delimiter, next_index)."""
+    n = len(command)
+    while i < n and command[i] in ' \t':
+        i += 1
+    delim: list[str] = []
+    quote = ''
+    while i < n:
+        c = command[i]
+        if quote == "'":
+            if c == "'":
+                quote = ''
+            else:
+                delim.append(c)
+            i += 1
+        elif c == '\\' and i + 1 < n:
+            if command[i + 1] != '\n':
+                delim.append(command[i + 1])
+            i += 2
+        elif quote == '"':
+            if c == '"':
+                quote = ''
+            else:
+                delim.append(c)
+            i += 1
+        elif c in '\'"':
+            quote = c
+            i += 1
+        elif c in _WORD_BREAK or c == '\n' or (c == '#' and not delim):
+            break
+        else:
+            delim.append(c)
+            i += 1
+    return ''.join(delim), i
+
+
 def _shell_lines(command: str) -> str:
     """Read the text line by line as the shell does and join the lines with ; .
 
     A backslash-newline continues the line (outside single quotes); a # at the start of
     a word outside quotes starts a comment that ends at the line end; a newline outside
     quotes ends the command like ; does; a newline inside quotes stays in its word.
+    Here-documents (<< and <<-) are folded into here-strings on their command.
     """
     out: list[str] = []
+    pending_heredocs: list[tuple[int, str, bool]] = []
     quote = ''
     word_start = True
     i, n = 0, len(command)
@@ -76,7 +115,31 @@ def _shell_lines(command: str) -> str:
             out.append(' ; ')
             word_start = True
             i += 1
+            if pending_heredocs:
+                for slot, delimiter, strip_tabs in pending_heredocs:
+                    body_lines: list[str] = []
+                    while i < n:
+                        end = command.find('\n', i)
+                        line = command[i:] if end < 0 else command[i:end]
+                        i = n if end < 0 else end + 1
+                        stripped = line.lstrip('\t') if strip_tabs else line
+                        if stripped == delimiter:
+                            break
+                        body_lines.append(stripped)
+                    out[slot] = shlex.quote('\n'.join(body_lines))
+                pending_heredocs.clear()
             continue
+        if c == '<' and command[i:i + 2] == '<<' and command[i:i + 3] != '<<<':
+            strip_tabs = command[i + 2:i + 3] == '-'
+            delim_start = i + (3 if strip_tabs else 2)
+            delimiter, next_i = _read_heredoc_delimiter(command, delim_start)
+            if delimiter:
+                out.append('<<< ')
+                pending_heredocs.append((len(out), delimiter, strip_tabs))
+                out.append("''")
+                word_start = True
+                i = next_i
+                continue
         if c in '\'"':
             quote = c
         out.append(c)
@@ -251,15 +314,35 @@ def _is_test_file(path: str) -> bool:
     return 'tests' in parts[:-1] or 'test' in parts[:-1] or _TEST_FILE.fullmatch(parts[-1]) is not None
 
 
+def _first_subcommand(args: list[str]) -> str:
+    for i, arg in enumerate(args):
+        if arg == '--':
+            return args[i + 1] if i + 1 < len(args) else ''
+        if not arg.startswith('-'):
+            return arg
+    return ''
+
+
 def _interpreter_starts_tests(args: list[str], stdin: list[str]) -> bool:
-    # Program text read from input (a here-string or echo piped in) counts like -c text.
+    # Program text read from input (a here-string, here-document or echo piped in) counts like -c text.
     reads_input = any(_TEST_IMPORT.search(s) is not None for s in stdin)
     i = 0
     while i < len(args):
         arg = args[i]
         if arg == '--' or arg == '-' or not arg.startswith('-'):
-            script = args[i + 1] if arg == '--' and i + 1 < len(args) else arg
-            return reads_input if script == '-' else _is_test_file(script)
+            if arg == '--':
+                if i + 1 >= len(args):
+                    return False
+                script = args[i + 1]
+                rest = args[i + 2:]
+            else:
+                script = arg
+                rest = args[i + 1:]
+            if script == '-':
+                return reads_input
+            if os.path.basename(script) == 'llmtool.py':
+                return _first_subcommand(rest) == 'check'
+            return _is_test_file(script)
         if arg.startswith('--'):
             i += 1
             continue
@@ -269,7 +352,14 @@ def _interpreter_starts_tests(args: list[str], stdin: list[str]) -> bool:
                 if not arg[pos + 1:]:
                     i += 1
                 if flag == 'm':
-                    return value.split('.')[0] in _TEST_MODULES
+                    mod = value.split('.')[0]
+                    if mod in _TEST_MODULES or mod in ('tox', 'nox'):
+                        return True
+                    if mod == 'llmtool':
+                        return _first_subcommand(args[i + 1:]) == 'check'
+                    if mod == 'coverage':
+                        return _first_subcommand(args[i + 1:]) == 'run'
+                    return False
                 if flag == 'c':
                     return _TEST_IMPORT.search(value) is not None
                 break
@@ -314,6 +404,12 @@ def _argv_starts_tests(argv: list[str], depth: int, stdin: list[str]) -> bool:
     if _INTERPRETER.fullmatch(prog):
         return _interpreter_starts_tests(args, stdin)
     if _PYTEST_PROGRAM.fullmatch(prog):
+        return True
+    if prog == 'llmtool':
+        return _first_subcommand(args) == 'check'
+    if _COVERAGE_PROGRAM.fullmatch(prog):
+        return _first_subcommand(args) == 'run'
+    if prog in ('tox', 'nox'):
         return True
     if prog in ('make', 'gmake'):
         return _make_starts_tests(args)

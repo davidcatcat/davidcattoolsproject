@@ -150,6 +150,51 @@ class CommandTests(GatewayCase):
                          [(False, REFUSAL_CODE)] * len(refused) + [(True, None)] * len(allowed))
         self.assertEqual([r['command'] for r in records if r.get('event') == 'command_end'], allowed)
 
+    def test_heredoc_llmtool_coverage_tox_nox_refused_and_allowed(self):
+        refused = [
+            "python3 <<EOF\nimport unittest\nunittest.main()\nEOF",
+            "python3 <<'EOF'\nimport pytest\nEOF",
+            "python3 <<-'EOF'\n\timport unittest\n\tEOF",
+            "sh <<EOF\npytest -q\nEOF",
+            "bash <<-\"EOF\"\n\tpython3 -m unittest\n\tEOF",
+            'llmtool check',
+            'python3 -m llmtool check',
+            'python3 tools/llmtool/llmtool.py check',
+            'coverage run -m unittest',
+            'tox -q',
+            'nox -s tests',
+        ]
+        allowed = [
+            "cat <<'EOF'\npython3 -m unittest\nEOF",
+            "python3 <<EOF\nprint('ok')\nEOF",
+            "sh <<-'EOF'\n\techo ok\n\tEOF",
+            'llmtool task show',
+            'python3 -m llmtool task show',
+            'python3 tools/llmtool/llmtool.py task show',
+            'coverage report',
+        ]
+        batches = ([refused[i:i + 8] for i in range(0, len(refused), 8)]
+                   + [allowed[i:i + 8] for i in range(0, len(allowed), 8)])
+        self.server.script = [reply(*(tool_call('run_command', command=c) for c in batch))
+                              for batch in batches]
+        with patch('api_agent_gateway.agent.subprocess.Popen', wraps=subprocess.Popen) as popen:
+            code, result, audit = self.run_task(self.task(allow_commands=True))
+        self.assertEqual(code, 0)
+        shells = [c.args[0][2] for c in popen.call_args_list if c.args[0][:2] == ['/bin/sh', '-c']]
+        self.assertEqual(shells, allowed)
+        self.assertEqual(result['commands'], allowed)
+        tool_msgs = [json.loads(m['content']) for m in self.server.requests[-1]['messages']
+                     if m['role'] == 'tool']
+        self.assertEqual(tool_msgs[:len(refused)],
+                         [{'error': REFUSAL_CODE, 'message': REFUSAL_MESSAGE}] * len(refused))
+        self.assertTrue(all('error' not in m for m in tool_msgs[len(refused):]))
+        self.assert_audit_ok(audit, result)
+        records = [json.loads(line) for line in Path(audit).read_text().splitlines()]
+        calls = [r for r in records if r.get('tool') == 'run_command' and 'event' not in r]
+        self.assertEqual([(r['ok'], r['code']) for r in calls],
+                         [(False, REFUSAL_CODE)] * len(refused) + [(True, None)] * len(allowed))
+        self.assertEqual([r['command'] for r in records if r.get('event') == 'command_end'], allowed)
+
     def test_prompt_rule_only_with_command_tool(self):
         self.assertIn(PROMPT_RULE, COMMAND_PROMPT)
         self.assertNotIn(PROMPT_RULE, SYSTEM_PROMPT)
