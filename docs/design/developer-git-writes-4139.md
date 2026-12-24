@@ -1,6 +1,6 @@
 # Design note: commits made by a Developer (#4139)
 
-Status: design note only. It changes no code, no rule file and no setting, and it decides nothing for the Owner. [worker-dispatch.json](../../tools/llmtool/worker-dispatch.json) stays the sole source of dispatch authority.
+Status: earlier proposal (see [§8](#8-state-on-main) for the state on main). It changes no code, no rule file and no setting, and it decides nothing for the Owner. [worker-dispatch.json](../../tools/llmtool/worker-dispatch.json) stays the sole source of dispatch authority.
 
 Source commit: `46abf7455180b3c80b53ddf483cb44a08bdd2011`.
 
@@ -168,3 +168,36 @@ Questions for the Owner. This page answers none of them:
 Read in the Task's list, in whole or in the parts named above: `place-ability-test-place-4139.md`, `claude_run_commands.py`, `place_run.py`, `project_publish.py`, `remote_developer_run.py`, `task_advance.py`, `task_completion.py`, `task_submission_cli.py` and `d6_worktree_lifecycle.py`. Of `AGENTS.md`, `project-publish-git-2793.md` and `developer_diff_screen.py`, only extracts were read.
 
 Read in part outside the list, all in the run's own checkout: `remote_run_dir.py`, `remote_run_process.py`, `remote_run_result.py`, `remote_run_test_request.py`, `remote_sandbox_evidence.py`, `developer_place_selection.py`, `place_run_history.py`, `developer_routes/base.py`, `developer_routes/claude.py`, `developer_routes/write_boundary.py`, `codex_direct_developer.py`, `project_git_runner.py`, `merge_train.py`, `start_failure.py`, `docs_check.py`, `sensitive-paths.json`, the Developer card, and the first lines of `session-runs-in-one-run-mechanism-4203.md`. Other files were only searched for names. Test files were not read; the table in §5 chooses them by name and by a text search.
+
+## 8. State on main
+
+### Owner decision
+
+On 2026-12-24, the Owner agreed to the practice repository on remote hosts only, as relayed in [issue #4950](https://github.com/davidcatcat/davidcattoolsproject/issues/4950#issuecomment-8007132779). Commits on the user's machine stay closed.
+
+### Merged pieces and remaining work
+
+- **Piece 1 (PR #5028):** `prepare`, `collect`, and `changed_counts` in [remote_run_dir.py](../../tools/llmtool/llmtool/remote_run_dir.py) take the `practice` option, off unless asked for.
+- **Piece 2 (PR #5031):** `SANDBOX_PRACTICE_PROBE_STEP` and `_practice_ok` in [remote_sandbox_evidence.py](../../tools/llmtool/llmtool/remote_sandbox_evidence.py) accept the clean practice repository at the top of the run directory and nothing else.
+- **Piece 3 (PR #5035 and PR #5037):** [claude_run_commands.py](../../tools/llmtool/llmtool/claude_run_commands.py) defines `PRACTICE_FIELD` (`practice_repository`) and `NOT_LISTED_FIELD` (`commands_not_listed`) for the PM's record.
+- **Developer card (PR #5038):** [developer.md](../../.claude/skills/role-cards/developer.md) allows Git writes only inside a practice repository when the prompt says the run directory holds one, while forbidding push and any other publication.
+- **Piece 4, first half (PR #5041):** `run_remote_developer` in [remote_developer_run.py](../../tools/llmtool/llmtool/remote_developer_run.py) and `PreparedExecutor` in [place_run.py](../../tools/llmtool/llmtool/place_run.py) lead the `practice` option through the remote run and turn it on for no run by default.
+- **Piece 4, second half (still to come):** turning `practice` on for Claude runs on a host that have the command tool (for example in `run_remote_claude` in [claude.py](../../tools/llmtool/llmtool/developer_routes/claude.py), which does not pass `practice` yet) and changing the prompt.
+- **Piece 5 (still to come):** OpenCode support on a host will be built only when real runs show use.
+
+### What the note missed: test requests
+
+A test request during a run reads the run directory too, through `run_test_request` and `_snapshot` in [test_request_run.py](../../tools/llmtool/llmtool/test_request_run.py). Since PR #5041, `run_test_request` takes the same `practice` option so the top-level `.git` of the run directory is left out when reading entries, while the fresh directory in which the tests run never gets a practice repository.
+
+### Hooks during publishing
+
+Regarding the question on hooks during publishing (§2, point 2), PR #5034 lets the Git commands of llmtool's own publish step start no hook: `_publish_run_git` in [task_advance.py](../../tools/llmtool/llmtool/task_advance.py) now passes `-c core.hooksPath=/dev/null` and `-c core.fsmonitor=false`.
+
+### Questions for the Owner (§6)
+
+- **Questions 1 and 2:** answered by the 2026-12-24 Owner decision above (practice repository on remote hosts only; commits on the user's machine stay closed).
+- **Question 3:** settled with Questions 1 and 2; piece 5 is built only when real runs show use.
+
+### Remaining UNKNOWN
+
+What the listed files do not show stays `UNKNOWN`, including the remaining runtime and cost items in §6 (how often Developers use commits and how much they save, whether Codex's sandbox lets a commit through, host `git` availability in the sandbox, Claude or OpenCode behaviour changes, starting-commit time and disk cost, and whether the Owner relies on own Git hooks during publishing), as well as any behaviour in files outside the Task's read list.
