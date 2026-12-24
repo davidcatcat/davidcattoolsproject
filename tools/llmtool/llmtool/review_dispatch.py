@@ -3439,7 +3439,19 @@ def _project_head_passes_test_gate(project_key, task_id, head):
     local = tuple(check for check in declared.checks if check.mode == 'local')
     remote = tuple(check for check in declared.checks if check.mode == 'remote')
     if not local and not remote:
-        return False
+        from . import project_merge_decision
+        try:
+            judged = project_merge_decision.decide_project_github_only_checks(
+                project=project.key, task=task_id, head=head,
+                trust_digest=project.trust_digest, repository=project.slug,
+                checks_result=declared, ci_trust=project.ci_trust)
+        except Exception:
+            raise _GateGithubReadFailed() from None
+        if judged is None:
+            return False
+        if judged.unreadable:
+            raise _GateGithubReadFailed()
+        return judged.allowed
     local_names = tuple(check.name for check in local)
     remote_names = tuple(check.name for check in remote)
     try:
