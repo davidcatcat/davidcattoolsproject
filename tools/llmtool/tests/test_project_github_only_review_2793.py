@@ -116,6 +116,14 @@ class GithubOnlyReviewTests(unittest.TestCase):
     def _answer(self, state):
         if state == 'unreadable':
             return lambda _path: (1, b'', b'synthetic read failure\n')
+        if state == 'auth':
+            return lambda _path: (4, b'', b'')
+        if state in ('403', '404', '500'):
+            return lambda _path: (
+                1, b'{"message":"synthetic refusal"}',
+                f'(HTTP {state})'.encode('ascii'))
+        if state == 'non_object':
+            return lambda _path: (0, b'[]', b'')
         if state == 'failed':
             status, conclusion = 'completed', 'failure'
         elif state == 'running':
@@ -187,6 +195,11 @@ class GithubOnlyReviewTests(unittest.TestCase):
             'failed': REQUIRED,
             'missing': REQUIRED,
             'unreadable': UNREADABLE,
+            'auth': UNREADABLE,
+            '403': UNREADABLE,
+            '404': UNREADABLE,
+            '500': UNREADABLE,
+            'non_object': UNREADABLE,
         }
         for state, code in expected.items():
             with self.subTest(state=state), self._github(state) as fake:
@@ -200,6 +213,11 @@ class GithubOnlyReviewTests(unittest.TestCase):
             'failed': 'REQUIRED_CHECK_FAILED',
             'missing': 'REQUIRED_CHECK_MISSING',
             'unreadable': 'REQUIRED_CHECK_UNKNOWN',
+            'auth': 'REQUIRED_CHECK_UNKNOWN',
+            '403': 'REQUIRED_CHECK_UNKNOWN',
+            '404': 'REQUIRED_CHECK_UNKNOWN',
+            '500': 'REQUIRED_CHECK_UNKNOWN',
+            'non_object': 'REQUIRED_CHECK_UNKNOWN',
         }
         for state, code in expected.items():
             with self.subTest(state=state), self._github(state) as fake:

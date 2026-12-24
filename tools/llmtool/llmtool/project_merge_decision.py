@@ -16,6 +16,7 @@ request has the published commit and before any review or merge decision.
 from collections.abc import Mapping
 from dataclasses import dataclass
 from hashlib import sha256
+import json
 import os
 import re
 import shutil
@@ -158,10 +159,22 @@ def decide_project_github_only_checks(*, project, task, head, trust_digest,
     def read(path, max_bytes):
         nonlocal unreadable
         try:
-            return base_read(path, max_bytes)
+            answer = base_read(path, max_bytes)
         except Exception:
             unreadable = True
             raise
+        if (not isinstance(answer, (bytes, bytearray))
+                or len(answer) > max_bytes):
+            unreadable = True
+        else:
+            try:
+                parsed = json.loads(answer.decode('utf-8'))
+            except Exception:
+                unreadable = True
+            else:
+                if type(parsed) is not dict:
+                    unreadable = True
+        return answer
 
     decision = decide_project_merge(
         checks_result=checks_result, ci_trust=ci_trust, repository=repository,
