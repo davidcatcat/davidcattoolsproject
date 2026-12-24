@@ -21,8 +21,6 @@ from llmtool import cli, worker_dispatch
 from llmtool import task_submission_cli
 from llmtool.task_store import TaskStore, new_id
 from llmtool.task_submission_cli import _record
-from review_trust_fixture import start_module as _start_trust_fixture
-from review_trust_fixture import stop_module as _stop_trust_fixture
 import worker_policy_fixture
 _IMPORT_HOME_PATCH.stop()
 
@@ -31,7 +29,6 @@ SAMPLE_POLICY_TEXT = 'SAMPLE_POLICY_REASON_MARKER_NO_DIGEST_OR_PATH'
 
 
 def setUpModule():
-    _start_trust_fixture()
     global _MODULE_HOME_PATCH
     _MODULE_HOME_PATCH = patch.dict(os.environ, {'HOME': _MODULE_HOME.name})
     _MODULE_HOME_PATCH.start()
@@ -44,7 +41,6 @@ def setUpModule():
 
 def tearDownModule():
     _MODULE_HOME_PATCH.stop()
-    _stop_trust_fixture()
     _MODULE_HOME.cleanup()
 
 
@@ -236,11 +232,17 @@ class WorkerDispatchDeniedMessageTests(unittest.TestCase):
             self.assertNotIn(SAMPLE_POLICY_TEXT, str(raised.exception))
 
             out, err = io.StringIO(), io.StringIO()
-            with patch('llmtool.source_freshness.require_fresh_source'), \
-                    patch.object(task_submission_cli, 'run_task_delegate',
-                                 side_effect=lambda _args: task_submission_cli.run_task_agy_delegate(
-                                     delegate_args, store=self.store)), \
-                    redirect_stdout(out), redirect_stderr(err):
+            function_name, needs_fresh_source = cli.TASK_ACTIONS['delegate']
+            with ExitStack() as cli_stack:
+                if needs_fresh_source:
+                    cli_stack.enter_context(
+                        patch('llmtool.source_freshness.require_fresh_source'))
+                cli_stack.enter_context(patch.object(
+                    task_submission_cli, function_name,
+                    side_effect=lambda _args: task_submission_cli.run_task_agy_delegate(
+                        delegate_args, store=self.store)))
+                cli_stack.enter_context(redirect_stdout(out))
+                cli_stack.enter_context(redirect_stderr(err))
                 status = cli.main([
                     'task', 'delegate', self.task['task_id'],
                     '--provider', 'agy', '--mode', 'direct',
