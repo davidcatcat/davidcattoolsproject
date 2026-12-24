@@ -104,7 +104,11 @@ def _payload(script):
 
 
 class _DirTransport:
-    """Scripted host directory steps (prepare, collect, remove)."""
+    """Scripted host directory steps (prepare, collect, remove).
+
+    As a real host, prepare says that it made a practice repository (#4950)
+    exactly when its last word asks for one.
+    """
 
     def __init__(self, *, entries=None, prepare=None, remove=None):
         self.entries = entries
@@ -124,6 +128,8 @@ class _DirTransport:
             if self.prepare is not None:
                 return subprocess.CompletedProcess(argv, self.prepare, b'', b'')
             reply = {'ok': True, 'directory': words[3], 'commit': words[5]}
+            if words[8:] == ['practice']:
+                reply['practice'] = True
         elif op == 'collect':
             entries = self.entries
             if entries is None:

@@ -11892,18 +11892,26 @@ def _route_runner_takes_keyword(runner, keyword):
 # named host with the run's command decision on from the deployment and proof.
 # The same prompt goes to the Mac when every host is full; that run has no
 # command tool and is told so.
+# #4950: a host run with the command tool has a practice repository
+# (run_remote_claude); every other run that gets this prompt has neither. So
+# the permission to use Git is bound to the command tool.
+_CLAUDE_PRACTICE_GIT = (
+    'When a command tool is offered, your run directory holds a practice repository: '
+    'you may use Git in it, and only in it, commits included, to compare, save and go '
+    'back; only the finished files are taken, committed or not. Without a command tool, '
+    'do not use Git. In every case, do not add a remote address, push, publish in any '
+    'other way, or use network services. ')
 _CLAUDE_COMMAND_TOOL_LIMITS = (
     'Use your file tools. If a command tool is offered (only on a remote host), you may '
     'use it to build what you need and run the project\'s tests inside your run '
-    'directory; otherwise do not run tests. Do not use Git, publish, or use network '
-    'services. ')
+    'directory; otherwise do not run tests. ' + _CLAUDE_PRACTICE_GIT)
 # #4199: the same, for a run under the new settings pair where in-run tests
 # are not allowed at every place with commands on (Selection.in_run_tests).
 _CLAUDE_COMMAND_TOOL_NO_TESTS = (
     'Use your file tools. If a command tool is offered (only on a remote host), you may '
     'use it to build what you need. Do not run tests; state in your report that no '
     'tests ran, because this deployment does not let this run test inside its run '
-    'directory. Do not use Git, publish, or use network services. ')
+    'directory. ' + _CLAUDE_PRACTICE_GIT)
 _CLAUDE_FILE_TOOL_LIMITS = (
     'Use only your file tools. Do not run tests, use Git, publish, or use '
     'network services. ')
@@ -11914,7 +11922,8 @@ def _claude_tool_limits(command_tool, in_run_tests, request_available=False):
 
     ``in_run_tests`` is Selection.in_run_tests(): None (old settings) keeps
     main's text. False with a command tool forbids in-directory tests and
-    may offer a supervisor request.
+    may offer a supervisor request. Each text for a command tool ends with
+    the Git limits of the practice repository (#4950).
     """
     if not command_tool:
         return _CLAUDE_FILE_TOOL_LIMITS
@@ -11922,7 +11931,7 @@ def _claude_tool_limits(command_tool, in_run_tests, request_available=False):
         if request_available:
             return ('Use your file tools. If a command tool is offered (only on a remote '
                     'host), you may use it to build what you need. ' + _REQUEST_TESTS +
-                    'Do not use Git, publish, or use network services. ')
+                    _CLAUDE_PRACTICE_GIT)
         return _CLAUDE_COMMAND_TOOL_NO_TESTS
     return _CLAUDE_COMMAND_TOOL_LIMITS
 

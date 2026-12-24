@@ -25,8 +25,14 @@ def advertise(selection, read_paths, write_paths):
         return False
 
 
-def options(selection, position, host, head, read_paths, write_paths, transport):
-    """Omit the keyword entirely for legacy selections and ineligible hosts."""
+def options(selection, position, host, head, read_paths, write_paths, transport,
+            practice=False):
+    """Omit the keyword entirely for legacy selections and ineligible hosts.
+
+    ``practice`` (#4950, off unless the caller asks) says that this attempt's
+    run directory is prepared with a practice repository, so a request reads
+    that directory as the end of the run does.
+    """
     try:
         place = _place(selection, position)
         if place is None:
@@ -45,7 +51,8 @@ def options(selection, position, host, head, read_paths, write_paths, transport)
             test_commands=commands, test_place=place, timeout=timeout,
             limit=remote_test._FAILURE_EXCERPT_LIMIT, dirs=remote_run_dir,
             summarize=test_request_record.summarize_test_request,
-            run_transport=transport, test_transport=transport)
+            run_transport=transport, test_transport=transport,
+            **({'practice': True} if practice is True else {}))
 
     return {'request_tests': request_tests}
 
