@@ -118,9 +118,12 @@ class SetupInputFieldTests(unittest.TestCase):
 
     def test_wrong_type_in_nested_field_names_field(self):
         document = _base_document()
-        document['developer_routes']['agy']['default_model'] = 42
+        document['developer_routes']['agy']['default_model'] = ['not-a-string-val']
         self._assert_refused_field(
-            document, 'developer_routes.agy.default_model', forbidden=('42',))
+            document,
+            'developer_routes.agy.default_model',
+            forbidden=('not-a-string-val',),
+        )
 
     def test_unknown_name_names_enclosing_section_without_leaking_name(self):
         nested = _base_document()
