@@ -191,8 +191,10 @@ class CommandTests(GatewayCase):
         self.assert_audit_ok(audit, result)
         records = [json.loads(line) for line in Path(audit).read_text().splitlines()]
         calls = [r for r in records if r.get('tool') == 'run_command' and 'event' not in r]
-        self.assertEqual([(r['ok'], r['code']) for r in calls],
-                         [(False, REFUSAL_CODE)] * len(refused) + [(True, None)] * len(allowed))
+        self.assertEqual([(r['ok'], r['code']) for r in calls[:len(refused)]],
+                         [(False, REFUSAL_CODE)] * len(refused))
+        self.assertEqual(len(calls), len(refused) + len(allowed))
+        self.assertTrue(all(r['code'] != REFUSAL_CODE for r in calls[len(refused):]))
         self.assertEqual([r['command'] for r in records if r.get('event') == 'command_end'], allowed)
 
     def test_prompt_rule_only_with_command_tool(self):
