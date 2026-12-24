@@ -17,7 +17,7 @@ _IMPORT_HOME_PATCH = patch.dict(os.environ, {'HOME': _MODULE_HOME.name})
 _IMPORT_HOME_PATCH.start()
 os.environ.pop('XDG_CONFIG_HOME', None)
 os.environ.pop('XDG_STATE_HOME', None)
-from llmtool import cli, own_repository_trust, trust, worker_dispatch
+from llmtool import cli, worker_dispatch
 from llmtool import task_submission_cli
 from llmtool.task_store import TaskStore, new_id
 from llmtool.task_submission_cli import _record
@@ -236,27 +236,10 @@ class WorkerDispatchDeniedMessageTests(unittest.TestCase):
             self.assertNotIn(SAMPLE_POLICY_TEXT, str(raised.exception))
 
             out, err = io.StringIO(), io.StringIO()
-            repo_root = str(Path(cli.__file__).resolve().parents[3])
-            source_trust = trust.TrustConfig(
-                1, repo_root, str(self.root / 'workspaces'), str(self.root / 'tasks'),
-                {'slug': 'davidcatcat/davidcattoolsproject',
-                 'allowed_origins': ('https://github.com/davidcatcat/davidcattoolsproject.git',)},
-                {}, {}, '0' * 64, '1' * 64,
-            )
-            stack.enter_context(patch.object(
-                own_repository_trust, 'load_own_repository_trust',
-                return_value=source_trust))
-            stack.enter_context(patch.object(
-                trust, 'load_trust', return_value=source_trust))
-            if hasattr(cli, 'load_own_repository_trust'):
-                stack.enter_context(patch.object(
-                    cli, 'load_own_repository_trust', return_value=source_trust))
-            if hasattr(cli, 'load_trust'):
-                stack.enter_context(patch.object(
-                    cli, 'load_trust', return_value=source_trust))
-            with patch.object(task_submission_cli, 'run_task_delegate',
-                              side_effect=lambda _args: task_submission_cli.run_task_agy_delegate(
-                                  delegate_args, store=self.store)), \
+            with patch('llmtool.source_freshness.require_fresh_source'), \
+                    patch.object(task_submission_cli, 'run_task_delegate',
+                                 side_effect=lambda _args: task_submission_cli.run_task_agy_delegate(
+                                     delegate_args, store=self.store)), \
                     redirect_stdout(out), redirect_stderr(err):
                 status = cli.main([
                     'task', 'delegate', self.task['task_id'],
