@@ -16,10 +16,13 @@ A new review of a project with a GitHub-mode check starts only when
 ``decide_project_review_checks`` allows it, by command and by task advance.
 It uses the same stored records, signed-in read and trusted workflows as the
 merge decision.
+
+A decision also carries the causes of its unknown GitHub checks, for display
+only: no decision reads them and they take no part in a comparison.
 """
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 import json
 import os
@@ -44,6 +47,9 @@ from .project_git_runner import _base_env
 from .project_head_decision import decide_project_merge
 
 PROJECT_MERGE_RECORD_INVALID = 'PROJECT_MERGE_RECORD_INVALID'
+# The cause shown when a stored check record, not a GitHub check, is unreadable.
+STORED_CHECK_RECORD_UNREADABLE = 'STORED_CHECK_RECORD_UNREADABLE'
+_RECORD_CAUSE = ((None, STORED_CHECK_RECORD_UNREADABLE),)
 # The fixed statement the merge gate gets for a project with no checks.
 NO_CHECKS_SCOPE = 'All automated checks of this project'
 NO_CHECKS_REASON = 'The project is registered with an empty list of checks.'
@@ -54,9 +60,13 @@ _SAFE_PROGRAM = re.compile(r'/[A-Za-z0-9._/+-]{1,1023}\Z')
 
 @dataclass(frozen=True)
 class ProjectMergeDecision(MergeGateDecision):
-    """Keep the machine's review requirement with every decision."""
+    """Keep the machine's review requirement with every decision.
+
+    ``causes`` is as in ``ProjectGithubOnlyCheckDecision``.
+    """
 
     formal_review_required: bool
+    causes: tuple = field(default=(), compare=False)
 
 
 @dataclass(frozen=True)
@@ -64,12 +74,15 @@ class ProjectGithubOnlyCheckDecision:
     """One project's check judgment with GitHub checks, at an exact head.
 
     ``unreadable`` marks a failed stored-record or GitHub read so a caller can
-    distinguish a read failure from a check that did not pass.
+    distinguish a read failure from a check that did not pass.  ``causes``
+    holds a ``(check name, fixed code or None)`` pair for each unknown GitHub
+    check, or one pair without a name for an unreadable stored record.
     """
 
     allowed: bool
     code: str
     unreadable: bool = False
+    causes: tuple = field(default=(), compare=False)
 
 
 def _refuse_read(path, max_bytes=None):
@@ -159,10 +172,20 @@ def _stored_passes(project, task, head, trust_digest, checks, *, env, home):
     return passes
 
 
+def _record_cause(exc):
+    """The cause of a failed record read.
+
+    A record that names other keys was read, so it is not called unreadable.
+    """
+    return (() if getattr(exc, 'code', None) == PROJECT_CHECK_MISMATCHED
+            else _RECORD_CAUSE)
+
+
 def _judge_with_github(*, repository, head, checks_result, ci_trust,
                        formal_pass, formal_review_required, local_results):
     """Judge every check with a fresh GitHub read and note a failed read."""
     unreadable = False
+    causes = []
     base_read = _github_read()
 
     def read(path, max_bytes):
@@ -190,9 +213,10 @@ def _judge_with_github(*, repository, head, checks_result, ci_trust,
         head=head, merge_kind=MERGE_KIND_AUTOMATIC, read=read,
         formal_review_required=formal_review_required,
         formal_pass=formal_pass if formal_review_required else None,
-        local_results=local_results)
+        local_results=local_results, unknown_causes=causes)
     return ProjectGithubOnlyCheckDecision(
-        decision.allowed, decision.code, unreadable=unreadable)
+        decision.allowed, decision.code, unreadable=unreadable,
+        causes=tuple(causes))
 
 
 def decide_project_github_only_checks(*, project, task, head, trust_digest,
@@ -220,9 +244,10 @@ def decide_project_github_only_checks(*, project, task, head, trust_digest,
         if load_project_remote_check_record(
                 project, task, head, trust_digest, env=env, home=home) is not None:
             return refused
-    except (ProjectCheckStoreError, OSError):
+    except (ProjectCheckStoreError, OSError) as exc:
         return ProjectGithubOnlyCheckDecision(
-            False, PROJECT_MERGE_RECORD_INVALID, unreadable=True)
+            False, PROJECT_MERGE_RECORD_INVALID, unreadable=True,
+            causes=_record_cause(exc))
     return _judge_with_github(
         repository=repository, head=head, checks_result=checks_result,
         ci_trust=ci_trust, formal_pass=formal_pass,
@@ -247,17 +272,19 @@ def decide_project_review_checks(*, project, task, head, trust_digest,
             project=project, task=task, head=head, trust_digest=trust_digest,
             repository=repository, checks_result=checks_result,
             ci_trust=ci_trust, env=env, home=home)
-    unreadable = False
+    unreadable, causes = False, ()
     try:
         passes = _stored_passes(project, task, head, trust_digest,
                                 checks_result.checks, env=env, home=home)
     except (ProjectCheckStoreError, OSError) as exc:
         # A record that names other keys was read; it only does not belong.
         unreadable = getattr(exc, 'code', None) != PROJECT_CHECK_MISMATCHED
+        causes = _record_cause(exc)
         passes = None
     if passes is None:
         return ProjectGithubOnlyCheckDecision(
-            False, PROJECT_MERGE_RECORD_INVALID, unreadable=unreadable)
+            False, PROJECT_MERGE_RECORD_INVALID, unreadable=unreadable,
+            causes=causes)
     return _judge_with_github(
         repository=repository, head=head, checks_result=checks_result,
         ci_trust=ci_trust, formal_pass=None, formal_review_required=False,
@@ -296,7 +323,8 @@ def decide_project_task_merge(*, project, task, head, trust_digest, repository,
             formal_review_required=required, env=env, home=home)
         if judged is None:
             return refused
-        return ProjectMergeDecision(judged.allowed, judged.code, required)
+        return ProjectMergeDecision(judged.allowed, judged.code, required,
+                                    causes=judged.causes)
     try:
         passes = _stored_passes(project, task, head, trust_digest,
                                 checks_result.checks, env=env, home=home)
@@ -308,10 +336,12 @@ def decide_project_task_merge(*, project, task, head, trust_digest, repository,
     read = (_github_read()
             if any(check.mode == 'github' for check in checks_result.checks)
             else _refuse_read)
+    causes = []
     decision = decide_project_merge(
         checks_result=checks_result, ci_trust=ci_trust, repository=repository,
         head=head, merge_kind=MERGE_KIND_AUTOMATIC, read=read,
         formal_review_required=required,
         formal_pass=formal_pass if required else None,
-        local_results=passes)
-    return ProjectMergeDecision(decision.allowed, decision.code, required)
+        local_results=passes, unknown_causes=causes)
+    return ProjectMergeDecision(decision.allowed, decision.code, required,
+                                causes=tuple(causes))
