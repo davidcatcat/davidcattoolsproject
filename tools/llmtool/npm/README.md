@@ -193,12 +193,12 @@ A backup holds per-user settings files, but not project settings, Task records,
 a project's trust file, consent, acceptance, or other state files. If an
 install or update is interrupted and the `llmtool` command is missing, run the
 same install command again (`npm install --global --prefix <home>/<prefix>`
-with the same prefix folder as before) to repair it, then check the state with
-`llmtool doctor` and `llmtool lifecycle inventory`. If the command still runs
-but the package is incomplete, the commands that write user files refuse with an
-`LLMTOOL_ARTIFACT_*` code until the complete package is installed again;
-`llmtool doctor` and `llmtool lifecycle inventory` check the state. The same
-steps are in `llmtool guide install-guide`.
+with the same prefix folder as before) to repair it. If the command can still
+be started but the package is incomplete, the commands that write user files
+refuse with an `LLMTOOL_ARTIFACT_*` code until the package is installed again
+completely. In both cases, check the state afterwards with `llmtool doctor` and
+`llmtool lifecycle inventory`. The same steps are in
+`llmtool guide install-guide`.
 
 ## Taking it away
 
