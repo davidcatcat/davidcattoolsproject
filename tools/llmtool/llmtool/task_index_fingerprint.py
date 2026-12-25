@@ -46,6 +46,51 @@ def whole_package_fingerprint(package=None):
     return _hash_sources(pkg, pkg.glob('*.py'))
 
 
+def _all_python_in_package(package):
+    """Every ``*.py`` file of the package, subfolders included."""
+    return [path for path in package.rglob('*.py') if path.is_file()]
+
+
+def _all_sources_hash(package):
+    """Hash names and contents of every Python file of the package."""
+    return _hash_sources(package, _all_python_in_package(package))
+
+
+def _kept_modules(package, kept):
+    """Validated package-relative module names from an index extra part, or None."""
+    if type(kept) is not dict or set(kept) != {'hash', 'modules'}:
+        return None
+    kept_hash = kept.get('hash')
+    modules = kept.get('modules')
+    if type(kept_hash) is not str or type(modules) is not list or not modules:
+        return None
+    pkg_resolved = package.resolve()
+    names = []
+    for name in modules:
+        if type(name) is not str or not name or '\\' in name:
+            return None
+        parts = name.split('/')
+        if any(part in ('', '.', '..') for part in parts):
+            return None
+        rel = Path(name)
+        if rel.is_absolute() or rel.suffix != '.py':
+            return None
+        try:
+            resolved = (package / rel).resolve()
+        except Exception:
+            return None
+        if resolved != pkg_resolved and pkg_resolved not in resolved.parents:
+            return None
+        if not resolved.is_file():
+            return None
+        names.append(name)
+    if len(set(names)) != len(names):
+        return None
+    if any(root_rel not in names for root_rel, _ in _ROOT_SPECS):
+        return None
+    return tuple(sorted(names))
+
+
 def _resolve_module_file(package, parts):
     """Resolve package-relative module ``parts`` to a relative POSIX ``.py`` path."""
     if not parts:
@@ -315,9 +360,9 @@ def covered_modules(package=None):
 
 
 # Per-process cache: resolved package path -> (covered modules, stat signature,
-# fingerprint). Keyed by the covered files' stat signatures so an unchanged set
-# is never parsed again, while any covered-file change recomputes it. Nothing
-# is written to disk and nothing survives the process.
+# fingerprint, (all-sources hash, sorted modules)). Keyed by the covered files'
+# stat signatures so an unchanged set is never parsed again, while any
+# covered-file change recomputes it. Nothing survives the process.
 _FINGERPRINT_CACHE = {}
 
 
@@ -331,11 +376,14 @@ def _stat_signature(package, covered):
     return tuple(signature)
 
 
-def validator_fingerprint(package=None):
+def validator_fingerprint(package=None, kept=None):
     """Hash the derived covered modules, or fall back to whole-package hash.
 
     Within one process the fingerprint is reused for an unchanged covered set:
     later calls compare only the stat signature and do not parse the sources.
+    ``kept`` is an optional index extra part ``{'hash', 'modules'}``: when the
+    hash of every package Python file matches, its module list is used without
+    parsing; otherwise the list is derived as usual.
     """
     pkg = _package_dir(package)
     cache_key = str(pkg)
@@ -347,14 +395,60 @@ def validator_fingerprint(package=None):
         except Exception:
             pass
     try:
-        modules = covered_modules(pkg)
+        hint = None
+        if kept is not None:
+            kept_hash = kept.get('hash') if type(kept) is dict else None
+            modules = _kept_modules(pkg, kept)
+            if modules is not None:
+                try:
+                    current_hash = _all_sources_hash(pkg)
+                except Exception:
+                    current_hash = None
+                if current_hash is not None and current_hash == kept_hash:
+                    hint = (current_hash, modules)
+        if hint is None:
+            try:
+                hash_before = _all_sources_hash(pkg)
+            except Exception:
+                hash_before = None
+            modules = tuple(sorted(covered_modules(pkg)))
+            if hash_before is not None:
+                try:
+                    hash_after = _all_sources_hash(pkg)
+                except Exception:
+                    hash_after = None
+                if hash_before == hash_after:
+                    hint = (hash_before, modules)
         before = _stat_signature(pkg, modules)
         fingerprint = _hash_sources(pkg, (pkg / rel for rel in modules))
         if before == _stat_signature(pkg, modules):
-            _FINGERPRINT_CACHE[cache_key] = (modules, before, fingerprint)
+            _FINGERPRINT_CACHE[cache_key] = (
+                frozenset(modules), before, fingerprint, hint)
         else:
             _FINGERPRINT_CACHE.pop(cache_key, None)
         return fingerprint
     except Exception:
         _FINGERPRINT_CACHE.pop(cache_key, None)
         return whole_package_fingerprint(pkg)
+
+
+def index_hint(package=None, fingerprint=None):
+    """The `{'hash', 'modules'}` extra part for the current package, or None.
+
+    Returned only when this process has a successful, still-current fingerprint
+    derivation for ``package`` (matching ``fingerprint`` when given).
+    """
+    pkg = _package_dir(package)
+    cached = _FINGERPRINT_CACHE.get(str(pkg))
+    if cached is None or len(cached) < 4 or cached[3] is None:
+        return None
+    modules, signature, cached_fingerprint, hint = cached[0], cached[1], cached[2], cached[3]
+    if fingerprint is not None and cached_fingerprint != fingerprint:
+        return None
+    try:
+        if _stat_signature(pkg, modules) != signature:
+            return None
+    except Exception:
+        return None
+    all_hash, module_names = hint
+    return {'hash': all_hash, 'modules': list(module_names)}
