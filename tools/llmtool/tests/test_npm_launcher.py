@@ -7,6 +7,7 @@ or published, and no network is used.
 
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -250,10 +251,16 @@ class MissingCoreTests(_LauncherCase):
 
 
 class PackageMetadataTests(unittest.TestCase):
-    def test_package_json_is_a_placeholder_without_scripts_or_dependencies(self):
+    def test_package_json_names_the_release_and_stays_private(self):
         package = json.loads((_NPM / 'package.json').read_text(encoding='utf-8'))
-        self.assertEqual(package['name'], 'llmtool-placeholder')
-        self.assertEqual(package['version'], '0.0.0-placeholder')
+        self.assertEqual(package['name'], '@davidcatcat/llmtool')
+        self.assertEqual(package['version'], '0.1.0')
+        self.assertNotIn('placeholder', package['description'].lower())
+        self.assertEqual(package['license'], 'MIT')
+        self.assertEqual(package['repository'], {
+            'type': 'git', 'url': 'git+https://github.com/davidcatcat/llmtool.git'})
+        self.assertEqual(package['publishConfig'], {'access': 'public'})
+        # Taken out only after the Owner's release GO.
         self.assertIs(package['private'], True)
         self.assertEqual(package['engines'], {'node': '>=20'})
         self.assertEqual(package['os'], ['darwin', 'linux'])
@@ -263,6 +270,24 @@ class PackageMetadataTests(unittest.TestCase):
         for key in ('scripts', 'dependencies', 'devDependencies', 'optionalDependencies',
                     'peerDependencies'):
             self.assertNotIn(key, package)
+
+    def test_licence_text_is_mit_with_the_copyright_line(self):
+        lines = (_NPM / 'LICENSE').read_text(encoding='utf-8').splitlines()
+        self.assertEqual(lines[0], 'MIT License')
+        self.assertEqual(lines[2], 'Copyright (c) 2026 davidcatcat')
+
+    def test_readme_names_the_package_and_has_no_placeholder(self):
+        text = (_NPM / 'README.md').read_text(encoding='utf-8')
+        self.assertNotRegex(text, r'(?i)placeholder|PACKAGE_NAME')
+        commands = re.findall(r'^ *npm (?:un)?install .*$', text, re.MULTILINE)
+        self.assertEqual(len(commands), 4)
+        for command in commands:
+            self.assertRegex(command, r" '@davidcatcat/llmtool(?:@<[a-z-]+>)?'$")
+        # npm shows the text away from the repository, so no link is relative.
+        self.assertNotRegex(text, r'\]\((?!https://)')
+        self.assertIn('`llmtool guide install-guide`', text)
+        self.assertNotIn('a13-install-guide-draft', text)
+        self.assertIn('https://github.com/davidcatcat/llmtool/issues', text)
 
 
 if __name__ == '__main__':

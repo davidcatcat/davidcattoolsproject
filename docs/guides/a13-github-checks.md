@@ -4,13 +4,12 @@ This page explains how a registered project names checks that run on GitHub
 instead of running a command locally on your machine. It describes the two
 parts of a project's registration settings that work together: `ci_trust` and
 the entries in `checks` whose `mode` is `"github"`. Put both parts in the
-project config file described in the [install guide](./a13-install-guide-draft.md)
+project config file described in the [install guide](./install-guide.md)
 (Step 6, "Register a project").
 
 **Shown in run R2.** In [run R2](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649),
 one registered project with one GitHub check was merged after a `push` workflow
-run passed at the exact head commit. The rules below are what the code on main
-does.
+run passed at the exact head commit.
 
 ## When GitHub checks fit, and when a local check is simpler
 
@@ -97,8 +96,8 @@ four fields:
     appear only once across all workflows' `code_check` and `docs_check`
     fields.
 - `not_run_checks` — a list of 0 to 8 unique short check names (1 to 100
-  characters, no control characters). In the code read for this page it is
-  shape-checked only and is not used by the GitHub check reader.
+  characters, no control characters). Only its shape is checked; the
+  GitHub check reader does not use it.
 
 If `ci_trust` does not satisfy these rules, the coverage check treats it as
 covering no GitHub check, so any `"mode": "github"` check is refused with
@@ -281,7 +280,7 @@ repository, then try the advance again.
 ## When a check does not count: `check_causes`
 
 When a check does not count, the answer of `llmtool task advance <task-id>`
-refuses with `REQUIRED_CHECK_UNKNOWN` and, since pull request 5066, carries a
+refuses with `REQUIRED_CHECK_UNKNOWN` and carries a
 field `check_causes`: a list with the configured name of each check that did
 not count and a fixed cause code, or `null` for a cause outside the fixed
 lists (`task_advance.py` `_with_check_causes`; the plan answer shows the same
@@ -299,9 +298,9 @@ entry. Codes in one row are handled the same way.
 |---|---|---|
 | `GITHUB_RUN_BINDING_EVENT_NOT_PUSH` | The workflow run behind the check was started by an event other than `push` (for example `pull_request`), so it does not prove that the workflow tested the exact head commit (`github_run_binding.py` `run_binding`). | Change the workflow trigger on the target branch to `push` (covering Task branches) and start a new Task from there, as [What to look up on GitHub first](#what-to-look-up-on-github-first) says. The old Task's commit still holds the old workflow file, so no `push` run can come for it. |
 | `GITHUB_RUN_BINDING_CHECK_HEAD_MISMATCH`, `GITHUB_RUN_BINDING_RUN_HEAD_MISMATCH` | The check run, or the workflow run behind it, names a commit other than the exact published head. | Let the workflow run on a `push` at the exact published head, then run `llmtool task advance <task-id>` again; if the published head cannot get such a run, publish a new head through the Task flow and advance again. |
-| `GITHUB_RUN_BINDING_WORKFLOW_MISMATCH` | The workflow run names a workflow file path other than the configured `ci_trust.workflows[].path`. | Make the workflow file path in the repository match the configured path (and the `github_check` name match the check) on the target branch, then start a new Task from there. `ci_trust` cannot be changed by `project update`; if the registration named the wrong path, register a new project under a new key with the right `ci_trust`. |
-| `GITHUB_RUN_BINDING_REPOSITORY_MISMATCH`, `GITHUB_RUN_BINDING_HEAD_REPOSITORY_MISMATCH` | The workflow run's repository, or its head repository, is not the registered repository (for example the check comes from a fork). | Confirm that the workflow runs in the registered repository itself, not a fork; if the project registration named the wrong repository, register the correct project under a new key and start a new Task there. |
-| `GITHUB_RUN_BINDING_APP_MISMATCH` | The check run comes from a GitHub app other than the trusted `github_actions_app_id`. | Confirm that the check is a GitHub Actions check and that `ci_trust.github_actions_app_id` is `15368`; if the registration has the wrong app id, register a new project under a new key with the right `ci_trust`. |
+| `GITHUB_RUN_BINDING_WORKFLOW_MISMATCH` | The workflow run names a workflow file path other than the configured `ci_trust.workflows[].path`. | Make the workflow file path in the repository match the configured path (and the `github_check` name match the check) on the target branch, then start a new Task from there. `ci_trust` cannot be changed by `project update`; if the registration named the wrong path, end the Tasks of the project, take it off the list with `llmtool project unregister`, then register it again under a new key with the right `ci_trust` (all steps are in [section 5 of the refusal guide](./a13-project-refusals.md#5-taking-a-project-off-the-list)); while it is still on the list, the new registration is refused with `PROJECT_IDENTITY_COLLISION`. |
+| `GITHUB_RUN_BINDING_REPOSITORY_MISMATCH`, `GITHUB_RUN_BINDING_HEAD_REPOSITORY_MISMATCH` | The workflow run's repository, or its head repository, is not the registered repository (for example the check comes from a fork). | Confirm that the workflow runs in the registered repository itself, not a fork; if the project registration named the wrong repository, end the Tasks of the project, take it off the list with `llmtool project unregister`, then register it again under a new key with the right repository (all steps are in [section 5 of the refusal guide](./a13-project-refusals.md#5-taking-a-project-off-the-list)); while it is still on the list, the new registration is refused with `PROJECT_IDENTITY_COLLISION`. Then start a new Task there. |
+| `GITHUB_RUN_BINDING_APP_MISMATCH` | The check run comes from a GitHub app other than the trusted `github_actions_app_id`. | Confirm that the check is a GitHub Actions check and that `ci_trust.github_actions_app_id` is `15368`; if the registration has the wrong app id, end the Tasks of the project, take it off the list with `llmtool project unregister`, then register it again under a new key with the right `ci_trust` (all steps are in [section 5 of the refusal guide](./a13-project-refusals.md#5-taking-a-project-off-the-list)); while it is still on the list, the new registration is refused with `PROJECT_IDENTITY_COLLISION`. |
 | `GITHUB_RUN_BINDING_NO_RUN` | The workflow-runs listing for the check run's check suite holds no workflow run (`github_run_binding.py` `run_binding`). | Confirm that the check comes from an Actions workflow run on `push` at the exact head and still appears under that run's check suite on GitHub; run the workflow again and then run `llmtool task advance <task-id>` again. If the check comes from another source, configure a check that a trusted workflow covers. |
 | `GITHUB_RUN_BINDING_INCOMPLETE`, `GITHUB_RUN_BINDING_AMBIGUOUS`, `GITHUB_RUN_BINDING_SUITE_MISMATCH`, `GITHUB_RUN_BINDING_INVALID` | GitHub's answer for the check run or workflow run was incomplete, held more than one workflow run, named another check suite, or was malformed. | Inspect the check run and workflow run on GitHub, then run `llmtool task advance <task-id>` again. Keep the code and report it if it repeats. |
 | `GITHUB_CHECK_READER_PERMISSION_DENIED` | GitHub refused the read for lack of permission or authentication (`github_check_reader.py` `read_check_result`). | Check the AI account's `gh` sign-in in `<home>/.config/gh-ai` and its access to the repository as described in the install guide, then run `llmtool task advance <task-id>` again. |
@@ -320,5 +319,8 @@ change `ci_trust`: a config file that names `ci_trust` is refused with
 update config and keep only `checks`, `data_class` or `allowed_providers`.
 Therefore `ci_trust` (the mode, app id, trusted workflow paths, workflow covers
 and runner settings) has to be right at registration; only the `checks` list
-can be changed later by an update. Any update also makes existing
+can be changed later by an update. To register again with another `ci_trust`,
+follow the steps in
+[section 5 of the refusal guide](./a13-project-refusals.md#5-taking-a-project-off-the-list).
+Any update also makes existing
 external-write consent lapse, so consent must be granted again after it.

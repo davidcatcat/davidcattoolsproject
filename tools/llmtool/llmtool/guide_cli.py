@@ -25,7 +25,7 @@ GUIDE_PAGES = (
     'a13-github-checks.md',
     'optional-user-settings.md',
     'ai-program-sign-in.md',
-    'a13-install-guide-draft.md',
+    'install-guide.md',
 )
 GUIDE_FILES = GUIDE_PAGES
 PACKED_GUIDES_DIR = 'python/llmtool/guides'

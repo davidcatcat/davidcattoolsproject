@@ -1,8 +1,16 @@
 {
-  "name": "llmtool-placeholder",
-  "version": "0.0.0-placeholder",
-  "description": "npm launcher for the llmtool Python core. Name and version are placeholders until the Owner release decision.",
+  "name": "@davidcatcat/llmtool",
+  "version": "0.1.0",
+  "description": "npm launcher for the llmtool Python core.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/davidcatcat/llmtool.git"
+  },
   "private": true,
+  "publishConfig": {
+    "access": "public"
+  },
   "engines": {
     "node": ">=20"
   },

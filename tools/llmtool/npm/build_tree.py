@@ -18,7 +18,7 @@ _GUIDE_FILES = (
     'a13-github-checks.md',
     'optional-user-settings.md',
     'ai-program-sign-in.md',
-    'a13-install-guide-draft.md',
+    'install-guide.md',
 )
 
 ALLOWLIST_PATTERNS = (
@@ -34,7 +34,7 @@ ALLOWLIST_PATTERNS = (
     'docs/guides/a13-github-checks.md',
     'docs/guides/optional-user-settings.md',
     'docs/guides/ai-program-sign-in.md',
-    'docs/guides/a13-install-guide-draft.md',
+    'docs/guides/install-guide.md',
     'policy.json',
     'pyproject.toml',
 )
@@ -65,7 +65,7 @@ _REQUIRED_FILES = (
     'docs/guides/a13-github-checks.md',
     'docs/guides/optional-user-settings.md',
     'docs/guides/ai-program-sign-in.md',
-    'docs/guides/a13-install-guide-draft.md',
+    'docs/guides/install-guide.md',
     'policy.json',
     'pyproject.toml',
 )

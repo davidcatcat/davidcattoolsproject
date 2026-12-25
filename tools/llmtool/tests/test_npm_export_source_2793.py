@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -27,13 +28,22 @@ def _load_export_source():
 export_mod = _load_export_source()
 build_tree_mod = export_mod.build_tree
 
+# The export module above puts the npm folder on the import path.
+import pack_manifest  # noqa: E402
+import release_preflight  # noqa: E402
+
 _PREFIX = 'tools/llmtool/'
 _NPM_FILES = tuple(
     _PREFIX + 'npm/' + name
     for name in ('build_tree.py', 'vendor_yaml.py', 'pack_manifest.py',
                  'release_preflight.py', 'python_bootstrap.py',
-                 'package.json', 'bin/llmtool.js')
+                 'package.json', 'bin/llmtool.js', 'LICENSE', 'README.md')
 )
+# Export path of each copy at the top -> the stored file it holds.
+_TOP_COPIES = {
+    'LICENSE': 'tools/llmtool/npm/LICENSE',
+    'README.md': 'tools/llmtool/npm/README.md',
+}
 # The helper refuses unless the commit holds the files it runs with.
 _RUNNING = {
     'tools/llmtool/npm/export_source.py': NPM / 'export_source.py',
@@ -126,11 +136,12 @@ class ExportSourceTests(unittest.TestCase):
         out = self.tmp / 'export'
         paths, _ = export_mod.export_source(self.src, self.commit, out)
 
-        expected = sorted((*_PRODUCT, *_NPM_FILES))
+        expected = sorted((*_PRODUCT, *_NPM_FILES, *_TOP_COPIES))
         self.assertEqual(paths, expected)
         self.assertEqual(
             _snapshot(out),
-            {rel: (self.repo / rel).read_bytes() for rel in expected},
+            {rel: (self.repo / _TOP_COPIES.get(rel, rel)).read_bytes()
+             for rel in expected},
         )
 
         from_commit = self.tmp / 'tree_commit'
@@ -189,7 +200,8 @@ class ExportSourceTests(unittest.TestCase):
 
     def test_link_or_missing_file_is_refused(self):
         for rel in ('tools/llmtool/llmtool/subpkg/helper.py',
-                    'tools/llmtool/npm/vendor_yaml.py'):
+                    'tools/llmtool/npm/vendor_yaml.py',
+                    *_TOP_COPIES.values()):
             with self.subTest(link=rel):
                 path = self.repo / rel
                 data = path.read_bytes()
@@ -246,6 +258,25 @@ class ExportSourceTests(unittest.TestCase):
         link.symlink_to(empty)
         self.assertRefused(self.commit, out=link)
         self.assertEqual(list(empty.iterdir()), [])
+
+
+
+class PackageFolderTests(unittest.TestCase):
+    def test_finished_folder_has_only_the_private_finding(self):
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        tree = Path(holder.name).resolve() / 'tree'
+        # The steps and their order are those of the release build page.
+        build_tree_mod.build_tree(NPM.parent, tree)
+        for name in ('__init__.py', 'LICENSE'):
+            _write(tree / 'python' / '_vendor' / 'yaml' / name, b'# made up\n')
+        for name in ('package.json', 'LICENSE', 'README.md',
+                     'python_bootstrap.py'):
+            shutil.copyfile(NPM / name, tree / name)
+        shutil.copytree(NPM / 'bin', tree / 'bin')
+        self.assertRegex(pack_manifest.write_manifest(tree), r'\A[0-9a-f]{64}\Z')
+        self.assertEqual(release_preflight.preflight(tree),
+                         [release_preflight.PRIVATE_TRUE])
 
 
 if __name__ == '__main__':

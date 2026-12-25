@@ -4,7 +4,7 @@ Status: **DRAFT**. Docs only. Nothing in this note authorizes a build or public 
 
 Tracking issue: [#2793](https://github.com/davidcatcat/davidcattoolsproject/issues/2793); launcher ruling relayed at [#2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-7284446768).
 
-Source inspection basis: [A13.4 packaging resources design](../design/a13-4-packaging-resources-design.md), [A13 npm launcher design](../design/a13-npm-launcher-design.md), [A13.6 gap note](../design/a13-6-gap-on-main-2793.md), [clean-machine check](./a13-4-clean-machine-check.md), [llmtool ROADMAP](../../tools/llmtool/ROADMAP.md), and the npm helpers `tools/llmtool/npm/build_tree.py`, `tools/llmtool/npm/vendor_yaml.py`, `tools/llmtool/npm/pack_manifest.py`, `tools/llmtool/npm/release_preflight.py` and `tools/llmtool/npm/package.json`, together with the relayed launcher ruling linked above. Facts in this note come only from those read files and the relayed launcher ruling; anything not settled there is marked `UNKNOWN`. Code references name file and function only, without line anchors.
+Source inspection basis: [A13.4 packaging resources design](../design/a13-4-packaging-resources-design.md), [A13 npm launcher design](../design/a13-npm-launcher-design.md), [A13.6 gap note](../design/a13-6-gap-on-main-2793.md), [clean-machine check](./a13-4-clean-machine-check.md), [llmtool ROADMAP](../../tools/llmtool/ROADMAP.md), and the npm helpers `tools/llmtool/npm/build_tree.py`, `tools/llmtool/npm/vendor_yaml.py`, `tools/llmtool/npm/pack_manifest.py`, `tools/llmtool/npm/release_preflight.py`, `tools/llmtool/npm/package.json`, `tools/llmtool/npm/LICENSE` and `tools/llmtool/npm/README.md`, together with the relayed launcher ruling linked above. Facts in this note come only from those read files and the relayed launcher ruling; anything not settled there is marked `UNKNOWN`. Code references name file and function only, without line anchors.
 
 ## Non-authorization and release gates
 
@@ -24,7 +24,7 @@ The helpers named in these steps are on main. The exact commands for the file st
   ```
   `<commit>` is the exact full commit id and `<source>` an empty or absent folder outside the repository. The helper refuses and writes nothing when the `export_source.py`, `build_tree.py` or `artifact_manifest.py` it runs with differs from the one in that commit or is missing there.
 - **Prints:** the written paths in order and, as the last line, one SHA-256 digest over all paths, sizes and file digests, so that a person can approve exactly this source. A refusal exits 1 with an `error:` line.
-- **No permission:** running it publishes nothing and is no permission to publish. The licence text, the README and the names are not in the export; they are added in the release step.
+- **No permission:** running it publishes nothing and is no permission to publish. The licence text and the README of the npm folder are in the export twice with the same bytes: at their place in `tools/llmtool/npm` and as `LICENSE` and `README.md` at the top. The helper refuses and writes nothing when one of them is missing in the commit or is no regular file. The `README.md` at the top of this repository is not exported.
 
 ### 1. Build the packed Python tree with the tree builder
 
@@ -44,9 +44,9 @@ The helpers named in these steps are on main. The exact commands for the file st
 
 ### 3. Copy `package.json`, `python_bootstrap.py` and `bin` into the tree root by hand
 
-- **Helper:** none; these files are copied by hand from `tools/llmtool/npm` (`package.json`, `python_bootstrap.py`, and the `bin` directory) with the command in item 2 of [clean-machine Step 1a](./a13-4-clean-machine-check.md#1a-pack-the-npm-artifact). This guide puts PyYAML before the hand copy; both only add files, and the manifest in step 4 must run after both.
-- **Inputs:** `tools/llmtool/npm/package.json`, `tools/llmtool/npm/python_bootstrap.py`, `tools/llmtool/npm/bin`, and `<tree>` from step 1.
-- **Outputs:** `<tree>/package.json`, `<tree>/python_bootstrap.py`, and `<tree>/bin/`, with the launcher entry `bin/llmtool.js`; the copy prints nothing when it succeeds. The copied `package.json` still has placeholder `name` and `version`, `"private": true`, and no licence field; those are set only in the release step after the Owner's decision.
+- **Helper:** none; these files are copied by hand from `tools/llmtool/npm` (`package.json`, `LICENSE`, `README.md`, `python_bootstrap.py`, and the `bin` directory) with the command in item 2 of [clean-machine Step 1a](./a13-4-clean-machine-check.md#1a-pack-the-npm-artifact). This guide puts PyYAML before the hand copy; both only add files, and the manifest in step 4 must run after both.
+- **Inputs:** `tools/llmtool/npm/package.json`, `tools/llmtool/npm/LICENSE`, `tools/llmtool/npm/README.md`, `tools/llmtool/npm/python_bootstrap.py`, `tools/llmtool/npm/bin`, and `<tree>` from step 1.
+- **Outputs:** `<tree>/package.json`, `<tree>/LICENSE`, `<tree>/README.md`, `<tree>/python_bootstrap.py`, and `<tree>/bin/`, with the launcher entry `bin/llmtool.js`; the copy prints nothing when it succeeds. The copied `package.json` has the name `@davidcatcat/llmtool`, the version `0.1.0`, the licence `MIT`, a `repository` entry with the address `git+https://github.com/davidcatcat/llmtool.git`, and a `publishConfig` entry with public access, because a scoped package is private otherwise. It still has `"private": true`, which is taken out only after the Owner's release GO.
 - **Stopping answers:** a failed copy exits nonzero; there is no helper refusal code. The next step refuses a missing or unreadable `package.json` with `ARTIFACT_MANIFEST_UNREADABLE`.
 - **Evidence:** the list of copied files, their source paths, and the tree path. Nothing in this step has been run.
 
@@ -73,16 +73,16 @@ The helpers named in these steps are on main. The exact commands for the file st
   - Rebuild the tree or rewrite the manifest over the finished files: `NPM_RELEASE_MANIFEST_MISSING`, `NPM_RELEASE_MANIFEST_UNREADABLE`, `NPM_RELEASE_MANIFEST_INVALID`, `NPM_RELEASE_MANIFEST_FILE_MISSING`, `NPM_RELEASE_MANIFEST_FILE_CHANGED`, `NPM_RELEASE_FILE_UNLISTED`.
   - Re-run `pack_manifest.py` after `package.json` is final: `NPM_RELEASE_INSTALL_METADATA_MISSING`, `NPM_RELEASE_INSTALL_METADATA_UNREADABLE`, `NPM_RELEASE_INSTALL_METADATA_NAME_MISMATCH`, `NPM_RELEASE_INSTALL_METADATA_VERSION_MISMATCH`, `NPM_RELEASE_INSTALL_METADATA_DIGEST_MISMATCH`.
   - Clean answer: `NPM_RELEASE_NO_FINDINGS`, exit 0, no permission to release.
-- **Present `package.json` findings on purpose:** the checked-in `tools/llmtool/npm/package.json` gives `NPM_RELEASE_NAME_PLACEHOLDER`, `NPM_RELEASE_VERSION_PLACEHOLDER`, `NPM_RELEASE_PRIVATE_TRUE`, and `NPM_RELEASE_LICENSE_MISSING`, and the top-level licence text is absent so `NPM_RELEASE_LICENSE_TEXT_MISSING` also appears, because the name, version, `private` entry, and licence are set only in the release step after the Owner's decision. When those are set, run `pack_manifest.py` and this check again before packing.
+- **Present `package.json` finding on purpose:** a folder finished as in steps 1–4 gives only `NPM_RELEASE_PRIVATE_TRUE`, because the `private` entry is taken out only after the Owner's release GO. When it is taken out, run `pack_manifest.py` and this check again before packing.
 - **Outputs:** the finding codes and exit status, or `NPM_RELEASE_NO_FINDINGS` on a clean run.
 - **Evidence:** command, exit status, and printed codes, with no file content or secret. Nothing in this step has been run; no clean result is claimed.
 
 ### 6. Pack the tree with npm
 
 - **Helper:** npm's pack command; no repository helper wraps it. The command is item 5 of [clean-machine Step 1a](./a13-4-clean-machine-check.md#1a-pack-the-npm-artifact).
-- **Inputs:** the finished `<tree>` from step 4, after step 5 reports no unexpected finding; `package.json` declares the `files` allowlist `bin`, `python_bootstrap.py`, `python`, and `artifact-manifest.json`.
-- **Outputs:** the local `.tgz` tarball written by npm and the npm output lines including the tarball filename.
-- **Stopping answers:** a nonzero pack exit; there is no repository refusal code. Do not pack while step 5 reports a finding.
+- **Inputs:** the finished `<tree>` from step 4, after step 5 reports no finding other than `NPM_RELEASE_PRIVATE_TRUE`; `package.json` declares the `files` allowlist `bin`, `python_bootstrap.py`, `python`, and `artifact-manifest.json`; npm packs `package.json`, `LICENSE` and `README.md` without an entry there.
+- **Outputs:** the local tarball `davidcatcat-llmtool-0.1.0.tgz` written by npm and the npm output lines including the tarball filename.
+- **Stopping answers:** a nonzero pack exit; there is no repository refusal code. Do not pack while step 5 reports any other finding. A tarball packed while `NPM_RELEASE_PRIVATE_TRUE` is left is for the local check in step 7 only and is not the one to publish.
 - **Evidence:** exit status, `npm pack` output lines with the tarball filename and local paths redacted, and the recorded tarball digest or integrity. Nothing in this step has been run.
 
 ### 7. Install the packed tarball locally and check the launcher
@@ -97,8 +97,8 @@ The helpers named in these steps are on main. The exact commands for the file st
 ### 8. Publish only after the Owner release GO and a package-name check
 
 - **Helper:** none on main for publication; no publication command is authorized or run here.
-- **Inputs:** the verified tarball and evidence from steps 1–7, explicit Owner release GO, and a separate package-name availability check. In the release step after the Owner's decision, the package name and version are set, `"private": true` is removed, the licence field and licence text are added, and steps 4–7 are repeated before publication; this guide proposes no package name, no version, and no date.
-- **npm README:** the release step copies the [npm README draft](./a13-npm-readme-draft.md) text into the package as `README.md`.
+- **Inputs:** the verified tarball and evidence from steps 1–7, explicit Owner release GO, and a separate package-name availability check. The Owner chose the public repository `davidcatcat/llmtool`, the package name `@davidcatcat/llmtool`, the version `0.1.0`, the licence MIT, and the npm account `davidcatcat`; that choice is no release GO. After the GO, `"private": true` is taken out, and steps 4–7 are repeated before publication, with no finding left in step 5; this guide proposes no date.
+- **npm README:** the text is [tools/llmtool/npm/README.md](../../tools/llmtool/npm/README.md), copied into the package in step 3.
 - **Outputs:** the published npm package only after GO; not performed, and nothing in this note claims a released package.
 - **Stopping answers:** no fixed helper code exists on main; missing Owner release GO, a missing package-name availability check, or any release check finding stops publication.
 - **Evidence:** relayed Owner release GO record (`actor=PM`), package-name availability check record, published package name, version and dist-tag, and npm integrity and provenance record. None exists yet; publication has never been run.
