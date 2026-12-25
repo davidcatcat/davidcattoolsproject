@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -23,6 +24,12 @@ PARENT = '3' * 32
 REPAIR_TASK = '4' * 32
 GOOD = '5' * 32
 BROKEN = '6' * 32
+CHAIN_OLD = '7' * 32
+CHAIN_MID = '8' * 32
+CHAIN_NEW = '9' * 32
+MISSING_CREATED = 'a1' + '0' * 30
+MISSING_DEVELOPER = 'b1' + '0' * 30
+MISSING_PUBLISHED = 'c1' + '0' * 30
 
 
 class BoardDataTests(unittest.TestCase):
@@ -236,6 +243,151 @@ class BoardDataTests(unittest.TestCase):
         self.assertEqual(document['cards'], [])
         self.assertEqual(document['problem'], board_data.PROBLEM_STORE_UNREADABLE)
         self.assertEqual(document['schema_version'], 1)
+
+    def test_since_is_recorded_start_of_present_step(self):
+        self.write_record(QUEUED, {
+            'request': 'Queued task',
+            'created_at': '2026-01-01T01:02:03Z',
+            'updated_at': '2026-01-02T01:02:03Z',
+        })
+        self.write_record(DEVELOPING, {
+            'request': 'Developing task',
+            'created_at': '2026-01-01T01:02:03Z',
+            'updated_at': '2026-01-02T01:02:03Z',
+            'developer': {'state': 'DEVELOPER_PENDING',
+                          'created_at': '2026-01-03T04:05:06Z'},
+        })
+        self.write_record(TESTING, {
+            'request': 'Testing task',
+            'created_at': '2026-01-01T01:02:03Z',
+            'updated_at': '2026-01-02T01:02:03Z',
+            'developer': {'state': 'DEVELOPER_RESPONDED',
+                          'created_at': '2026-01-03T04:05:06Z'},
+            'published_pr': {'pr': 7, 'head_sha': 'a' * 40,
+                             'recorded_at': '2026-01-04T07:08:09Z'},
+        })
+        self.write_record(REVIEW, {
+            'request': 'Review task',
+            'created_at': '2026-01-01T01:02:03Z',
+            'updated_at': '2026-01-02T01:02:03Z',
+            'developer': {'state': 'DEVELOPER_RESPONDED',
+                          'created_at': '2026-01-03T04:05:06Z'},
+        })
+        self.write_record(MISSING_CREATED, {'request': 'Queued without time'})
+        self.write_record(MISSING_DEVELOPER, {
+            'request': 'Developing without time',
+            'developer': {'state': 'DEVELOPER_PENDING'},
+        })
+        self.write_record(MISSING_PUBLISHED, {
+            'request': 'Testing without time',
+            'developer': {'state': 'DEVELOPER_RESPONDED'},
+            'published_pr': {'pr': 8, 'head_sha': 'b' * 40},
+        })
+        original = idle_route_reminder.task_step
+        overrides = {
+            TESTING: 'RUN_REMOTE_TEST',
+            REVIEW: 'DISPATCH_REVIEW',
+            MISSING_PUBLISHED: 'RUN_REMOTE_TEST',
+        }
+
+        def fake_task_step(record, read_child):
+            return overrides.get(record['task_id'], original(record, read_child))
+
+        with mock.patch.object(idle_route_reminder, 'task_step',
+                               side_effect=fake_task_step):
+            document = board_data.build_board(self.store)
+        cards = {card['id']: card for card in document['cards']}
+        self.assertEqual(cards[QUEUED]['since'], '2026-01-01T01:02:03Z')
+        self.assertEqual(cards[DEVELOPING]['since'], '2026-01-03T04:05:06Z')
+        self.assertEqual(cards[TESTING]['since'], '2026-01-04T07:08:09Z')
+        self.assertIsNone(cards[REVIEW]['since'])
+        self.assertIsNone(cards[MISSING_CREATED]['since'])
+        self.assertIsNone(cards[MISSING_DEVELOPER]['since'])
+        self.assertIsNone(cards[MISSING_PUBLISHED]['since'])
+
+    def test_continued_task_is_hidden_in_chain_and_at_cached_reading(self):
+        self.write_record(CHAIN_OLD, {'request': 'Oldest task'})
+        self.write_record(CHAIN_MID, {
+            'request': 'Middle task',
+            'continues': CHAIN_OLD,
+        })
+        self.write_record(CHAIN_NEW, {
+            'request': 'Newest task',
+            'continues': CHAIN_MID,
+        })
+        first = board_data.build_board(self.store)
+        self.assertEqual([card['id'] for card in first['cards']], [CHAIN_NEW])
+
+        def no_read(*args, **kwargs):
+            raise AssertionError('cached reading read a record')
+
+        with mock.patch.object(TaskStore, '_read_at', no_read), \
+                mock.patch.object(TaskStore, '_read_raw_at', no_read):
+            second = board_data.build_board(self.store)
+        self.assertEqual(second['cards'], first['cards'])
+
+    def test_two_threads_each_get_complete_document(self):
+        self.write_record(PARENT, {
+            'request': 'Parent task',
+            'review_repair_claims': [{'repair_task_id': REPAIR_TASK}],
+        })
+        self.write_record(REPAIR_TASK, {
+            'request': 'Repair task',
+            'developer': {'state': 'DEVELOPER_PENDING'},
+        })
+        self.write_record(GOOD, {'request': 'Good task'})
+        entered = threading.Event()
+        release = threading.Event()
+        second_started = threading.Event()
+        real_at = TaskStore._read_at
+        documents = {}
+        errors = []
+
+        def blocking_at(store, *args, **kwargs):
+            if threading.current_thread().name == 'second-board-reader':
+                raise AssertionError('second reader read a record')
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError('first reader was not released')
+            return real_at(store, *args, **kwargs)
+
+        def first():
+            try:
+                documents['first'] = board_data.build_board(self.store)
+            except BaseException as exc:
+                errors.append(exc)
+
+        def second():
+            second_started.set()
+            try:
+                documents['second'] = board_data.build_board(self.store)
+            except BaseException as exc:
+                errors.append(exc)
+
+        with mock.patch.object(TaskStore, '_read_at', blocking_at):
+            first_thread = threading.Thread(target=first, name='first-board-reader')
+            first_thread.start()
+            self.assertTrue(entered.wait(5))
+            second_thread = threading.Thread(target=second, name='second-board-reader')
+            second_thread.start()
+            self.assertTrue(second_started.wait(5))
+            release.set()
+            first_thread.join(5)
+            second_thread.join(5)
+        self.assertFalse(first_thread.is_alive())
+        self.assertFalse(second_thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(set(documents), {'first', 'second'})
+        for name in ('first', 'second'):
+            with self.subTest(thread=name):
+                document = documents[name]
+                self.assertEqual(document['schema_version'], 1)
+                self.assertIsInstance(document['generated_at'], str)
+                self.assertIsNone(document['problem'])
+                cards = {card['id']: card for card in document['cards']}
+                self.assertEqual(set(cards), {PARENT, GOOD})
+                self.assertEqual(cards[PARENT]['repairs'], 1)
+                self.assertEqual(cards[GOOD]['column'], 'queued')
 
 
 if __name__ == '__main__':

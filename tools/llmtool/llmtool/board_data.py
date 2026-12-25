@@ -7,6 +7,7 @@ The module writes nothing, starts no program and uses no network.
 
 import os
 import re
+import threading
 import unicodedata
 from datetime import datetime, timedelta, timezone
 
@@ -84,6 +85,7 @@ NOTES = {
 }
 
 _CACHE = {}
+_CACHE_LOCK = threading.Lock()
 
 
 def _utc_now():
@@ -172,6 +174,22 @@ def _repair_ids(record):
     return found
 
 
+def _since(record, developer, step):
+    """The recorded start time of the present step, or None when absent."""
+    if step == STEP_QUEUED:
+        return _text(record.get('created_at')) or None
+    if step == 'DEVELOPER_RUNNING':
+        if developer is None:
+            return None
+        return _text(developer.get('created_at')) or None
+    if step == 'RUN_REMOTE_TEST':
+        published = record.get('published_pr')
+        if type(published) is not dict:
+            return None
+        return _text(published.get('recorded_at')) or None
+    return None
+
+
 def _card_base(task_id, record, column, step):
     developer = record.get('developer')
     developer = developer if type(developer) is dict else None
@@ -180,7 +198,7 @@ def _card_base(task_id, record, column, step):
         'title': _title(record),
         'column': column,
         'step': step,
-        'since': _text(record.get('created_at')),
+        'since': _since(record, developer, step),
         'updated_at': _text(record.get('updated_at')),
         'developer': _text(developer.get('provider_profile')) if developer else None,
         'model': _text(developer.get('model')) if developer else None,
@@ -195,6 +213,7 @@ def _unreadable_entry(task_id, key):
         'key': key,
         'repair_keys': {},
         'repair_ids': [],
+        'continues': None,
         'card': {
             'id': task_id,
             'title': None,
@@ -290,6 +309,7 @@ def _read_entry(store, directory, root_key, task_id, key):
         'key': key,
         'repair_keys': repair_keys,
         'repair_ids': repair_ids,
+        'continues': idle_route_reminder._continues(record),
         'card': _card_base(task_id, record, column, step),
     }
     _remember(root_key, task_id, entry)
@@ -298,67 +318,64 @@ def _read_entry(store, directory, root_key, task_id, key):
 
 def build_board(store=None):
     """Build the read-only board document from ``store``."""
-    now = _utc_now()
-    generated_at = now.strftime(_UTC_SECONDS)
-    if store is None:
-        from .task_store import TaskStore
-        store = TaskStore()
-    root = getattr(store, 'root', None)
-    root_key = str(root) if root is not None else None
-    try:
-        task_ids = _list_task_ids(store)
-    except Exception:
-        return _document(generated_at, PROBLEM_STORE_UNREADABLE, [])
-    if root_key is not None:
-        current = set(task_ids)
-        for cache_key in list(_CACHE):
-            if cache_key[0] == root_key and cache_key[1] not in current:
-                del _CACHE[cache_key]
-    cutoff_ns = int((now - timedelta(days=WINDOW_DAYS)).timestamp() * 1_000_000_000)
-    candidates = []
-    for task_id in task_ids:
-        key = record_key(store, task_id)
-        if key is None:
-            candidates.append((0, task_id, None))
-            continue
-        mtime_ns = key[3] if len(key) > 3 and type(key[3]) is int else 0
-        if mtime_ns >= cutoff_ns:
-            candidates.append((mtime_ns, task_id, key))
-    candidates.sort(key=lambda item: (-item[0], item[1]))
-    candidates = candidates[:MAX_CARDS]
-    entries = []
-    directory = None
-    try:
-        for _mtime_ns, task_id, key in candidates:
-            entry = _cached_entry(store, root_key, task_id, key)
-            if entry is None:
-                if directory is None:
-                    directory = store._dirfd(create=False)
+    with _CACHE_LOCK:
+        now = _utc_now()
+        generated_at = now.strftime(_UTC_SECONDS)
+        if store is None:
+            from .task_store import TaskStore
+            store = TaskStore()
+        root = getattr(store, 'root', None)
+        root_key = str(root) if root is not None else None
+        try:
+            task_ids = _list_task_ids(store)
+        except Exception:
+            return _document(generated_at, PROBLEM_STORE_UNREADABLE, [])
+        if root_key is not None:
+            current = set(task_ids)
+            for cache_key in list(_CACHE):
+                if cache_key[0] == root_key and cache_key[1] not in current:
+                    del _CACHE[cache_key]
+        cutoff_ns = int((now - timedelta(days=WINDOW_DAYS)).timestamp() * 1_000_000_000)
+        candidates = []
+        for task_id in task_ids:
+            key = record_key(store, task_id)
+            if key is None:
+                candidates.append((0, task_id, None))
+                continue
+            mtime_ns = key[3] if len(key) > 3 and type(key[3]) is int else 0
+            if mtime_ns >= cutoff_ns:
+                candidates.append((mtime_ns, task_id, key))
+        candidates.sort(key=lambda item: (-item[0], item[1]))
+        candidates = candidates[:MAX_CARDS]
+        entries = []
+        directory = None
+        try:
+            for _mtime_ns, task_id, key in candidates:
+                entry = _cached_entry(store, root_key, task_id, key)
+                if entry is None:
                     if directory is None:
-                        return _document(generated_at, PROBLEM_STORE_UNREADABLE, [])
-                entry = _read_entry(store, directory, root_key, task_id, key)
-            entries.append(entry)
-    finally:
-        if directory is not None:
-            os.close(directory)
-    candidate_ids = {entry['card']['id'] for entry in entries}
-    named_repair_ids = set()
-    for entry in entries:
-        named_repair_ids.update(entry['repair_ids'])
-    hidden_ids = candidate_ids & named_repair_ids
-    cards = []
-    for entry in entries:
-        card = dict(entry['card'])
-        if card['id'] in hidden_ids:
-            continue
-        card['repairs'] = sum(
-            1 for repair_id in entry['repair_ids'] if repair_id in candidate_ids)
-        cards.append(card)
-    return _document(generated_at, None, cards)
-
-
-board = build_board
-read_board = build_board
-load_board = build_board
-board_document = build_board
-build_document = build_board
+                        directory = store._dirfd(create=False)
+                        if directory is None:
+                            return _document(generated_at, PROBLEM_STORE_UNREADABLE, [])
+                    entry = _read_entry(store, directory, root_key, task_id, key)
+                entries.append(entry)
+        finally:
+            if directory is not None:
+                os.close(directory)
+        candidate_ids = {entry['card']['id'] for entry in entries}
+        named_repair_ids = set()
+        continued_ids = set()
+        for entry in entries:
+            named_repair_ids.update(entry['repair_ids'])
+            if entry.get('continues') is not None:
+                continued_ids.add(entry['continues'])
+        hidden_ids = candidate_ids & named_repair_ids
+        cards = []
+        for entry in entries:
+            card = dict(entry['card'])
+            if card['id'] in hidden_ids or card['id'] in continued_ids:
+                continue
+            card['repairs'] = sum(
+                1 for repair_id in entry['repair_ids'] if repair_id in candidate_ids)
+            cards.append(card)
+        return _document(generated_at, None, cards)
