@@ -48,7 +48,7 @@ MAX_INPUT_TOKENS = 64 * 1024  # Advisory budget cap in tokens, not a byte limit.
 MAX_REQUEST_BODY_BYTES = 64 * 1024  # Exact wire bytes, checked before the one send.
 MAX_GRANT_BYTES = 16 * 1024
 MAX_GRANT_CAPTURES = 7
-GRANT_KIND = 'llmtool.company-phase0-grant'
+GRANT_KIND = 'llmtool.phase0-grant'
 GRANT_FIELDS = frozenset(('schema_version', 'kind', 'policy_id', 'version', 'profile', 'origin', 'model',
                           'capture_sha256', 'max_calls', 'not_before', 'not_after', 'authorizer_ref'))
 _NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
@@ -304,7 +304,7 @@ def build_packet(selection):
     covered = set(refs.values())
     if covered != set(ids):
         # COMPLETE is not sufficient: never drop an ID from the expected set.
-        raise _error('COMPANY_TRIAGE_EXCERPT_COVERAGE_MISS')
+        raise _error('TEST_TRIAGE_EXCERPT_COVERAGE_MISS')
     sources = {item['id']: item for item in selection['failure_sources']}
     groups = [{'id': i, 'kinds': list(sources[i]['kinds']), 'occurrences': sources[i]['occurrences'],
                'refs': sorted(r for r, owner in refs.items() if owner == i)} for i in ids]
@@ -369,32 +369,32 @@ def parse_reply(content, expected_ids, refs):
                            parse_constant=_reject_constant)
         _depth(value)
     except (ValueError, TypeError, UnicodeError, RecursionError, AttributeError):
-        raise _error('COMPANY_TRIAGE_SCHEMA_INVALID') from None
+        raise _error('TEST_TRIAGE_SCHEMA_INVALID') from None
     if type(value) is not dict or set(value) != {'classifications'}:
-        raise _error('COMPANY_TRIAGE_SCHEMA_INVALID')
+        raise _error('TEST_TRIAGE_SCHEMA_INVALID')
     items = value['classifications']
     if type(items) is not list:
-        raise _error('COMPANY_TRIAGE_SCHEMA_INVALID')
+        raise _error('TEST_TRIAGE_SCHEMA_INVALID')
     if len(items) > len(expected_ids):
-        raise _error('COMPANY_TRIAGE_COVERAGE_MISS')
+        raise _error('TEST_TRIAGE_COVERAGE_MISS')
     result, seen = [], []
     for item in items:
         if (type(item) is not dict or set(item) != {'id', 'category', 'rationale', 'excerpt_refs'}
                 or type(item['id']) is not str or item['category'] not in CATEGORIES
                 or not _safe_text(item['rationale'], MAX_RATIONALE_BYTES)
                 or type(item['excerpt_refs']) is not list or not item['excerpt_refs']):
-            raise _error('COMPANY_TRIAGE_SCHEMA_INVALID')
+            raise _error('TEST_TRIAGE_SCHEMA_INVALID')
         if item['id'] not in expected_ids or item['id'] in seen:
-            raise _error('COMPANY_TRIAGE_COVERAGE_MISS')
+            raise _error('TEST_TRIAGE_COVERAGE_MISS')
         item_refs = item['excerpt_refs']
         if (any(type(r) is not str for r in item_refs) or len(set(item_refs)) != len(item_refs)
                 or any(refs.get(r) != item['id'] for r in item_refs)):
-            raise _error('COMPANY_TRIAGE_REF_INVALID')
+            raise _error('TEST_TRIAGE_REF_INVALID')
         seen.append(item['id'])
         result.append({'id': item['id'], 'category': item['category'],
                        'rationale': item['rationale'], 'excerpt_refs': sorted(item_refs)})
     if len(set(seen)) != len(seen) or set(seen) != set(expected_ids):
-        raise _error('COMPANY_TRIAGE_COVERAGE_MISS')
+        raise _error('TEST_TRIAGE_COVERAGE_MISS')
     order = {identifier: index for index, identifier in enumerate(expected_ids)}
     return sorted(result, key=lambda item: order[item['id']])
 
@@ -437,7 +437,7 @@ def run_test_triage_worker(filename, test_exit_code, *, profile, home=None,
     if phase0_grant is not None and phase0_grant_sha256 is not None:
         # Live: only the provider's own opener (no proxy, no redirect); never an injection.
         if _token is not None or _opener is not None:
-            raise _error('live company route is not authorized')
+            raise _error('live route is not authorized')
         grant = load_phase0_grant(phase0_grant, phase0_grant_sha256)
         _check_grant(grant, config, profile, selection, _now())
         client = create_client(config, api_key(config))
@@ -445,7 +445,7 @@ def run_test_triage_worker(filename, test_exit_code, *, profile, home=None,
           or _opener is None or isinstance(_opener, request.OpenerDirector)):
         # Only the internal fixture with an injected fake opener reaches a client; a real
         # urllib opener would bypass the provider's proxy/redirect guards and go live.
-        raise _error('live company route is not authorized')
+        raise _error('live route is not authorized')
     else:
         client = create_client(config, api_key(config))
         client.opener = _opener

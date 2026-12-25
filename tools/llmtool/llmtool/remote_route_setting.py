@@ -32,7 +32,8 @@ SETTINGS_FILES_RETIRED = 'SETTINGS_FILES_RETIRED'
 RETIRED_MESSAGE = (
     'The old route and test host settings files are no longer read; '
     'places.json and deployment.json are needed (see '
-    'docs/guides/settings-pair-move-procedure.md) before retrying.')
+    'docs/guides/settings-pair-move-procedure.md in the llmtool development '
+    'repository) before retrying.')
 
 REFUSAL_CODES = frozenset((
     SETTINGS_FILES_RETIRED,

@@ -77,7 +77,7 @@ _MODEL_FAMILY_VENDOR_MARKERS = (
     ('codex', ('gpt', 'codex', 'openai')),
     ('gemini', ('gemini',)),
 )
-# Names the company gateway routes on. They are not model identities: the
+# Names the home LLM gateway routes on. They are not model identities: the
 # provider answers with the model it really served (see GwAgentRoute).
 _GW_AGENT_ROUTING_ALIASES = frozenset({'gw'})
 

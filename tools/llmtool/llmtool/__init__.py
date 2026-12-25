@@ -1,4 +1,4 @@
-"""Read-only, provider-agnostic LLM CLI foundation."""
+"""Run software Tasks with AI programs on your own machine."""
 
 from importlib.metadata import PackageNotFoundError, version as _distribution_version
 from pathlib import Path
