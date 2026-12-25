@@ -8,6 +8,15 @@ function.  It decides nothing itself: the check result comes from
 ``github_check_result.check_result`` and the binding answer from
 ``github_run_binding.run_binding``.
 
+Which run decides: one workflow often runs on push and on pull_request, so one
+head can have several check runs of the same name.  The reader starts at the
+newest check run of the name, head and app and passes over each one whose
+binding answer is exactly ``GITHUB_RUN_BINDING_EVENT_NOT_PUSH``.  The newest
+check run that is not passed over decides, with its own status and its own
+binding answer, whatever a pull_request run or an older run says.  When every
+check run is passed over, the answer is the newest one with that refusal, so a
+pull_request run alone never counts.
+
 The injected read function is the only source of data.  It receives a request
 path and, optionally, the caller's byte bound, and returns either an already
 parsed JSON object or the raw JSON text the GitHub API answered with.  Nothing
@@ -27,6 +36,7 @@ from .github_check_result import (
     check_result,
 )
 from .github_run_binding import (
+    GITHUB_RUN_BINDING_EVENT_NOT_PUSH,
     GITHUB_RUN_BINDING_INVALID,
     GITHUB_RUN_BINDING_NO_RUN,
     GITHUB_RUN_BOUND,
@@ -92,7 +102,6 @@ _REPOSITORY_RE = re.compile(r'[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}\Z')
 _WORKFLOW_PATH_RE = re.compile(
     r'\.github/workflows/[A-Za-z0-9._-]{1,100}\.ya?ml\Z')
 _SHA_RE = re.compile(r'[0-9a-f]{40}\Z')
-_CHECK_NAME_FORBIDDEN = frozenset('/\\?#&%=')
 
 _RATE_HINTS = (
     'rate limit', 'rate_limit', 'ratelimit', 'secondary rate',
@@ -277,14 +286,13 @@ def _without_ref(workflow_listing):
 
 
 def _is_check_name(value):
+    """Accept a printable name; ``_quote`` keeps it one query value."""
     if type(value) is not str or not value or len(value) > 200:
         return False
     if value != value.strip():
         return False
     for character in value:
         if not character.isprintable():
-            return False
-        if character in _CHECK_NAME_FORBIDDEN:
             return False
     return True
 
@@ -589,17 +597,15 @@ def _check_suite_id(item):
     return suite_id
 
 
-def _read(read, repository, head_sha, check_name, app_id, workflow_path,
-          max_bytes):
-    if (not callable(read) or not _is_repository(repository)
-            or not _is_sha(head_sha) or not _is_check_name(check_name)
-            or not _is_app_id(app_id) or not _is_workflow_path(workflow_path)
-            or not _is_max_bytes(max_bytes)):
-        raise _invalid()
+def _without_check_run(listing, run_id):
+    """Return the complete listing without one passed-over check run."""
+    items = [item for item in listing['check_runs']
+             if type(item) is not dict or item.get('id') != run_id]
+    return {'total_count': len(items), 'check_runs': items}
 
-    listing = _read_listing(
-        read, _check_runs_path(repository, head_sha, check_name),
-        'check_runs', max_bytes)
+
+def _judge(listing, check_name, head_sha, app_id):
+    """Return the pure judge's result, or refuse with its own code."""
     try:
         result = check_result(listing, check_name, head_sha, app_id)
     except GithubCheckResultError as refusal:
@@ -612,29 +618,63 @@ def _read(read, repository, head_sha, check_name, app_id, workflow_path,
             or (result.run_id is not None
                 and (type(result.run_id) is not int or result.run_id < 1))):
         raise _invalid()
+    if result.run_id is None and result.status != CHECK_RESULT_NOT_RUN:
+        raise _invalid()
+    return result
 
-    if result.run_id is None:
-        if result.status != CHECK_RESULT_NOT_RUN:
-            raise _invalid()
-        return CheckRead(result, GITHUB_RUN_BINDING_NO_RUN)
 
-    item = _deciding_item(listing, result.run_id)
+def _binding_answer(read, listing, run_id, workflow_listings, repository,
+                    head_sha, workflow_path, app_id, max_bytes):
+    """Return the binding answer of one check run.
+
+    ``workflow_listings`` keeps the answers already read in this call, so the
+    workflow run of one check suite is read at most once.
+    """
+    item = _deciding_item(listing, run_id)
     if item is None:
         raise _invalid()
     suite_id = _check_suite_id(item)
     if suite_id is None:
-        return CheckRead(result, GITHUB_RUN_BINDING_INVALID)
-
-    workflow_listing = _read_object(
-        read, _page_path(_workflow_runs_path(repository, suite_id), 1),
-        max_bytes)
-    answer = run_binding(item, _without_ref(workflow_listing), repository,
+        return GITHUB_RUN_BINDING_INVALID
+    if suite_id not in workflow_listings:
+        workflow_listings[suite_id] = _without_ref(_read_object(
+            read, _page_path(_workflow_runs_path(repository, suite_id), 1),
+            max_bytes))
+    answer = run_binding(item, workflow_listings[suite_id], repository,
                          head_sha, workflow_path, app_id)
     if (type(answer) is not str
             or (answer != GITHUB_RUN_BOUND
                 and answer not in _RUN_BINDING_REFUSALS)):
-        answer = GITHUB_RUN_BINDING_INVALID
-    return CheckRead(result, answer)
+        return GITHUB_RUN_BINDING_INVALID
+    return answer
+
+
+def _read(read, repository, head_sha, check_name, app_id, workflow_path,
+          max_bytes):
+    if (not callable(read) or not _is_repository(repository)
+            or not _is_sha(head_sha) or not _is_check_name(check_name)
+            or not _is_app_id(app_id) or not _is_workflow_path(workflow_path)
+            or not _is_max_bytes(max_bytes)):
+        raise _invalid()
+
+    listing = _read_listing(
+        read, _check_runs_path(repository, head_sha, check_name),
+        'check_runs', max_bytes)
+    result = _judge(listing, check_name, head_sha, app_id)
+    if result.run_id is None:
+        return CheckRead(result, GITHUB_RUN_BINDING_NO_RUN)
+
+    newest = result
+    workflow_listings = {}
+    while result.run_id is not None:
+        answer = _binding_answer(
+            read, listing, result.run_id, workflow_listings, repository,
+            head_sha, workflow_path, app_id, max_bytes)
+        if answer != GITHUB_RUN_BINDING_EVENT_NOT_PUSH:
+            return CheckRead(result, answer)
+        listing = _without_check_run(listing, result.run_id)
+        result = _judge(listing, check_name, head_sha, app_id)
+    return CheckRead(newest, GITHUB_RUN_BINDING_EVENT_NOT_PUSH)
 
 
 def read_check_result(*args, **kwargs):
@@ -645,15 +685,24 @@ def read_check_result(*args, **kwargs):
     configured GitHub check, ``app_id`` the trusted Actions app id,
     ``workflow_path`` the configured ``.github/workflows/...`` path and
     ``max_bytes`` the caller's size bound.  Inputs are validated before any
-    read, and every value in a request path is one that validation admits.
+    read; the check name may hold any printable character and reaches the
+    request path only percent-encoded.
 
     The answer is a :class:`CheckRead` holding the ``CheckResult`` and the
-    binding answer for the check run that decided it.  A result that names no
-    run reads no binding and carries the binding module's no-run value.  The
-    check-result refusals pass through unchanged; the binding answer for a
-    deciding run is whatever ``run_binding`` returns.  A failed, malformed,
-    oversized, rate-limited or unauthorised read gives its own fixed reader
-    code with no result, so it is never mistaken for a PASS or a bound answer.
+    binding answer for the check run that decided it: the newest check run of
+    the name, head and app that is not refused with
+    ``GITHUB_RUN_BINDING_EVENT_NOT_PUSH``.  So the newest push run decides,
+    also when it failed, is unfinished or was cancelled.  Any other binding
+    refusal is final at the run where it appears, and no older run is read
+    once a run has decided.  When every check run is refused with that code,
+    the answer is the newest one with it.  The workflow run of one check suite
+    is read at most once in one call.
+
+    A result that names no run reads no binding and carries the binding
+    module's no-run value.  The check-result refusals pass through unchanged.
+    A failed, malformed, oversized, rate-limited or unauthorised read gives
+    its own fixed reader code with no result, so it is never mistaken for a
+    PASS or a bound answer.
     This function never raises and writes nothing.
     """
     try:

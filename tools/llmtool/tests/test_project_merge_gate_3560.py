@@ -163,6 +163,30 @@ class GithubCheckTest(unittest.TestCase):
                 self.assertEqual(_decide([GITHUB_ENTRY], read=read),
                                  _refused(code))
 
+    def test_push_run_under_a_newer_pull_request_run_allows_the_merge(self):
+        name = 'tests (shard 1/3)'
+        trust = _ci_trust()
+        trust['workflows'][0]['code_check'] = name
+        push = dict(_check_run(), name=name)
+        pull_request = dict(push, id=RUN + 1, check_suite={'id': SUITE + 1})
+        events = {SUITE: 'push', SUITE + 1: 'pull_request'}
+
+        def read(path, max_bytes=None):
+            if 'check-runs' in path:
+                self.assertIn('check_name=tests%20%28shard%201%2F3%29&', path)
+                return {'total_count': 2, 'check_runs': [pull_request, push]}
+            suite = int(re.search(r'check_suite_id=(\d+)', path).group(1))
+            return {'total_count': 1, 'workflow_runs': [dict(
+                _workflow_run(), check_suite_id=suite, event=events[suite])]}
+
+        decision = decide_project_merge(
+            checks_result=validate_project_checks(
+                [dict(GITHUB_ENTRY, github_check=name)], ci_trust=trust),
+            ci_trust=trust, repository=REPO, head=HEAD,
+            formal_pass=FormalPass(passed=True, head=HEAD),
+            merge_kind='automatic', read=read)
+        self.assertEqual(decision, ALLOWED)
+
 
 class LocalCheckTest(unittest.TestCase):
     def test_supplied_local_result_decides_without_any_read(self):
