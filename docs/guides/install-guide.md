@@ -33,7 +33,11 @@ with its refusals, going back with a restore, and uninstall with npm,
 In the chat-only run, on one Mac, the user only wrote in the chat, and one
 Issue, one Task and one pull request came to the merge
 ([issue 2793, comment 8031729355](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8031729355)).
-No real run has shown installation from the public npm registry, an npm
+An installation of the public version `0.1.0` from the public npm registry
+once, with an empty home folder on a Mac, showed `llmtool --version`
+(`0.1.0`) and the guide list, and no Task was run with this installation
+([issue 2793, comment 8073462031](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8073462031)).
+No real run has shown an npm
 install or update that is really interrupted, AGY or Codex or the home LLM as
 Developer, AGY or OpenCode or the home LLM as Reviewer, a loop from an Issue to
 a merge with one AI only, a remote Developer host (not part of version 1),
@@ -1204,7 +1208,7 @@ There is no update or rollback command of `llmtool` itself. An update or a retur
 
 **After an interrupted install:** the commands that write user files refuse with an `LLMTOOL_ARTIFACT_*` code until the package is installed again completely, while the reading commands still answer. Reinstall the complete package with npm, then check the state with `llmtool doctor` and `llmtool lifecycle inventory`. While the package is incomplete, `llmtool doctor` and `llmtool setup --plan --user-config <file>` can give `WORKER_POLICY_INVALID` for a policy file that is right, so install the package again completely first and look at the policy file only when the code is still there. What npm itself leaves on disk after an interruption is not described here.
 
-**Shown by run R3 and still open:** run R3 ([issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769)) showed on 2026-12-24, on macOS on Intel in a separate user account that earlier runs had used with locally packed `0.0.1` and `0.0.2`, a backup and update, an incomplete package with its refusals, going back with a restore, and uninstall with npm; settings, consents, check records and one unfinished Task were unchanged at each of the four later points. Its limits: four starts of the run script and not one uninterrupted run, not a clean account, one Mac on Intel, one remote host, one small check, and the incomplete package was made by renaming one file, not by an npm run that was really interrupted. Still open: a run of these steps on a clean machine, an install from the public npm registry, and an npm install or update that is really interrupted end to end.
+**Shown by run R3 and still open:** run R3 ([issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769)) showed on 2026-12-24, on macOS on Intel in a separate user account that earlier runs had used with locally packed `0.0.1` and `0.0.2`, a backup and update, an incomplete package with its refusals, going back with a restore, and uninstall with npm; settings, consents, check records and one unfinished Task were unchanged at each of the four later points. Its limits: four starts of the run script and not one uninterrupted run, not a clean account, one Mac on Intel, one remote host, one small check, and the incomplete package was made by renaming one file, not by an npm run that was really interrupted. The public version `0.1.0` was installed from the public npm registry once, with an empty home folder on a Mac, where `llmtool --version` gave `0.1.0` and the guide list opened, and no Task was run with this installation ([issue 2793, comment 8073462031](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8073462031)). Still open: a run of these steps on a clean machine, a Task with an installation from the public npm registry, and an npm install or update that is really interrupted end to end.
 
 ## Uninstalling
 
@@ -1370,7 +1374,11 @@ These are the four fixed refusal names printed by
 
 ## What no run has shown yet
 
-- Installation from the public npm registry: not yet shown by a recorded run.
+- Installation from the public npm registry: the public version `0.1.0` was
+  installed from the registry once, with an empty home folder on a Mac, where
+  `llmtool --version` gave `0.1.0` and the guide list opened; no Task was run
+  with this installation
+  ([issue 2793, comment 8073462031](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8073462031)).
 - Clean-machine verification on macOS on ARM and Linux `x86_64`: not yet
   verified (macOS on Intel has recorded runs R1,
   [issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985),

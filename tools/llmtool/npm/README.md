@@ -272,9 +272,14 @@ Real runs to 2026-12-25 have shown:
   ([issue 2793, comment 8070648459](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8070648459)):
   `llmtool board` showed the one finished Task in the browser on the same
   machine and ended with Ctrl+C. Limits: one Task, one Mac.
+- **Public npm registry install (2026-12-25, Mac, empty home folder)**
+  ([issue 2793, comment 8073462031](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8073462031)):
+  the public version `0.1.0` was installed from the registry once;
+  `llmtool --version` gave `0.1.0` and the guide list opened, and no Task was
+  run with this installation.
 
 **Not shown by a real run yet:** an npm install or update that is really
-interrupted; install from the public npm registry;
+interrupted; a Task with an installation from the public npm registry;
 Linux x86_64 and macOS on ARM;
 AGY, Codex, or the home LLM as Developer; AGY as Reviewer; OpenCode or the home
 LLM as Reviewer; a remote Developer host for a user's project (not in version

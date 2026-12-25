@@ -13,10 +13,14 @@ of llmtool can meet. Each row has one of three words:
   may be on main all the same. Where a test shows only something beside the
   row's own work, the row stays here and says what the test shows.
 
-A run in llmtool's own repository or on the Owner's own machines is named as
-such. It is not a run of an outside user. Such a run alone makes no row
-supported, except R1: the rows below that name it are marked Supported with
-that limit.
+A run in the development repository of llmtool itself still makes no row
+supported alone. A recorded real run of an installed llmtool package on the
+Owner's machines makes a row supported only for what that run did and with the
+limits that the row names; no such run is a run of an outside user. R1, R2, R3,
+and the installation from the public npm registry on 2026-12-25
+([issue 2793, comment 8073462031](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8073462031))
+are such runs, alongside other recorded runs with an installed package such as
+run 5 and run 6 named in the rows below.
 
 This is not the final matrix. The final one is made from the three real runs
 R1, R2 and R3 of A13.7, laid out in section 4 of the
@@ -112,7 +116,7 @@ Six records are named more than once:
 | System | macOS on Intel | **Supported** | Run R1, 2026-12-23, [issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985): macOS 15.8 on Intel (x86_64), on the Owner's Mac in a clean separate account with an installed package. Limits: public practice repository `llmtool-dryrun-game`, Claude as Developer without a command tool, formal review not required; no formal review, Claude as Reviewer, GitHub check, private repository, remote host or other AI as Developer. Also Run R2, 2026-12-24, [issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649): macOS on Intel, on the Owner's Mac in a separate account with an installed package. Limits: no remote Developer host, no remote test host, no AGY/Codex/home LLM as Developer, no AGY as Reviewer. |
 | System | Windows | **Not verified** | Not part of version 1 ([install guide draft](../guides/a13-install-guide-draft.md)). |
 | npm package | Install from a locally packed file, for one user | **Supported** | Run 5, 2026-12-19, issue 3094, comment 7869952227: installed in a per-user folder; `llmtool --help` and `llmtool --version` ran. Also run 6, phase A, 2026-12-22, issue 3094, comment 7950808330: installed into a new prefix on a reused host. Runs 5 and 6 were Linux ARM64 only. Also Run R1, 2026-12-23, [issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985): installed on macOS 15.8 on Intel (x86_64) on the Owner's Mac in a clean separate account, from a package packed locally from main after pull request 5021, merge `720c96f1`. Limits: public practice repository `llmtool-dryrun-game`, Claude as Developer without a command tool, formal review not required; no formal review, Claude as Reviewer, GitHub check, private repository, remote host or other AI as Developer. |
-| npm package | Install from the public npm registry | **Not verified** | No package is published; its name and the release wait for the Owner ([A13.6 gap page](a13-6-gap-on-main-2793.md)). |
+| npm package | Install from the public npm registry | **Supported** | Shown on 2026-12-25, [issue 2793, comment 8073462031](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8073462031): the public version `0.1.0` of `@davidcatcat/llmtool` was installed from the public npm registry once, with an empty home folder on a Mac, where `llmtool --version` gave `0.1.0` and the guide list opened. No Task was run with this installation yet. |
 | npm package | Update to a newer version | **Supported** | Run R3, 2026-12-24, [issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769): backup and update from locally packed `0.0.1` (pull request 5069, merge `9a321c43`) to `0.0.2` (pull request 5075, merge `6f73f2ea`) on macOS on Intel in a separate user account that earlier runs had used; settings, consents, check records and one unfinished Task stayed unchanged. Limits: four starts of the run script and not one uninterrupted run, not a clean account, one Mac on Intel, no published package. |
 | npm package | Update that was interrupted | **Not verified** | Run R3, 2026-12-24, [issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769) showed the refusals with an incomplete package (made by renaming one file) and that putting the one missing file back made the package complete again; an npm run that was really interrupted is not verified, and what npm leaves behind is unknown. Limits: four starts of the run script, not a clean account, one Mac on Intel. |
 | npm package | Going back to an earlier version | **Supported** | Run R3, 2026-12-24, [issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769): reinstalled locally packed `0.0.1` and ran `llmtool lifecycle restore` on macOS on Intel in a separate user account that earlier runs had used; settings, consents, check records and one unfinished Task stayed unchanged. Limits: four starts of the run script and not one uninterrupted run, not a clean account, one Mac on Intel, no published package. Earlier: `test_lifecycle_restore_2793.py` shows only the restore of the user files from a backup, not the change of the package with npm and not the command. By the ruling in the [A13.6 gap page](a13-6-gap-on-main-2793.md) of 2026-12-23, a backup holds the user's settings files but no trust file of a project, no consent and no acceptance. |
@@ -185,6 +189,10 @@ interrupted stays not verified.
 - **By the machine chosen for each run**: the row of its system. R1, R2 and R3
   all used macOS on Intel.
 - **By none of the three as laid out**: Windows, Android and iOS; the home LLM;
-  Codex as Developer; a remote Developer host for a user's project (not part of
-  version 1); and install from the public npm registry, which waits for the
-  release. They stay as they are until another run or test is recorded.
+  Codex as Developer; and a remote Developer host for a user's project (not part of
+  version 1). They stay as they are until another run or test is recorded. Install
+  from the public npm registry was shown on 2026-12-25
+  ([issue 2793, comment 8073462031](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8073462031)):
+  the public version `0.1.0` was installed once with an empty home folder on a Mac,
+  `llmtool --version` gave `0.1.0` and the guide list opened, and no Task was run
+  with this installation yet.
