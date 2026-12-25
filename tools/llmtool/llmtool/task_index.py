@@ -365,6 +365,8 @@ class TaskStatusIndex:
         self.entries = {}
         self.enabled = False
         self.changed = False
+        # Set by scan/scan_inbox; the index extra part is written after a full scan.
+        self._scanned = False
         self._lock = None
         # True once a rebuild lock attempt failed: this call must scan the store
         # by itself as before, never wait a second bounded period.
@@ -454,11 +456,14 @@ class TaskStatusIndex:
         try:
             if not self.enabled or self.path is None:
                 return
-            hint = _current_hint(self.fingerprint)
+            hint = _current_hint(self.fingerprint) if self._scanned else None
             payload = self._payload(self.entries, hint)
             if len(payload) > _MAX_INDEX_BYTES:
-                # The extra part is optional, and the TUI projection too:
-                # leave the extra part out first and keep metadata within the bound.
+                # The extra part is optional: leave it out first and keep the
+                # TUI projection within the bound.
+                payload = self._payload(self.entries)
+            if len(payload) > _MAX_INDEX_BYTES:
+                # The TUI projection is optional too: leave it out as well.
                 payload = self._payload({
                     task_id: {key: item for key, item in value.items() if key != 'tui'}
                     for task_id, value in self.entries.items()})
@@ -531,7 +536,7 @@ class TaskStatusIndex:
         try:
             if getattr(self, 'changed', False):
                 self._save()
-            elif getattr(self, '_extra_missing', False):
+            elif getattr(self, '_extra_missing', False) and self._scanned:
                 hint = _current_hint(self.fingerprint)
                 if hint is not None:
                     try:
@@ -613,6 +618,7 @@ class TaskStatusIndex:
         from .errors import LLMToolError
 
         task_ids = list(task_ids)
+        self._scanned = True
         self._rebuild_if_all_unusable(task_ids)
         records = []
         unreadable = 0
@@ -679,6 +685,7 @@ class TaskStatusIndex:
     def scan(self, task_ids):
         """Return metadata rows and the number of known unreadable records."""
         task_ids = list(task_ids)
+        self._scanned = True
         self._rebuild_if_all_unusable(task_ids)
         rows = []
         unreadable = 0

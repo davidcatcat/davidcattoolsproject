@@ -400,12 +400,25 @@ def validator_fingerprint(package=None, kept=None):
             kept_hash = kept.get('hash') if type(kept) is dict else None
             modules = _kept_modules(pkg, kept)
             if modules is not None:
-                current_hash = _all_sources_hash(pkg)
-                if current_hash == kept_hash:
+                try:
+                    current_hash = _all_sources_hash(pkg)
+                except Exception:
+                    current_hash = None
+                if current_hash is not None and current_hash == kept_hash:
                     hint = (current_hash, modules)
         if hint is None:
+            try:
+                hash_before = _all_sources_hash(pkg)
+            except Exception:
+                hash_before = None
             modules = tuple(sorted(covered_modules(pkg)))
-            hint = (_all_sources_hash(pkg), modules)
+            if hash_before is not None:
+                try:
+                    hash_after = _all_sources_hash(pkg)
+                except Exception:
+                    hash_after = None
+                if hash_before == hash_after:
+                    hint = (hash_before, modules)
         before = _stat_signature(pkg, modules)
         fingerprint = _hash_sources(pkg, (pkg / rel for rel in modules))
         if before == _stat_signature(pkg, modules):

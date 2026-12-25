@@ -276,5 +276,106 @@ class FingerprintKeptTests(unittest.TestCase):
                 self.assertEqual(unreadable, 0)
 
 
+    def test_file_change_during_derivation_keeps_no_extra_part(self):
+        old_modules = task_index_fingerprint.covered_modules(self.pkg)
+
+        def derive_and_change(package):
+            target = self.pkg / 'helper_mod.py'
+            target.write_text(
+                target.read_text(encoding='utf-8') + '\n# changed during derivation\n',
+                encoding='utf-8')
+            return old_modules
+
+        self._forget_process_cache()
+        with patch.object(task_index_fingerprint, '_package_dir',
+                          return_value=self.pkg), \
+                patch.object(task_index_fingerprint, 'covered_modules',
+                             side_effect=derive_and_change):
+            fingerprint, rows, unreadable = self._build_index()
+        self.assertEqual(rows, self.expected_rows())
+        self.assertEqual(unreadable, 0)
+        self.assertNotIn(task_index.EXTRA_KEY, self._read_index())
+
+        self._forget_process_cache()
+        expected = self._full_derivation()
+        self.assertEqual(fingerprint, expected)
+        result, calls = self._counted_build()
+        self.assertGreater(len(calls), 0)
+        self.assertEqual(result[0], expected)
+        self.assertEqual(result[0], self._full_derivation())
+
+    def test_all_sources_hash_failure_derives_without_keeping_extra(self):
+        self._forget_process_cache()
+        with patch.object(task_index_fingerprint, '_package_dir',
+                          return_value=self.pkg):
+            full_fp, _rows, _unreadable = self._build_index()
+        seeded = self._read_index()
+        self.assertIn(task_index.EXTRA_KEY, seeded)
+        real_hash = task_index_fingerprint._all_sources_hash
+
+        for label, with_kept, failure in (
+                ('without kept list', False, 'always'),
+                ('with kept list', True, 'always'),
+                ('without kept list after derivation', False, 'second')):
+            with self.subTest(case=label):
+                data = copy.deepcopy(seeded)
+                data['entries'] = {}
+                if not with_kept:
+                    data.pop(task_index.EXTRA_KEY)
+                self._write_index(data)
+                self._forget_process_cache()
+                calls = []
+                if failure == 'second':
+                    def fail_second(package):
+                        calls.append(package)
+                        if len(calls) == 2:
+                            raise OSError('synthetic all-sources hash failure')
+                        return real_hash(package)
+                    side_effect = fail_second
+                else:
+                    side_effect = OSError('synthetic all-sources hash failure')
+                with patch.object(task_index_fingerprint, '_package_dir',
+                                  return_value=self.pkg), \
+                        patch.object(task_index_fingerprint, '_all_sources_hash',
+                                     side_effect=side_effect):
+                    fingerprint, rows, unreadable = self._build_index()
+                if failure == 'second':
+                    self.assertEqual(len(calls), 2)
+                self.assertEqual(fingerprint, self._full_derivation())
+                self.assertEqual(fingerprint, full_fp)
+                self.assertEqual(rows, self.expected_rows())
+                self.assertEqual(unreadable, 0)
+                written = self._read_index()
+                self.assertNotIn(task_index.EXTRA_KEY, written)
+                self.assertEqual(written['fingerprint'], full_fp)
+
+    def test_size_limit_without_extra_part_keeps_tui_projection(self):
+        self._forget_process_cache()
+        with patch.object(task_index_fingerprint, '_package_dir',
+                          return_value=self.pkg):
+            self._build_index()
+        full_data = self._read_index()
+        self.assertIn(task_index.EXTRA_KEY, full_data)
+        self.assertIn('tui', full_data['entries'][self.ids[0]])
+        without_extra = {key: value for key, value in full_data.items()
+                         if key != task_index.EXTRA_KEY}
+        full_size = len(json.dumps(full_data, sort_keys=True,
+                                   separators=(',', ':')).encode('utf-8'))
+        without_extra_size = len(json.dumps(without_extra, sort_keys=True,
+                                            separators=(',', ':')).encode('utf-8'))
+        self.assertLess(without_extra_size, full_size)
+
+        os.unlink(self.index_path)
+        self._forget_process_cache()
+        with patch.object(task_index_fingerprint, '_package_dir',
+                          return_value=self.pkg), \
+                patch.object(task_index, '_MAX_INDEX_BYTES', without_extra_size):
+            self._build_index()
+        written = self._read_index()
+        self.assertNotIn(task_index.EXTRA_KEY, written)
+        self.assertEqual(written['entries'], full_data['entries'])
+        self.assertIn('tui', written['entries'][self.ids[0]])
+
+
 if __name__ == '__main__':
     unittest.main()
