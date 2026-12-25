@@ -34,7 +34,7 @@ _TOP_LEVEL_KEYS = frozenset({
 _DECLARED_KEYS = _TOP_LEVEL_KEYS | {"data_class", "allowed_providers"}
 _DATA_CLASSES = frozenset({"PUBLIC", "INTERNAL", "RESTRICTED", "LOCAL_ONLY"})
 # Project code routes named by worker_dispatch.worker_key_for, excluding
-# the retired company gateway. Reviewer identities are not provider names.
+# the retired direct gateway route. Reviewer identities are not provider names.
 PROJECT_PROVIDERS = frozenset({"claude", "codex", "opencode", "agy", "gw-agent"})
 _REPOSITORY_IDENTITY_KEYS = frozenset({"host", "repository_id"})
 _ROOT_IDENTITY_KEYS = frozenset({"canonical_root", "git_dir"})

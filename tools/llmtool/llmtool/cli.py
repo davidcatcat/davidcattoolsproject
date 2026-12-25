@@ -171,7 +171,7 @@ def add_options(parser):
 
 
 def parser_for_cli():
-    parser = SafeParser(description="Read-only, provider-agnostic LLM CLI foundation.")
+    parser = SafeParser(description="Run software Tasks with AI programs on your own machine.")
     parser.add_argument("--version", action="version", version="llmtool 0.1.0")
     sub = parser.add_subparsers(dest="command", required=True)
     descriptions = {
@@ -214,7 +214,7 @@ def parser_for_cli():
     excerpts.add_argument("--max-excerpt-bytes", type=int, default=2048, help="128 through 2048 original bytes per excerpt")
     excerpts.add_argument("--max-excerpts", type=int, default=32, help="1 through 32 excerpts; total capped at 16 KiB")
     worker = sub.add_parser("test-triage-worker",
-                            help="Advisory company test-triage over test-excerpts; live route BLOCKED")
+                            help="Advisory test-triage over test-excerpts; live route BLOCKED")
     worker.add_argument("--file", required=True, help="one explicit captured UTF-8 regular file")
     worker.add_argument("--exit-code", required=True, type=int, help="captured test exit (-127 through 255)")
     worker.add_argument("--profile", required=True, help="explicit openai-compatible profile; no fallback")

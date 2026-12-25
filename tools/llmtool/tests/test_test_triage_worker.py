@@ -160,7 +160,7 @@ class WorkerTests(_WorkerFixture, unittest.TestCase):
                   'excerpt_refs': refs} for i, refs in by_id.items()]
         with self.assertRaises(LLMToolError) as caught:
             self.run_worker(raw, reply_body(items, extra={'total_failures': 3, 'summary': 'all PASS'}))
-        self.assertIn('COMPANY_TRIAGE_SCHEMA_INVALID', str(caught.exception))
+        self.assertIn('TEST_TRIAGE_SCHEMA_INVALID', str(caught.exception))
         result = self.run_worker(raw, reply_body(items))
         self.assertEqual(result['authority'], 'NONE')
         self.assertEqual(self.opener.open.call_count, 2)  # one per run, never a retry
@@ -182,7 +182,7 @@ class WorkerTests(_WorkerFixture, unittest.TestCase):
         selection = w.select_test_excerpts(self.path, 1)
         self.assertEqual(selection['status'], 'COMPLETE')
         self.assertNotIn(ERROR_ID, {e['id'] for e in selection['excerpts']})
-        self.assert_blocked(raw, 'COMPANY_TRIAGE_EXCERPT_COVERAGE_MISS')
+        self.assert_blocked(raw, 'TEST_TRIAGE_EXCERPT_COVERAGE_MISS')
 
     def test_aggregate_cap_can_leave_an_id_without_excerpt(self):
         records = [('FAIL', 'test_' + str(i) + ' (sample.Case.test_' + str(i) + ')',
@@ -192,7 +192,7 @@ class WorkerTests(_WorkerFixture, unittest.TestCase):
         selection = w.select_test_excerpts(self.path, 1)
         self.assertEqual(selection['status'], 'COMPLETE')
         self.assertLess(len({e['id'] for e in selection['excerpts']}), 9)
-        self.assert_blocked(raw, 'COMPANY_TRIAGE_EXCERPT_COVERAGE_MISS')
+        self.assert_blocked(raw, 'TEST_TRIAGE_EXCERPT_COVERAGE_MISS')
 
     def test_unique_id_and_excerpt_limits_are_independent(self):
         many = [('FAIL', 'test_' + str(i) + ' (sample.Case.test_' + str(i) + ')', FAIL_BODY)
@@ -221,8 +221,8 @@ class WorkerTests(_WorkerFixture, unittest.TestCase):
 
     def test_public_route_is_blocked_without_fixture_token(self):
         raw = self.two_failures()
-        self.assert_blocked(raw, 'live company route is not authorized', token=None)
-        self.assert_blocked(raw, 'live company route is not authorized', token=object())
+        self.assert_blocked(raw, 'live route is not authorized', token=None)
+        self.assert_blocked(raw, 'live route is not authorized', token=object())
 
     # --- explicit profile (C1) -----------------------------------------------
     def test_explicit_profile_only_and_env_active_default_cannot_win(self):
@@ -268,12 +268,12 @@ class WorkerTests(_WorkerFixture, unittest.TestCase):
                 for i, r in by_id.items()}
         a, b = good[FAIL_ID], good[ERROR_ID]
         cases = {
-            'COMPANY_TRIAGE_COVERAGE_MISS': [[a], [a, b, a], [a, b, dict(a, id='test_x (m.C.test_x)')],
+            'TEST_TRIAGE_COVERAGE_MISS': [[a], [a, b, a], [a, b, dict(a, id='test_x (m.C.test_x)')],
                                              [a, b] + [dict(a, id='extra_' + str(i)) for i in range(31)]],
-            'COMPANY_TRIAGE_REF_INVALID': [[dict(a, excerpt_refs=b['excerpt_refs']), b],
+            'TEST_TRIAGE_REF_INVALID': [[dict(a, excerpt_refs=b['excerpt_refs']), b],
                                             [dict(a, excerpt_refs=['ref-unknown']), b],
                                             [dict(a, excerpt_refs=a['excerpt_refs'] * 2), b]],
-            'COMPANY_TRIAGE_SCHEMA_INVALID': [[dict(a, category='pass'), b], [dict(a, excerpt_refs=[]), b],
+            'TEST_TRIAGE_SCHEMA_INVALID': [[dict(a, category='pass'), b], [dict(a, excerpt_refs=[]), b],
                                                [dict(a, rationale='x' * 1025), b],
                                                [dict(a, rationale='line\nbreak'), b],
                                                [dict(a, rationale='hidden​char'), b],
@@ -305,7 +305,7 @@ class WorkerTests(_WorkerFixture, unittest.TestCase):
                 with self.assertRaises(LLMToolError) as caught:
                     self.run_worker(raw, reply_body([dict(a, rationale=rationale), b]))
                 self.assertEqual(str(caught.exception),
-                                 'test-triage-worker: COMPANY_TRIAGE_SCHEMA_INVALID; details omitted')
+                                 'test-triage-worker: TEST_TRIAGE_SCHEMA_INVALID; details omitted')
                 self.assertEqual(self.opener.open.call_count, 1)
                 self.assertNotIn('ud8', repr(caught.exception))
         self.opener.open.reset_mock()
@@ -325,7 +325,7 @@ class WorkerTests(_WorkerFixture, unittest.TestCase):
                 with self.assertRaises(LLMToolError) as caught:
                     self.run_worker(raw, body)
                 self.assertEqual(str(caught.exception),
-                                 'test-triage-worker: COMPANY_TRIAGE_SCHEMA_INVALID; details omitted')
+                                 'test-triage-worker: TEST_TRIAGE_SCHEMA_INVALID; details omitted')
                 self.assertEqual(self.opener.open.call_count, 1)
 
     def test_depth_and_id_limits_have_positive_controls(self):
@@ -356,7 +356,7 @@ class WorkerTests(_WorkerFixture, unittest.TestCase):
         with self.assertRaises(LLMToolError) as caught:
             w.run_test_triage_worker(self.path, 1, profile=PROFILE, home=self.home,
                                      _token=w._FIXTURE, _opener=build_opener())
-        self.assertIn('live company route is not authorized', str(caught.exception))
+        self.assertIn('live route is not authorized', str(caught.exception))
 
     # --- usage / budget ----------------------------------------------------------
     def test_usage_is_complete_triplet_or_unknown_and_budget_never_treats_unknown_as_zero(self):
@@ -414,7 +414,7 @@ class Phase0GrantTests(_WorkerFixture, unittest.TestCase):
         self.now = w.datetime.datetime(2026, 10, 15, 12, 0, tzinfo=w.datetime.timezone.utc)
 
     def grant_fields(self, raw, **overrides):
-        values = {'schema_version': 1, 'kind': 'llmtool.company-phase0-grant', 'policy_id': 'phase0-c0c6',
+        values = {'schema_version': 1, 'kind': 'llmtool.phase0-grant', 'policy_id': 'phase0-c0c6',
                   'version': 1, 'profile': PROFILE, 'origin': 'http://127.0.0.1:9', 'model': 'gw',
                   'capture_sha256': [w.hashlib.sha256(raw).hexdigest()], 'max_calls': 7,
                   'not_before': '2026-10-15T00:00:00Z', 'not_after': '2026-10-16T00:00:00Z',
@@ -483,7 +483,7 @@ class Phase0GrantTests(_WorkerFixture, unittest.TestCase):
                 with self.subTest(kwargs=sorted(kwargs)):
                     with self.assertRaises(LLMToolError) as caught:
                         w.run_test_triage_worker(self.path, 1, profile=PROFILE, home=self.home, **kwargs)
-                    self.assertIn('live company route is not authorized', str(caught.exception))
+                    self.assertIn('live route is not authorized', str(caught.exception))
         self.assertEqual(fake.open.call_count, 0)
 
     def test_pin_mismatch_and_malformed_pins_block(self):

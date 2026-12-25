@@ -348,7 +348,7 @@ class CLITests(unittest.TestCase):
         result = self.run_cli('test-triage-worker', '--file', str(path), '--exit-code', '1',
                               '--profile', 'company-test', '--json')
         self.assert_failure(result)
-        self.assertEqual(result.stderr, b'llmtool: test-triage-worker: live company route is not '
+        self.assertEqual(result.stderr, b'llmtool: test-triage-worker: live route is not '
                                         b'authorized; details omitted\n')
         for marker in (b'PRIVATE_', self.base_url.encode(), b'company-test', b'Traceback'):
             self.assertNotIn(marker, result.stdout + result.stderr)
@@ -389,7 +389,7 @@ class CLITests(unittest.TestCase):
         grant_dir = (self.cwd / 'grant').resolve()
         grant_dir.mkdir(mode=0o700)
         grant = grant_dir / 'grant.json'
-        grant.write_text(json.dumps({'schema_version': 1, 'kind': 'llmtool.company-phase0-grant',
+        grant.write_text(json.dumps({'schema_version': 1, 'kind': 'llmtool.phase0-grant',
                                      'policy_id': 'phase0-cli', 'version': 1, 'profile': 'company-test',
                                      'origin': self.base_url, 'model': 'PRIVATE_MODEL_NAME',
                                      'capture_sha256': ['0' * 64], 'max_calls': 1,
@@ -398,8 +398,8 @@ class CLITests(unittest.TestCase):
         os.chmod(grant, 0o600)
         pin = hashlib.sha256(grant.read_bytes()).hexdigest()
         base = ('test-triage-worker', '--file', str(path), '--exit-code', '1', '--profile', 'company-test', '--json')
-        for extra, category in ((('--phase0-grant', str(grant)), b'live company route is not authorized'),
-                                (('--phase0-grant-sha256', pin), b'live company route is not authorized'),
+        for extra, category in ((('--phase0-grant', str(grant)), b'live route is not authorized'),
+                                (('--phase0-grant-sha256', pin), b'live route is not authorized'),
                                 (('--phase0-grant', str(grant), '--phase0-grant-sha256', '0' * 64),
                                  b'phase0 grant invalid'),
                                 (('--phase0-grant', str(grant), '--phase0-grant-sha256', pin),
@@ -426,7 +426,7 @@ class CLITests(unittest.TestCase):
         self.server.reply = (200, success(json.dumps({'classifications': classifications})), 0, {})
         private = (self.cwd / 'private-grant').resolve(); private.mkdir(mode=0o700)
         grant = private / 'synthetic-only.json'
-        grant.write_text(json.dumps(dict(schema_version=1,kind='llmtool.company-phase0-grant',
+        grant.write_text(json.dumps(dict(schema_version=1,kind='llmtool.phase0-grant',
             policy_id='phase0-local-fixture',version=1,profile='company-test',origin=self.base_url,
             model='PRIVATE_MODEL_NAME',capture_sha256=[hashlib.sha256(UNIT_FAILURE).hexdigest()],max_calls=1,
             not_before='2000-01-01T00:00:00Z',not_after='2100-01-01T00:00:00Z',
