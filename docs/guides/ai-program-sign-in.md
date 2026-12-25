@@ -93,7 +93,7 @@
 - **Remote host in the present version and place catalogue (`places.json`):**
   In `places.json`, `codex` is an accepted route name under `places[].routes.codex` (with `executable`, `signin` as a directory path or account-to-directory map, and optional `confinement`). However, in the present version the remote Developer runner only accepts `claude`, `opencode`, and `agy` (and refuses other CLIs with `REMOTE_ARGUMENT_INVALID`), so remote execution for `codex` is not supported through that runner.
 - **What `llmtool` shows when nobody is signed in:**
-  No separate code for a missing sign-in is defined for `codex` in the read files. A non-zero exit from `codex` that is not a rate-limit exhaustion (`CODEX_QUOTA_EXHAUSTED`) or signal interruption (`CODEX_INTERRUPTED`) fails with `CODEX_EXIT_NONZERO`.
+  llmtool has no separate code for a missing sign-in of `codex`. A non-zero exit from `codex` that is not a rate-limit exhaustion (`CODEX_QUOTA_EXHAUSTED`) or signal interruption (`CODEX_INTERRUPTED`) fails with `CODEX_EXIT_NONZERO`.
 
 ---
 
@@ -102,7 +102,7 @@
 - **Where `llmtool` looks on your own machine when nothing is set:**
   `llmtool` passes `HOME` and, if set in your environment as an absolute path, `XDG_DATA_HOME`. `opencode` reads its own sign-in from its normal data/auth location under `HOME` or `XDG_DATA_HOME` (specifically the `opencode` child folder of its data home; the temporary `OPENCODE_CONFIG` and `OPENCODE_CONFIG_DIR` created for a run hold only the run's task permissions).
 - **Which setting names another place:**
-  `accounts` in `config.yaml` only supports `claude` and `codex`, not `opencode`. On your own machine, setting `XDG_DATA_HOME` to an absolute path points `opencode` to that data/auth location. (How `config.yaml` `providers.opencode-developer` settings interact with the direct `opencode` runner is not described in the read files.)
+  `accounts` in `config.yaml` only supports `claude` and `codex`, not `opencode`. On your own machine, setting `XDG_DATA_HOME` to an absolute path points `opencode` to that data/auth location. In `config.yaml`, `providers.opencode-developer` can give the runner its `model` and, under `provider_options`, its `steps` (3 to 1000), but no sign-in place; an `account` for the role `opencode-developer` is refused with `OPENCODE_ROLE_ACCOUNT_UNSUPPORTED` (`tools/llmtool/llmtool/task_submission_cli.py` `_opencode_developer_profile`).
 - **Remote host in the present version and place catalogue (`places.json`):**
   Yes, `opencode` can run on a remote `ssh` host configured in `places.json` and `deployment.json`. In `places.json`, under `places[].routes.opencode`, `signin` names the folder on that host (either a single directory path or a single-entry account-to-directory map). The folder name must end with `opencode` (the `opencode` child of its data home); otherwise the remote run refuses with `REMOTE_HOST_ENTRY_INVALID`.
 
@@ -126,7 +126,7 @@
 - **Which setting names another place:**
   `accounts` in `config.yaml` only supports `claude` and `codex`, not `agy`. On your own machine, setting `AGY_HOME` in your environment to an absolute path passes that path to `agy` (an invalid or non-absolute `AGY_HOME` fails with `AGY_ENV_INVALID`).
 - **Remote host in the present version and place catalogue (`places.json`):**
-  In `places.json`, `agy` is an accepted route name under `places[].routes.agy` (with `executable`, `signin` as a directory path or account-to-directory map, and optional `confinement`), and the remote Developer runner supports `cli='agy'` when the host entry provides `writable_state_dir` (bound as `AGY_HOME`). Whether a remote `agy` caller is wired in the `agy` route itself is not described in the read files.
+  In `places.json`, `agy` is an accepted route name under `places[].routes.agy` (with `executable`, `signin` as a directory path or account-to-directory map, and optional `confinement`), and the remote Developer runner supports `cli='agy'` when the host entry provides `writable_state_dir` (bound as `AGY_HOME`). The `agy` route itself does not use it in the present version: an `agy` run always goes to your own machine (`tools/llmtool/llmtool/developer_run_place.py` `LOCAL_PROFILES`).
 - **What `llmtool` shows when nobody is signed in:**
   No separate code for a missing sign-in is found in the code for `agy`.
 

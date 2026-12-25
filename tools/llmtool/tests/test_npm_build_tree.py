@@ -26,7 +26,7 @@ _GUIDE_PAGES = (
     'a13-github-checks.md',
     'optional-user-settings.md',
     'ai-program-sign-in.md',
-    'a13-install-guide-draft.md',
+    'install-guide.md',
 )
 
 
@@ -126,6 +126,8 @@ def _create_synthetic_tree(root):
     guides_dir = root.parents[1] / 'docs' / 'guides'
     for name in _GUIDE_PAGES:
         _write_file(guides_dir / name, f'# Synthetic {name}\n\nGuide body for {name}.\n')
+    # The old page stays in the source folder as a pointer and is not packed.
+    _write_file(guides_dir / 'a13-install-guide-draft.md', '# Synthetic pointer\n')
 
     treeguard_root = root.parent / 'treeguard'
     treeguard_package = treeguard_root / 'treeguard'
@@ -229,10 +231,10 @@ class BuildTreeTests(unittest.TestCase):
                 'python/llmtool/core.py',
                 'python/llmtool/guides/a13-first-project-task.md',
                 'python/llmtool/guides/a13-github-checks.md',
-                'python/llmtool/guides/a13-install-guide-draft.md',
                 'python/llmtool/guides/a13-project-refusals.md',
                 'python/llmtool/guides/ai-pm-for-your-project.md',
                 'python/llmtool/guides/ai-program-sign-in.md',
+                'python/llmtool/guides/install-guide.md',
                 'python/llmtool/guides/optional-user-settings.md',
                 'python/llmtool/project_cards/common-core.md',
                 'python/llmtool/project_cards/debug-report.md',

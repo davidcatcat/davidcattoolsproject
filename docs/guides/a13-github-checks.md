@@ -4,7 +4,7 @@ This page explains how a registered project names checks that run on GitHub
 instead of running a command locally on your machine. It describes the two
 parts of a project's registration settings that work together: `ci_trust` and
 the entries in `checks` whose `mode` is `"github"`. Put both parts in the
-project config file described in the [install guide](./a13-install-guide-draft.md)
+project config file described in the [install guide](./install-guide.md)
 (Step 6, "Register a project").
 
 **Shown in run R2.** In [run R2](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649),
@@ -97,8 +97,8 @@ four fields:
     appear only once across all workflows' `code_check` and `docs_check`
     fields.
 - `not_run_checks` — a list of 0 to 8 unique short check names (1 to 100
-  characters, no control characters). In the code read for this page it is
-  shape-checked only and is not used by the GitHub check reader.
+  characters, no control characters). Only its shape is checked; the
+  GitHub check reader does not use it.
 
 If `ci_trust` does not satisfy these rules, the coverage check treats it as
 covering no GitHub check, so any `"mode": "github"` check is refused with

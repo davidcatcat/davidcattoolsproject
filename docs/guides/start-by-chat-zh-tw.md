@@ -10,10 +10,10 @@ llmtool 是一套命令列工具，讓你在自己的電腦上，用 AI 程式�
 
 以下每件事都只需做一次，做法在連結的頁面與章節：
 
-- **安裝 llmtool**：見[第 2 步：安裝](a13-install-guide-draft.md#step-2-install-the-npm-package)、[第 4 步：執行檢查](a13-install-guide-draft.md#step-4-run-llmtool-doctor)、[第 5 步：設定](a13-install-guide-draft.md#step-5-run-llmtool-setup-or-use-the-separate-steps)與[設定後選擇模型和角色](a13-install-guide-draft.md#choose-models-and-roles-after-setup)。
-- **登入 AI 程式（例如 Claude Code）與 GitHub**：AI 程式各自使用自己的登入，見 [AI 程式登入](ai-program-sign-in.md)與 [Claude 的登入步驟](ai-program-sign-in.md#claude)；兩個 GitHub 帳號與 AI 專用的 GitHub 登入，見[設定 GitHub 登入與 AI 登入](a13-install-guide-draft.md#set-up-your-github-logins-and-ai-sign-in)。
-- **註冊你的專案**：見[第 6 步：註冊專案](a13-install-guide-draft.md#step-6-register-a-project)。
-- **給予外部寫入同意**（允許 llmtool 把變更送到 GitHub 等外部地方）：見[第 7 步：用終端機給予同意](a13-install-guide-draft.md#step-7-grant-consent-interactively)。
+- **安裝 llmtool**：見[第 2 步：安裝](install-guide.md#step-2-install-the-npm-package)、[第 4 步：執行檢查](install-guide.md#step-4-run-llmtool-doctor)、[第 5 步：設定](install-guide.md#step-5-run-llmtool-setup-or-use-the-separate-steps)與[設定後選擇模型和角色](install-guide.md#choose-models-and-roles-after-setup)。
+- **登入 AI 程式（例如 Claude Code）與 GitHub**：AI 程式各自使用自己的登入，見 [AI 程式登入](ai-program-sign-in.md)與 [Claude 的登入步驟](ai-program-sign-in.md#claude)；兩個 GitHub 帳號與 AI 專用的 GitHub 登入，見[設定 GitHub 登入與 AI 登入](install-guide.md#set-up-your-github-logins-and-ai-sign-in)。
+- **註冊你的專案**：見[第 6 步：註冊專案](install-guide.md#step-6-register-a-project)。
+- **給予外部寫入同意**（允許 llmtool 把變更送到 GitHub 等外部地方）：見[第 7 步：用終端機給予同意](install-guide.md#step-7-grant-consent-interactively)。
 - **允許一個 Worker 工作**：見[允許一個 Worker（預設暫停）](a13-first-project-task.md#2-allow-one-worker-starts-paused)與 [Worker 設定檔的欄位和修改方式](optional-user-settings.md#worker-dispatchjson-which-workers-may-run)。
 
 ## 每次開始怎麼做

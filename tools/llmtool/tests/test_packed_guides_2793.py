@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -219,6 +220,21 @@ class PackedGuidesBuildTests(unittest.TestCase):
                 self.assertFalse(out.exists())
 
 
+class GuidePageLinkTests(unittest.TestCase):
+    def test_packed_pages_link_only_to_packed_pages_or_the_web(self):
+        guides = _TOOLS.parents[1] / 'docs' / 'guides'
+        for page in _GUIDE_PAGES:
+            text = (guides / page).read_text(encoding='utf-8')
+            for target in re.findall(r'\[[^\]\n]+\]\(([^)\s]+)\)', text):
+                # A regular expression quoted in a page is no link.
+                if target.startswith(('https://', '#', '?:')):
+                    continue
+                with self.subTest(page=page, target=target):
+                    name = target.split('#', 1)[0]
+                    self.assertIn(name[2:] if name.startswith('./') else name,
+                                  _GUIDE_PAGES)
+
+
 class GuideCommandTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -342,6 +358,8 @@ class GuideCommandTests(unittest.TestCase):
     def test_unknown_name_is_refused_with_hint_and_opens_no_file(self):
         names = (
             'unknown',
+            'a13-install-guide-draft',
+            'a13-install-guide-draft.md',
             'unknown.md',
             '../ai-pm-for-your-project.md',
             'docs/guides/ai-pm-for-your-project.md',
@@ -393,6 +411,13 @@ class GuideCommandTests(unittest.TestCase):
                 out.getvalue(),
                 _guide_bytes('a13-project-refusals.md').decode('utf-8'),
             )
+
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = _cli_main(['guide', 'install-guide'])
+            self.assertEqual((code, err.getvalue()), (0, ''))
+            self.assertEqual(
+                out.getvalue(), _guide_bytes('install-guide.md').decode('utf-8'))
 
             listed, err = io.StringIO(), io.StringIO()
             with redirect_stdout(listed), redirect_stderr(err):

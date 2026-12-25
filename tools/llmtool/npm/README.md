@@ -22,7 +22,15 @@ pushing a branch need your separate consent.
 - At least one of `claude`, `codex`, `agy`, `opencode` on `PATH`; without one,
   `setup` cannot apply and `doctor` reports the required `agent_clis` check as
   failed.
-- A GitHub identity and a repository you may register.
+- Two different GitHub accounts: one of your own and one for the AI. The file
+  `owner-anchors.json` names both. With the same login for both, or with a file
+  that is not right, `llmtool doctor --json` reports the part `github_identity`
+  as failed; while the file or the AI account's sign-in folder is still missing,
+  it reports that part as skipped.
+- A GitHub repository you may register.
+
+The guides are in English. The chat screen and some short status texts are
+partly in Traditional Chinese, and this version has no language setting.
 
 ## Install and first look
 
@@ -33,6 +41,10 @@ export PATH="<home>/<prefix>/bin:$PATH"
 llmtool doctor
 llmtool setup
 ```
+
+When npm answers that it does not find the package, the first release is not on
+npm yet; the page of the source repository,
+https://github.com/davidcatcat/llmtool, shows the state.
 
 Replace `<home>/<prefix>` with a folder in your home; no administrator rights
 are needed. If Python is not on `PATH`, run
@@ -46,7 +58,7 @@ answers.
 `yes`; non-interactive, use `llmtool setup --plan --user-config <file>` then
 `llmtool setup --apply --plan-digest <digest> --user-config <file>`. The full
 install, registration, and setup steps are in the guide printed by
-`llmtool guide a13-install-guide-draft`.
+`llmtool guide install-guide`.
 
 ## Begin by talking to an AI that acts as the PM
 
@@ -62,6 +74,12 @@ The PM guide is `llmtool guide ai-pm-for-your-project`; the full command
 sequence is in `llmtool guide a13-first-project-task`, refusal codes are in
 `llmtool guide a13-project-refusals`, and GitHub checks are explained in
 `llmtool guide a13-github-checks`. Run `llmtool guide` to list the pages.
+
+## Where to report a problem
+
+Report a problem on the Issues page of the source repository,
+https://github.com/davidcatcat/llmtool/issues. Give the refusal code and the command
+that printed it, and leave out tokens, private paths and private data.
 
 ## Workers start paused, and sign-in stays yours
 
@@ -105,6 +123,10 @@ configured AI program or provider. A project declares `data_class` (`PUBLIC`,
   settings change.
 - A project with `"checks": []` may publish a pull request without a check and
   is never merged automatically; no checks does not mean it passed.
+- A new Developer cannot start at every time: when the one-minute load average
+  of the machine is 50 or more, `llmtool task delegate` refuses with
+  `DISPATCH_LOAD_HOLD` until the load is below 20, and this version has no
+  setting for the two figures.
 - Version 1 has no remote Developer host for a user's project, no native
   Windows, no bundled Python, and no installer.
 - What an interrupted npm install or update leaves, and whether npm uninstall
@@ -163,7 +185,7 @@ a project's trust file, consent, acceptance, or other state files. If an
 install or update is interrupted, the commands that write user files refuse
 with an `LLMTOOL_ARTIFACT_*` code until the complete package is installed
 again; `llmtool doctor` and `llmtool lifecycle inventory` check the state. The
-same steps are in `llmtool guide a13-install-guide-draft`.
+same steps are in `llmtool guide install-guide`.
 
 ## Taking it away
 
@@ -191,6 +213,9 @@ top of the package. The vendored PyYAML licence is at
 
 ## What real runs have shown
 
+The pull request, commit and Issue numbers of these runs belong to the
+development repository `davidcatcat/davidcattoolsproject`.
+
 Real runs to 2026-12-24 have shown:
 
 - **Run 5 (2026-12-19, fresh Linux ARM64, Python 3.9):** install from a locally
@@ -200,16 +225,18 @@ Real runs to 2026-12-24 have shown:
   host):** install and both forms of setup on new empty homes, without
   `doctor`; steps needing GitHub sign-in were skipped.
 - **Run R1 (2026-12-23, macOS 15.8 on Intel, clean separate account, locally
-  packed package):** install, setup, registration of a project, Claude as
-  Developer on the same Mac (without a command tool, formal review set to not
+  packed package)**
+  ([issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985)):
+  install, setup, registration of a project, Claude as Developer on the same Mac (without a command tool, formal review set to not
   required), local checks, a project without checks, a change of project
   settings with consent given again, and a merge by llmtool. Limits: public
   practice repository; no formal review, GitHub check, private repository,
   remote host, or other AI as Developer.
 - **Run R2 (2026-12-24, macOS on Intel, separate account, not a clean run: a
-  review was restarted by hand and one project needed three Tasks):** OpenCode
-  alongside Claude as Developer, Codex and Claude as formal Reviewer, several
-  AIs, a private repository, a GitHub check by a `push` run, two projects at
+  review was restarted by hand and one project needed three Tasks)**
+  ([issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649)):
+  OpenCode alongside Claude as Developer, Codex and Claude as formal Reviewer,
+  several AIs, a private repository, a GitHub check by a `push` run, two projects at
   once, a cross-project refusal, and taking a project off the list with and
   without unfinished Tasks. Limits: macOS on Intel only; no remote Developer
   host and no remote test host.

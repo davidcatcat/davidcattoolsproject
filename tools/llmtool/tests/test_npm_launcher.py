@@ -285,6 +285,9 @@ class PackageMetadataTests(unittest.TestCase):
             self.assertRegex(command, r" '@davidcatcat/llmtool(?:@<[a-z-]+>)?'$")
         # npm shows the text away from the repository, so no link is relative.
         self.assertNotRegex(text, r'\]\((?!https://)')
+        self.assertIn('`llmtool guide install-guide`', text)
+        self.assertNotIn('a13-install-guide-draft', text)
+        self.assertIn('https://github.com/davidcatcat/llmtool/issues', text)
 
 
 if __name__ == '__main__':
