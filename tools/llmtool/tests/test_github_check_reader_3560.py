@@ -12,6 +12,7 @@ import re
 import unittest
 from unittest import mock
 
+from llmtool import github_check_fetch as fetch_module
 from llmtool import github_check_reader as g
 from llmtool import github_check_result as result_module
 from llmtool import github_run_binding as binding_module
@@ -330,6 +331,88 @@ class BindingTest(unittest.TestCase):
                          binding_module.GITHUB_RUN_BINDING_WORKFLOW_MISMATCH)
 
 
+class DecidingRunTest(unittest.TestCase):
+    """The newest check run that is not a non-push run decides."""
+
+    PASSED = {'conclusion': 'success'}
+    FAILED = {'conclusion': 'failure'}
+    RUNNING = {'status': 'in_progress', 'conclusion': None}
+    CANCELLED = {'conclusion': 'cancelled'}
+    NOT_PUSH = binding_module.GITHUB_RUN_BINDING_EVENT_NOT_PUSH
+
+    def _decide(self, *runs):
+        """Read ``(id, suite, workflow-run changes, state)`` check runs."""
+        workflows = {suite: changes for _, suite, changes, _ in runs}
+
+        def workflow(suite_id, _page_number):
+            changes = workflows[suite_id]
+            if changes is None:
+                raise RuntimeError('synthetic binding read failure')
+            return _workflow_listing(
+                _workflow_run(suite_id=suite_id, **changes))
+
+        read = Read([_check_listing(*(
+            _check_run(run_id, suite_id=suite, **state)
+            for run_id, suite, _, state in runs))], workflow)
+        answer = g.read_check_result(read, REPO, HEAD, CHECK, APP, WORKFLOW)
+        return answer, [_suite(path) for path in read.binding_paths()]
+
+    def test_the_push_run_decides_under_a_newer_pull_request_run(self):
+        rows = (
+            (self.PASSED, self.PASSED, 'PASS'),
+            (self.PASSED, self.FAILED, 'PASS'),
+            (self.PASSED, self.RUNNING, 'PASS'),
+            (self.FAILED, self.PASSED, 'FAIL'),
+            (self.RUNNING, self.PASSED, 'PENDING'),
+            (self.CANCELLED, self.PASSED, 'NOT_RUN'),
+        )
+        for push, pull_request, status in rows:
+            with self.subTest(push=push, pull_request=pull_request):
+                answer, suites = self._decide(
+                    (10, 1, {}, push),
+                    (20, 2, {'event': 'pull_request'}, pull_request))
+                self.assertEqual((answer.status, answer.run_id), (status, 10))
+                self.assertEqual(answer.binding, BOUND)
+                self.assertEqual(suites, [2, 1])
+
+    def test_a_newer_failed_push_run_beats_an_older_passed_one(self):
+        answer, suites = self._decide(
+            (10, 1, {}, self.PASSED),
+            (20, 2, {}, self.FAILED),
+            (30, 3, {'event': 'pull_request'}, self.PASSED))
+        self.assertEqual((answer.status, answer.run_id), ('FAIL', 20))
+        self.assertEqual(answer.binding, BOUND)
+        self.assertEqual(suites, [3, 2])
+
+    def test_only_pull_request_runs_keep_the_newest_and_its_refusal(self):
+        # Two of the check runs share a suite, which is read once.
+        answer, suites = self._decide(
+            (10, 1, {'event': 'pull_request'}, self.PASSED),
+            (20, 2, {'event': 'pull_request'}, self.FAILED),
+            (30, 2, {'event': 'pull_request'}, self.PASSED))
+        self.assertEqual((answer.status, answer.run_id), ('PASS', 30))
+        self.assertEqual(answer.binding, self.NOT_PUSH)
+        self.assertEqual(suites, [2, 1])
+
+    def test_another_refusal_at_the_newest_run_is_final(self):
+        answer, suites = self._decide(
+            (10, 1, {}, self.PASSED),
+            (20, 2, {'path': OTHER_WORKFLOW}, self.PASSED))
+        self.assertEqual((answer.status, answer.run_id), ('PASS', 20))
+        self.assertEqual(answer.binding,
+                         binding_module.GITHUB_RUN_BINDING_WORKFLOW_MISMATCH)
+        self.assertEqual(suites, [2])
+
+    def test_a_failed_read_at_the_second_run_gives_no_result(self):
+        answer, suites = self._decide(
+            (5, 3, {}, self.PASSED),
+            (10, 1, None, self.PASSED),
+            (20, 2, {'event': 'pull_request'}, self.PASSED))
+        self.assertIsNone(answer.result)
+        self.assertEqual(answer.binding, g.GITHUB_CHECK_READER_READ_FAILED)
+        self.assertEqual(suites, [2, 1])
+
+
 class RefusalPassThroughTest(unittest.TestCase):
     def test_check_result_refusals_pass_through_unchanged(self):
         codes = (
@@ -493,11 +576,12 @@ class ValidationTest(unittest.TestCase):
             ('repository', 'owner/name/extra'), ('repository', '../name'),
             ('repository', 'owner?x/name'), ('repository', 'owner/name\n'),
             ('repository', 'owner/na me'), ('repository', 1),
+            ('repository', 'owner/na\\me'), ('repository', 'owner/na&me'),
+            ('repository', 'owner/na#me'), ('repository', 'owner/na%me'),
+            ('repository', 'owner/na=me'),
             ('head_sha', ''), ('head_sha', 'a' * 39), ('head_sha', 'a' * 41),
             ('head_sha', 'A' * 40), ('head_sha', 'g' * 40), ('head_sha', None),
-            ('check_name', ''), ('check_name', '   '), ('check_name', 'a/b'),
-            ('check_name', 'a\\b'), ('check_name', 'a?b'), ('check_name', 'a&b'),
-            ('check_name', 'a#b'), ('check_name', 'a%b'), ('check_name', 'a=b'),
+            ('check_name', ''), ('check_name', '   '),
             ('check_name', 'a\nb'), ('check_name', 'a\tb'),
             ('check_name', ' leading'), ('check_name', 'trailing '),
             ('check_name', 'x' * 201), ('check_name', 1),
@@ -529,7 +613,36 @@ class ValidationTest(unittest.TestCase):
         for value in values:
             with self.subTest(value=repr(value)):
                 self.assertNoRead(repository=value)
-                self.assertNoRead(check_name=value)
+                if not value.isprintable():
+                    self.assertNoRead(check_name=value)
+
+    def test_reserved_characters_in_a_check_name_are_read_percent_encoded(self):
+        rows = (
+            ('a/b', 'a%2Fb'), ('a\\b', 'a%5Cb'), ('a?b', 'a%3Fb'),
+            ('a#b', 'a%23b'), ('a&b', 'a%26b'), ('a%b', 'a%25b'),
+            ('a=b', 'a%3Db'), ('../secret', '..%2Fsecret'),
+            ('tests (shard 1/3)', 'tests%20%28shard%201%2F3%29'),
+            ('a&check_name=b', 'a%26check_name%3Db'),
+        )
+        for name, quoted in rows:
+            with self.subTest(name=name):
+                read = Read([_check_listing(_check_run(7, name=name))])
+                answer = g.read_check_result(
+                    read, REPO, HEAD, name, APP, WORKFLOW)
+                self.assertEqual((answer.status, answer.binding),
+                                 ('PASS', BOUND))
+                self.assertEqual(
+                    read.paths[0],
+                    f'repos/{REPO}/commits/{HEAD}/check-runs?filter=all'
+                    f'&check_name={quoted}&per_page=100&page=1')
+                # The fetch refuses a bad path before it tries to start gh.
+                with self.assertRaises(
+                        fetch_module.GithubCheckFetchError) as caught:
+                    fetch_module.fetch_check_object(
+                        read.paths[0], 1, {},
+                        popen=mock.Mock(side_effect=OSError))
+                self.assertEqual(caught.exception.code,
+                                 fetch_module.GITHUB_CHECK_FETCH_START_FAILED)
 
     def test_unicode_control_characters_in_a_check_name_make_no_read(self):
         for value in ('name\u0085control', 'name\u200bcontrol',
