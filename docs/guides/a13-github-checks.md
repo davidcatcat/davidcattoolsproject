@@ -7,6 +7,10 @@ the entries in `checks` whose `mode` is `"github"`. Put both parts in the
 project config file described in the [install guide](./install-guide.md)
 (Step 6, "Register a project").
 
+Version 0.1.0 does not have these three changes yet: the newest `push` run
+deciding, check names with any printable character, and one workflow file
+standing in more than one entry of `ci_trust.workflows`.
+
 **Shown in run R2.** In [run R2](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649),
 one registered project with one GitHub check was merged after a `push` workflow
 run passed at the exact head commit.
@@ -33,19 +37,26 @@ check result for the pushed head commit.
 Before writing the settings, open the repository and a `push` Actions run on
 GitHub and note:
 
-1. **The workflow trigger (`push` only).** A GitHub check counts only when it
-   comes from a workflow run that a `push` event started at the exact head
-   commit (`github_run_binding.py`, `run_binding`). A run that a `pull_request`
-   event started tests a merge of the branch with its base, so its passing
-   check is judged `unknown` and the automatic merge is refused with
-   `REQUIRED_CHECK_UNKNOWN`. Use a `push` trigger that covers the branches of
-   Tasks (including branch names with `/`):
+1. **The workflow trigger (`push` needed, `pull_request` beside it is fine).**
+   A GitHub check counts only when it comes from a workflow run that a `push`
+   event started at the exact head commit (`github_run_binding.py`,
+   `run_binding`), so the workflow needs a `push` trigger that covers the
+   branches of Tasks (including branch names with `/`). A `pull_request`
+   trigger beside it does no harm: when one workflow runs on both events, one
+   head commit has two check runs of the same name, the newest `push` run
+   decides, and the `pull_request` run is passed over, so nothing has to be
+   changed in the workflow. A `pull_request` run alone never counts: a run
+   that a `pull_request` event started tests a merge of the branch with its
+   base, so when every check run was started by something other than a
+   `push`, nothing counts and the automatic merge is refused with
+   `REQUIRED_CHECK_UNKNOWN` (cause `GITHUB_RUN_BINDING_EVENT_NOT_PUSH`). Use:
 
    ```yaml
    on:
      push:
        branches:
          - "**"
+     pull_request:
    ```
 
 2. **The workflow file path.** It must be a file under
@@ -54,9 +65,10 @@ GitHub and note:
    entry in `ci_trust`.
 3. **The exact check name GitHub displays.** On a `push` Actions run (or the
    pull request's Checks tab for that `push` check run), copy the check-run or
-   job name exactly, for example `unit-tests`. The same string goes into a
-   workflow's `code_check` or `docs_check` and into a check entry's
-   `github_check`.
+   job name exactly, for example `unit-tests`. A check name may hold any
+   printable character, also `/` or `=`, as the names of matrix jobs do. The
+   same string goes into a workflow's `code_check` or `docs_check` and into a
+   check entry's `github_check`.
 4. **The runner.** Decide whether the workflow runs on GitHub-hosted runners
    (for example `ubuntu-latest`) or self-hosted runners, and copy the runner
    labels or runner names the workflow uses. The runner fields you may write
@@ -77,7 +89,10 @@ four fields:
   exactly these six fields:
   - `path` — the workflow file path, `.github/workflows/<name>.yml` or
     `.yaml`. It must match
-    `.github/workflows/[A-Za-z0-9._-]{1,100}.ya?ml` and be unique in the list.
+    `.github/workflows/[A-Za-z0-9._-]{1,100}.ya?ml`. The same path need not
+    be unique: one workflow file may stand in more than one entry, each entry
+    naming up to two checks of that file, so one file can cover three or more
+    checks within the limit of four entries (at most eight checks in all).
   - `name` — a short label for the workflow, from 1 to 100 characters, with
     no control characters.
   - `runner_names` — for `"github-hosted"`, must be `null`. For
@@ -89,12 +104,13 @@ four fields:
     `self-hosted`. For `"self-hosted"`, either `null` or a list of 1 to 8
     unique runner names using the same pattern.
   - `code_check` — either `null` or the exact name of one GitHub check this
-    workflow covers.
+    workflow covers. A check name may hold any printable character, also `/`
+    or `=`, as the names of matrix jobs do.
   - `docs_check` — either `null` or the exact name of one GitHub check this
     workflow covers. A `code_check`/`docs_check` name is also a short text of
-    1 to 100 characters with no control characters, and the same name may
-    appear only once across all workflows' `code_check` and `docs_check`
-    fields.
+    1 to 100 characters with no control characters, and every check name
+    still stands only once across all workflows' `code_check` and
+    `docs_check` fields.
 - `not_run_checks` — a list of 0 to 8 unique short check names (1 to 100
   characters, no control characters). Only its shape is checked; the
   GitHub check reader does not use it.
@@ -165,6 +181,14 @@ paths and other registration fields are not repeated here.
         "runner_labels": ["ubuntu-latest"],
         "code_check": "unit-tests",
         "docs_check": "docs-link-check"
+      },
+      {
+        "path": ".github/workflows/ci.yml",
+        "name": "Example CI matrix",
+        "runner_names": null,
+        "runner_labels": ["ubuntu-latest"],
+        "code_check": "matrix (linux, py=3.12)",
+        "docs_check": null
       }
     ],
     "not_run_checks": []
@@ -180,14 +204,22 @@ paths and other registration fields are not repeated here.
       "name": "docs",
       "mode": "github",
       "github_check": "docs-link-check"
+    },
+    {
+      "name": "matrix",
+      "mode": "github",
+      "github_check": "matrix (linux, py=3.12)"
     }
   ]
 }
 ```
 
-Here `unit-tests` and `docs-link-check` are the names GitHub displays; the one
-trusted workflow `.github/workflows/ci.yml` covers both, and each `checks`
-entry points at one of them.
+Here `unit-tests`, `docs-link-check` and `matrix (linux, py=3.12)` are the
+names GitHub displays. The one trusted workflow file
+`.github/workflows/ci.yml` stands in two `workflows` entries: the first names
+two of its checks and the second names the third, and each `checks` entry
+points at one of them. The matrix-style name with a slash or an equals sign is
+accepted like any other printable check name.
 
 ## Answers from the validator and what to do
 
@@ -236,11 +268,19 @@ asks the merge decision to judge the GitHub checks at the pull request's
 exact head commit.
 
 For each GitHub check, the planner resolves the trusted app id and the
-workflow path from `ci_trust`; the reader fetches the check-runs listing for
-the exact head and check name, selects the newest matching run for that name,
-head and app id `15368`, and reads the workflow runs for its check suite to
-bind the run to the configured workflow path. The result is then mapped as
-follows:
+workflow path from `ci_trust`; the reader (`github_check_reader.py`,
+`read_check_result`) fetches the check-runs listing for the exact head and
+check name, starts at the newest matching run for that name, head and app id
+`15368`, and passes over each check run whose workflow run was not started by a
+`push` event (binding answer `GITHUB_RUN_BINDING_EVENT_NOT_PUSH`). It reads
+the workflow runs for the check run's check suite to bind the run to the
+configured workflow path. The newest check run that remains decides, with its
+own result: a `push` run that failed, has not finished or was cancelled stops
+the merge, whatever a `pull_request` run or an older `push` run says. Any
+other binding mismatch (for example another workflow file) is final at the run
+where it is found. When every check run was started by something other than a
+`push`, nothing counts and the answer is the newest one with cause
+`GITHUB_RUN_BINDING_EVENT_NOT_PUSH`. The result is then mapped as follows:
 
 - **Passed:** GitHub reports the run completed with conclusion `success`, and
   the workflow run is bound by `github_run_binding.py` (`run_binding`) to a
@@ -255,27 +295,32 @@ follows:
   and app id, or the run completed with conclusion `skipped`, `neutral`,
   `cancelled`, `stale` or `action_required`. The check evidence is `missing`,
   never passed.
-- **Unknown:** a passing check run started by a `pull_request` event (which
-  tests a merge of the branch with its base rather than the exact head commit,
-  so `github_run_binding.py` `run_binding` refuses it as
-  `GITHUB_RUN_BINDING_EVENT_NOT_PUSH` and the merge is refused with
-  `REQUIRED_CHECK_UNKNOWN`), any other passing check run whose workflow binding
-  is not confirmed, a malformed or incomplete listing, a read failure, a
-  rate-limit or permission refusal, an oversized answer, or an unavailable `gh`
-  sign-in all fail closed as `unknown`, never passed.
+- **Unknown:** every check run for that name at the head was started by an
+  event other than `push` (for example a `pull_request` run alone, which tests
+  a merge of the branch with its base and so never counts: `github_run_binding.py`
+  `run_binding` refuses it as `GITHUB_RUN_BINDING_EVENT_NOT_PUSH`, nothing
+  counts, and the merge is refused with `REQUIRED_CHECK_UNKNOWN`), any other
+  check run whose workflow binding is not confirmed, a malformed or
+  incomplete listing, a read failure, a rate-limit or permission refusal, an
+  oversized answer, or an unavailable `gh` sign-in all fail closed as
+  `unknown`, never passed.
 
 A check that is `failed`, `pending`, `missing` or `unknown` is not a passed
 required check, so the automatic merge is not allowed. After a failed check,
 fix the code and let GitHub run it again on the new head; while a check is
 still running, wait for it to finish and run the advance again; for a missing
 check, confirm the workflow actually runs on that head and that the configured
-`github_check` name, workflow path, runner and app id match it; for an unknown
-result caused by a `pull_request` trigger (`REQUIRED_CHECK_UNKNOWN`), change
-the workflow trigger on the target branch to `push` (covering Task branches)
-and start a new Task from there, because the commit of the old Task still
-holds the old workflow file and no `push` run can come for it; for any other
-unknown result, check the AI account's `gh` sign-in and access to the
-repository, then try the advance again.
+`github_check` name, workflow path, runner and app id match it. For an unknown
+result caused by `GITHUB_RUN_BINDING_EVENT_NOT_PUSH` (`REQUIRED_CHECK_UNKNOWN`),
+two cases apply: if the workflow has no `push` trigger that covers the
+branches of Tasks, change the workflow trigger on the target branch to `push`
+(covering Task branches) and start a new Task from there, because the commit
+of the old Task still holds the old workflow file and no `push` run can come
+for it; if the workflow already has such a `push` trigger but its `push` run
+has not appeared at the head yet, wait for it and run
+`llmtool task advance <task-id>` again. For any other unknown result, check
+the AI account's `gh` sign-in and access to the repository, then try the
+advance again.
 
 ## When a check does not count: `check_causes`
 
@@ -296,7 +341,7 @@ entry. Codes in one row are handled the same way.
 
 | Cause code | What it means | What to do |
 |---|---|---|
-| `GITHUB_RUN_BINDING_EVENT_NOT_PUSH` | The workflow run behind the check was started by an event other than `push` (for example `pull_request`), so it does not prove that the workflow tested the exact head commit (`github_run_binding.py` `run_binding`). | Change the workflow trigger on the target branch to `push` (covering Task branches) and start a new Task from there, as [What to look up on GitHub first](#what-to-look-up-on-github-first) says. The old Task's commit still holds the old workflow file, so no `push` run can come for it. |
+| `GITHUB_RUN_BINDING_EVENT_NOT_PUSH` | Every check run for this name at the head was started by an event other than `push` (for example `pull_request`), so none proves that the workflow tested the exact head commit (`github_run_binding.py` `run_binding`); a `pull_request` run alone never counts. | Two cases. If the workflow has no `push` trigger that covers the branches of Tasks, change the workflow trigger on the target branch to `push` (covering Task branches) and start a new Task from there, as [What to look up on GitHub first](#what-to-look-up-on-github-first) says: the old Task's commit still holds the old workflow file, so no `push` run can come for it. If the workflow already has such a `push` trigger but its `push` run has not appeared at the head yet, wait for it and then run `llmtool task advance <task-id>` again. |
 | `GITHUB_RUN_BINDING_CHECK_HEAD_MISMATCH`, `GITHUB_RUN_BINDING_RUN_HEAD_MISMATCH` | The check run, or the workflow run behind it, names a commit other than the exact published head. | Let the workflow run on a `push` at the exact published head, then run `llmtool task advance <task-id>` again; if the published head cannot get such a run, publish a new head through the Task flow and advance again. |
 | `GITHUB_RUN_BINDING_WORKFLOW_MISMATCH` | The workflow run names a workflow file path other than the configured `ci_trust.workflows[].path`. | Make the workflow file path in the repository match the configured path (and the `github_check` name match the check) on the target branch, then start a new Task from there. `ci_trust` cannot be changed by `project update`; if the registration named the wrong path, end the Tasks of the project, take it off the list with `llmtool project unregister`, then register it again under a new key with the right `ci_trust` (all steps are in [section 5 of the refusal guide](./a13-project-refusals.md#5-taking-a-project-off-the-list)); while it is still on the list, the new registration is refused with `PROJECT_IDENTITY_COLLISION`. |
 | `GITHUB_RUN_BINDING_REPOSITORY_MISMATCH`, `GITHUB_RUN_BINDING_HEAD_REPOSITORY_MISMATCH` | The workflow run's repository, or its head repository, is not the registered repository (for example the check comes from a fork). | Confirm that the workflow runs in the registered repository itself, not a fork; if the project registration named the wrong repository, end the Tasks of the project, take it off the list with `llmtool project unregister`, then register it again under a new key with the right repository (all steps are in [section 5 of the refusal guide](./a13-project-refusals.md#5-taking-a-project-off-the-list)); while it is still on the list, the new registration is refused with `PROJECT_IDENTITY_COLLISION`. Then start a new Task there. |
@@ -319,7 +364,10 @@ change `ci_trust`: a config file that names `ci_trust` is refused with
 update config and keep only `checks`, `data_class` or `allowed_providers`.
 Therefore `ci_trust` (the mode, app id, trusted workflow paths, workflow covers
 and runner settings) has to be right at registration; only the `checks` list
-can be changed later by an update. To register again with another `ci_trust`,
+can be changed later by an update. A project registered with a workflow entry
+naming fewer checks of one workflow file cannot add another entry for that
+file later, so it must be registered again to name more of one file. To
+register again with another `ci_trust`,
 follow the steps in
 [section 5 of the refusal guide](./a13-project-refusals.md#5-taking-a-project-off-the-list).
 Any update also makes existing
