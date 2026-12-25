@@ -229,7 +229,7 @@ class RoutePromptCapsTests(unittest.TestCase):
             env=env,
         )
         self.assertEqual(proc.returncode, 0, f"Process failed: {proc.stderr}\n{proc.stdout}")
-        self.assertIn("Read-only, provider-agnostic LLM CLI foundation.", proc.stdout)
+        self.assertIn("Run software Tasks with AI programs on your own machine.", proc.stdout)
         self.assertIn("{ask,", proc.stdout)
         self.assertIn("task", proc.stdout)
 
@@ -285,7 +285,7 @@ class RoutePromptCapsTests(unittest.TestCase):
             env=env,
         )
         self.assertEqual(proc.returncode, 0, f"Process failed: {proc.stderr}\n{proc.stdout}")
-        self.assertIn("Read-only, provider-agnostic LLM CLI foundation.", proc.stdout)
+        self.assertIn("Run software Tasks with AI programs on your own machine.", proc.stdout)
         self.assertIn("{ask,", proc.stdout)
         self.assertIn("task", proc.stdout)
 

@@ -89,8 +89,8 @@ RETIRED_FILE_MESSAGE = (
     'The old test backend file is no longer read and does not choose the '
     'exact-head test place. places.json and deployment.json are needed: choose '
     'it in deployment.json tests.exact_head, with the place in places.json '
-    '(see docs/guides/settings-pair-move-procedure.md). Then run task advance '
-    'again.')
+    '(see docs/guides/settings-pair-move-procedure.md in the llmtool '
+    'development repository). Then run task advance again.')
 
 
 class SelfdevTestBackendError(LLMToolError):

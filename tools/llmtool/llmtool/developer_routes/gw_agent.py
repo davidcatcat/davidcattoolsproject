@@ -48,7 +48,7 @@ _STATUS_EXIT = {'DONE': 0, 'BLOCKED': 3, 'MODEL_ERROR': 4,
 _AUDIT_RETENTION_SECONDS = 30 * 24 * 60 * 60
 _MAX_USAGE_TOKENS = 50_000_000
 _SESSION_FILE_MAX_BYTES = 16 * 1024 * 1024
-# Names the company gateway routes on. They are not model identities: the
+# Names the home LLM gateway routes on. They are not model identities: the
 # provider answers with the model it really served, which is what gets recorded.
 _ROUTING_ALIASES = frozenset({'gw'})
 _AUDIT_TOOLS = frozenset({'list_dir', 'read_file', 'grep', 'apply_edit', 'finish'})

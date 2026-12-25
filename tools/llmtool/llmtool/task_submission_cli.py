@@ -13421,7 +13421,7 @@ def _gw_agent_hold_message(refusal):
 
 def run_task_gw_agent_delegate(args, *, store, route_runner=None,
                                expected_failed_developer=None, d6_unchanged=None):
-    """Run the company Gw Agent Gateway route against its registered D6 task.
+    """Run the home LLM Gateway route against its registered D6 task.
 
     #3495 B2 (home LLM child): with ``expected_failed_developer`` D (only
     from run_task_retry_start) the stored developer must be D, every refusal
@@ -13505,9 +13505,9 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
     # role check uses this original repo route config.
     role_route_config = route_config
     try:
-        company_provider, generation = _gw_agent_endpoint()
-        model = company_provider.get('model')
-        base_url = company_provider.get('base_url')
+        gateway_provider, generation = _gw_agent_endpoint()
+        model = gateway_provider.get('model')
+        base_url = gateway_provider.get('base_url')
         profile = route_config.get('profile')
         max_output_tokens = generation.get('max_tokens') if type(generation) is dict else None
         context_cap_tokens = (profile.get('context_cap_tokens')
@@ -13549,7 +13549,7 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
         # 10800 s, at most the route max_timeout of 18000 s) rather than the
         # fixed route budget; otherwise a 5-hour run would stop at 3 hours.
         max_wall_seconds = timeout
-        if (company_provider.get('type') != 'openai-compatible' or
+        if (gateway_provider.get('type') != 'openai-compatible' or
                 type(model) is not str or not model or type(base_url) is not str or
                 not base_url or type(max_output_tokens) is not int or
                 type(context_cap_tokens) is not int or

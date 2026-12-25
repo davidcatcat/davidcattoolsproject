@@ -50,7 +50,7 @@ _CLAIM_FIELDS = frozenset(('holder', 'row', 'claimed_at', 'task_id', 'bound_at')
 _HOLDER = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}\Z')
 _UTC_SECONDS = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z')
 
-# Developer routes that take a registered D6 writer. Company gw only proposes
+# Developer routes that take a registered D6 writer. The retired text-proposal route only proposed
 # patches without file or Git authority, so it never counts as free capacity
 # for D6 work.
 DEVELOPER_ROUTES = ('claude-developer', 'opencode-developer', 'agy')

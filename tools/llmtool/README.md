@@ -1,6 +1,6 @@
 # llmtool — Generic LLMTool Core
 
-llmtool is a read-only, provider-agnostic LLM CLI foundation.
+llmtool runs software Tasks with AI programs on your own machine.
 
 這是可攜的通用 LLM CLI，也是未來 orchestration 的底座。目前 production providers
 為 `claude-cli`、`codex-cli`、`openai` 與 `openai-compatible`。`claude-cli` 使用本機 Claude CLI runtime，
