@@ -112,6 +112,13 @@ class SensitivePathsTests(unittest.TestCase):
         self.assertIn(path, rules['exact'])
         self.assertTrue(sensitive_paths.is_sensitive(path))
 
+    def test_board_server_is_sensitive(self):
+        # #2793: it decides who may read the board of the user's Tasks.
+        path = 'tools/llmtool/llmtool/board_server.py'
+        rules = json.loads(sensitive_paths._list_path().read_text(encoding='utf-8'))
+        self.assertIn(path, rules['exact'])
+        self.assertTrue(sensitive_paths.is_sensitive(path))
+
     def test_rename_checks_both_names(self):
         self.assertEqual(
             sensitive_paths.sensitive_matches([{
