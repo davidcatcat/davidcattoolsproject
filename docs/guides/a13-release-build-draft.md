@@ -73,16 +73,16 @@ The helpers named in these steps are on main. The exact commands for the file st
   - Rebuild the tree or rewrite the manifest over the finished files: `NPM_RELEASE_MANIFEST_MISSING`, `NPM_RELEASE_MANIFEST_UNREADABLE`, `NPM_RELEASE_MANIFEST_INVALID`, `NPM_RELEASE_MANIFEST_FILE_MISSING`, `NPM_RELEASE_MANIFEST_FILE_CHANGED`, `NPM_RELEASE_FILE_UNLISTED`.
   - Re-run `pack_manifest.py` after `package.json` is final: `NPM_RELEASE_INSTALL_METADATA_MISSING`, `NPM_RELEASE_INSTALL_METADATA_UNREADABLE`, `NPM_RELEASE_INSTALL_METADATA_NAME_MISMATCH`, `NPM_RELEASE_INSTALL_METADATA_VERSION_MISMATCH`, `NPM_RELEASE_INSTALL_METADATA_DIGEST_MISMATCH`.
   - Clean answer: `NPM_RELEASE_NO_FINDINGS`, exit 0, no permission to release.
-- **Present `package.json` finding on purpose:** a folder finished as in steps 1–4 gives only `NPM_RELEASE_PRIVATE_TRUE`, because the `private` entry is taken out only after the Owner's release GO. When it is taken out, run `pack_manifest.py` and this check again before packing.
+- **Present `package.json`:** a folder finished as in steps 1–4 gives no finding. The `private` entry was taken out after the Owner's release GO for version 0.1.0 ([#2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8070745567)); that GO is for this version only.
 - **Outputs:** the finding codes and exit status, or `NPM_RELEASE_NO_FINDINGS` on a clean run.
 - **Evidence:** command, exit status, and printed codes, with no file content or secret. Nothing in this step has been run; no clean result is claimed.
 
 ### 6. Pack the tree with npm
 
 - **Helper:** npm's pack command; no repository helper wraps it. The command is item 5 of [clean-machine Step 1a](./a13-4-clean-machine-check.md#1a-pack-the-npm-artifact).
-- **Inputs:** the finished `<tree>` from step 4, after step 5 reports no finding other than `NPM_RELEASE_PRIVATE_TRUE`; `package.json` declares the `files` allowlist `bin`, `python_bootstrap.py`, `python`, and `artifact-manifest.json`; npm packs `package.json`, `LICENSE` and `README.md` without an entry there.
+- **Inputs:** the finished `<tree>` from step 4, after step 5 reports no finding; `package.json` declares the `files` allowlist `bin`, `python_bootstrap.py`, `python`, and `artifact-manifest.json`; npm packs `package.json`, `LICENSE` and `README.md` without an entry there.
 - **Outputs:** the local tarball `davidcatcat-llmtool-0.1.0.tgz` written by npm and the npm output lines including the tarball filename.
-- **Stopping answers:** a nonzero pack exit; there is no repository refusal code. Do not pack while step 5 reports any other finding. A tarball packed while `NPM_RELEASE_PRIVATE_TRUE` is left is for the local check in step 7 only and is not the one to publish.
+- **Stopping answers:** a nonzero pack exit; there is no repository refusal code. Do not pack while step 5 reports any other finding.
 - **Evidence:** exit status, `npm pack` output lines with the tarball filename and local paths redacted, and the recorded tarball digest or integrity. Nothing in this step has been run.
 
 ### 7. Install the packed tarball locally and check the launcher
@@ -97,7 +97,7 @@ The helpers named in these steps are on main. The exact commands for the file st
 ### 8. Publish only after the Owner release GO and a package-name check
 
 - **Helper:** none on main for publication; no publication command is authorized or run here.
-- **Inputs:** the verified tarball and evidence from steps 1–7, explicit Owner release GO, and a separate package-name availability check. The Owner chose the public repository `davidcatcat/llmtool`, the package name `@davidcatcat/llmtool`, the version `0.1.0`, the licence MIT, and the npm account `davidcatcat`; that choice is no release GO. After the GO, `"private": true` is taken out, and steps 4–7 are repeated before publication, with no finding left in step 5; this guide proposes no date.
+- **Inputs:** the verified tarball and evidence from steps 1–7, explicit Owner release GO, and a separate package-name availability check. The Owner chose the public repository `davidcatcat/llmtool`, the package name `@davidcatcat/llmtool`, the version `0.1.0`, the licence MIT, and the npm account `davidcatcat`; the release GO for `0.1.0` came separately ([#2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8070745567)). The Owner uploads the tarball with npm's staged publishing and approves it in person; no AI has npm access. A later version needs its own GO.
 - **npm README:** the text is [tools/llmtool/npm/README.md](../../tools/llmtool/npm/README.md), copied into the package in step 3.
 - **Outputs:** the published npm package only after GO; not performed, and nothing in this note claims a released package.
 - **Stopping answers:** no fixed helper code exists on main; missing Owner release GO, a missing package-name availability check, or any release check finding stops publication.
