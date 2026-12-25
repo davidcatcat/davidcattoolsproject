@@ -174,7 +174,7 @@ After a work package completes, or after a Task is isolated, the PM runs the [Sc
 
 ## Scheduled sweep
 
-This single recurring schedule (about every 5 minutes in the PM session, for example `/loop 5m`, and after every result) (Owner 2026-11-02, #763). The PM does not wait on CI, a review or a single Worker while other authorized work in the #763 inventory can move. The schedule never authorizes work outside the authorized #763 scope, a Worker the policy does not allow, or a merge without its gates. Every sweep runs in this order:
+The check program checks every 5 minutes and wakes the PM only when something changed. A sweep runs when the check program reports a change, every 30 minutes by the schedule of the PM session (for example `/loop 30m`), and after every result ([Owner 2026-12-25](https://github.com/davidcatcat/davidcattoolsproject/issues/5086#issuecomment-8043280435); earlier Owner 2026-11-02, #763). The check program only reads and starts no work; the 30-minute schedule is separate from the program, so it also runs when the program has ended. When the program has ended or cannot be started, the PM goes back to a sweep about every 5 minutes (for example `/loop 5m`) until it runs again. The PM does not wait on CI, a review or a single Worker while other authorized work in the #763 inventory can move. The schedule never authorizes work outside the authorized #763 scope, a Worker the policy does not allow, or a merge without its gates. Every sweep runs in this order:
 
 1. **Continue in-flight work (uncapped):** read the llmtool PM inbox (`llmtool task inbox`), acknowledge handled events (`llmtool task ack`), and advance every active Task, formal review, bounded repair, CI check and merge that can move. The per-sweep cap of 2 applies only to new Developer Tasks in step 3; reviews, repairs, CI checks and merges have no per-sweep cap.
 2. **Check the backlog list:** reconcile the #763 inventory with GitHub deltas (new, reopened and unblocked items) within authorized scope. Never decide from only a few Issues, and never invent low-value Issues.
@@ -198,7 +198,7 @@ This single recurring schedule (about every 5 minutes in the PM session, for exa
 
 Sweep records must never use `target=Owner`, so [llmtool_monitor.py](../../../scripts/llmtool_monitor.py) star rows for Owner decisions are neither raised nor settled by sweep comments. Each record holds:
 
-- timestamp, sweep run ID, PM session and trigger (`schedule` or `Owner message`);
+- timestamp, sweep run ID, PM session and trigger (`schedule`, `check program` or `Owner message`);
 - backlog, in-flight and dispatchable counts;
 - new Task IDs with Developer and Issue, plus verified Developer start evidence (per [Transition record](#transition-record));
 - for each undispatched item (or by reference to the previous sweep comment when the undispatched list is unchanged), one allowed reason class with its evidence—`running` (`PR #N` or `Task <id>`), `waiting_owner` (link to the open `type=waiting_owner` comment), `blocked` (`blocked by #N` or overlapping writer `Task <id>`), `unauthorized` (specific scope/policy/budget/availability clause), or `closed` (`PR/Issue #N`)—forbidding vague free text such as `not suitable`, `later` or `low priority`;
@@ -213,7 +213,7 @@ Sweep records must never use `target=Owner`, so [llmtool_monitor.py](../../../sc
 - An Owner ask is made only when its `type=waiting_owner` marker is posted and shows in `llmtool_monitor.py --once`. Post it before asking in chat; a chat-only ask does not count, because the Owner does not scroll back (Owner 2026-11-07, #763).
 - Status answers give numbers first (`dispatched`, `merged`, `remaining`).
 - The schedule prompt must instruct the PM to re-read this `Scheduled sweep` section from canonical `main` on every sweep. The PM may stop and re-enable the schedule, recording both on the tracking Issue.
-- The schedule interval is an Owner decision. No AI changes it, including on takeover or when rebuilding the schedule (Owner 2026-11-07, #763).
+- The schedule interval is an Owner decision. No AI changes it, including on takeover or when rebuilding the schedule (Owner 2026-11-07, #763; [Owner 2026-12-25](https://github.com/davidcatcat/davidcattoolsproject/issues/5086#issuecomment-8043280435)).
 
 ### Merge window (Advisor technical practice)
 
