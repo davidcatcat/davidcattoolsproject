@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Task Board</title>
+  <link rel="stylesheet" href="board.css">
+  <script src="board.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-title">
+      <h1>Task Board</h1>
+      <p id="status-meta" class="status-meta">Loading board...</p>
+    </div>
+    <div class="topbar-controls">
+      <label for="project-filter">Project</label>
+      <select id="project-filter" name="project">
+        <option value="">All projects</option>
+      </select>
+    </div>
+  </header>
+
+  <div id="problem-banner" class="banner banner-problem" role="alert" hidden></div>
+  <div id="stale-banner" class="banner banner-stale" role="status" hidden></div>
+  <div id="empty-banner" class="banner banner-empty" role="status" hidden></div>
+
+  <main class="workspace">
+    <section id="board-columns" class="board-columns" aria-label="Task columns"></section>
+    <aside id="detail-panel" class="detail-panel" aria-label="Task details" hidden>
+      <div class="detail-header">
+        <h2 id="detail-title">Task Details</h2>
+        <button id="detail-close" type="button" class="detail-close" aria-label="Close task details">Close</button>
+      </div>
+      <dl id="detail-fields" class="detail-fields"></dl>
+    </aside>
+  </main>
+</body>
+</html>

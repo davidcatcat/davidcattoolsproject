@@ -1,0 +1,335 @@
+:root {
+  color-scheme: light dark;
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --surface-muted: #eef1f5;
+  --border: #d0d7de;
+  --text: #1f2328;
+  --text-muted: #59636e;
+  --accent: #0969da;
+  --accent-soft: #ddf4ff;
+  --attention-bg: #fff8e6;
+  --attention-border: #d4a72c;
+  --attention-badge: #9a6700;
+  --problem-bg: #ffebe9;
+  --problem-border: #cf222e;
+  --problem-text: #82071e;
+  --stale-bg: #fff8c5;
+  --stale-border: #bf8700;
+  --stale-text: #6a4c00;
+  --focus-ring: #0969da;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1117;
+    --surface: #161b22;
+    --surface-muted: #21262d;
+    --border: #30363d;
+    --text: #e6edf3;
+    --text-muted: #8b949e;
+    --accent: #58a6ff;
+    --accent-soft: #13233a;
+    --attention-bg: #271e09;
+    --attention-border: #d29922;
+    --attention-badge: #e3b341;
+    --problem-bg: #311216;
+    --problem-border: #f85149;
+    --problem-text: #ffa198;
+    --stale-bg: #2b2109;
+    --stale-border: #d29922;
+    --stale-text: #f0c665;
+    --focus-ring: #58a6ff;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.45;
+}
+
+.topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 1.25rem;
+  padding: 0.85rem 1.25rem;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.topbar-title h1 {
+  margin: 0;
+  font-size: 1.2rem;
+  font-weight: 600;
+}
+
+.status-meta {
+  margin: 0.15rem 0 0;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}
+
+.topbar-controls {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.topbar-controls label {
+  font-size: 0.85rem;
+  font-weight: 500;
+}
+
+.topbar-controls select {
+  font: inherit;
+  font-size: 0.88rem;
+  padding: 0.35rem 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.banner {
+  margin: 0.75rem 1.25rem 0;
+  padding: 0.65rem 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 0.9rem;
+}
+
+.banner-problem {
+  background: var(--problem-bg);
+  border-color: var(--problem-border);
+  color: var(--problem-text);
+  font-weight: 600;
+}
+
+.banner-stale {
+  background: var(--stale-bg);
+  border-color: var(--stale-border);
+  color: var(--stale-text);
+}
+
+.banner-empty {
+  background: var(--surface);
+  color: var(--text-muted);
+}
+
+.workspace {
+  display: flex;
+  align-items: flex-start;
+  gap: 1rem;
+  padding: 1rem 1.25rem 1.5rem;
+}
+
+.board-columns {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14.5rem, 1fr));
+  gap: 0.85rem;
+  align-items: start;
+}
+
+.column {
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.65rem;
+  min-width: 0;
+}
+
+.column[data-column="attention"] {
+  background: var(--attention-bg);
+  border-color: var(--attention-border);
+  border-width: 2px;
+}
+
+.column-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.55rem;
+  padding: 0.15rem 0.2rem;
+}
+
+.column-title {
+  margin: 0;
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+
+.column-count {
+  display: inline-block;
+  min-width: 1.5rem;
+  padding: 0.05rem 0.45rem;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 0.78rem;
+  font-weight: 600;
+  text-align: center;
+}
+
+.column[data-column="attention"] .column-count {
+  border-color: var(--attention-border);
+  color: var(--attention-badge);
+}
+
+.column-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.card-button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.6rem 0.7rem;
+  cursor: pointer;
+}
+
+.card-button:hover {
+  border-color: var(--accent);
+}
+
+.card-button[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.card-button:focus-visible,
+.detail-close:focus-visible,
+.topbar-controls select:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.card-title {
+  font-size: 0.9rem;
+  font-weight: 600;
+  margin-bottom: 0.35rem;
+  word-break: break-word;
+}
+
+.card-meta {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.15rem 0.5rem;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.card-meta-label {
+  font-weight: 500;
+}
+
+.card-meta-value {
+  color: var(--text);
+  word-break: break-word;
+}
+
+.card-step-code {
+  color: var(--attention-badge);
+  font-weight: 600;
+}
+
+.detail-panel {
+  flex: 0 0 21rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.85rem 1rem;
+  position: sticky;
+  top: 1rem;
+}
+
+.detail-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.75rem;
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.detail-header h2 {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.detail-close {
+  font: inherit;
+  font-size: 0.82rem;
+  padding: 0.25rem 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-muted);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.detail-fields {
+  margin: 0;
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.35rem 0.75rem;
+  font-size: 0.85rem;
+}
+
+.detail-fields dt {
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.detail-fields dd {
+  margin: 0;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+@media (max-width: 900px) {
+  .workspace {
+    flex-direction: column;
+    padding: 0.75rem;
+  }
+
+  .board-columns {
+    width: 100%;
+    grid-template-columns: 1fr;
+  }
+
+  .detail-panel {
+    width: 100%;
+    flex: none;
+    position: static;
+  }
+
+  .topbar {
+    padding: 0.75rem;
+  }
+
+  .banner {
+    margin: 0.6rem 0.75rem 0;
+  }
+}

@@ -23,6 +23,9 @@ _GUIDE_FILES = (
 
 ALLOWLIST_PATTERNS = (
     'llmtool/**/*.py',
+    'llmtool/board_web/board.css',
+    'llmtool/board_web/board.html',
+    'llmtool/board_web/board.js',
     'llmtool/project_cards/*.md',
     'llmtool/skills/*/SKILL.md',
     'scripts/claude_bg_dispatch.py',
