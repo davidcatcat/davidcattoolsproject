@@ -42,28 +42,48 @@ _DEVELOPER_STATES = {
 }
 
 
+# The kinds of merge record a Task can carry (merge_record_kind).
+MERGE_EVENT = 'MERGE_EVENT'
+MERGE_ATTEMPT = 'MERGE_ATTEMPT'
+MERGED_INTO = 'MERGED_INTO'
+
+
+def merge_record_kind(record):
+    """The merge record that makes this Task a merged one, or None without one.
+
+    The one place of the merge rule (#5086): derive_state and the chat screen's
+    stage both ask here. An abandonment comes before a merge record; the caller
+    checks it first.
+    """
+    if type(record) is not dict:
+        return None
+    events = record.get('completion_events')
+    events = events if type(events) is list else []
+    if any(type(event) is dict and event.get('source') == 'GITHUB' and
+           event.get('marker_type') == 'merge' and event.get('marker_status') == 'MERGED'
+           for event in events):
+        return MERGE_EVENT
+    # A task advance records a successful merge in the Task record's
+    # merge_attempt before any merge completion event is imported; a persisted
+    # MERGED state is completion evidence on its own.
+    merge_attempt = record.get('merge_attempt')
+    if type(merge_attempt) is dict and merge_attempt.get('state') == 'MERGED':
+        return MERGE_ATTEMPT
+    # #3308: a Task whose work went into another Task's merged PR carries a
+    # merged_into marker, written by the post-merge closure. It is not a merge
+    # event of this Task.
+    if valid_merged_into(record.get('merged_into'), task_id=record.get('task_id')):
+        return MERGED_INTO
+    return None
+
+
 def derive_state(record):
     """Derive only states supported by recognized persisted values."""
     if type(record) is not dict:
         return 'UNKNOWN'
     if 'abandonment' in record:
         return 'ABANDONED'
-    events = record.get('completion_events')
-    events = events if type(events) is list else []
-    if any(type(event) is dict and event.get('source') == 'GITHUB' and
-           event.get('marker_type') == 'merge' and event.get('marker_status') == 'MERGED'
-           for event in events):
-        return 'COMPLETED'
-    # A task advance records a successful merge in the Task record's
-    # merge_attempt before any merge completion event is imported; a persisted
-    # MERGED state is completion evidence on its own.
-    merge_attempt = record.get('merge_attempt')
-    if type(merge_attempt) is dict and merge_attempt.get('state') == 'MERGED':
-        return 'COMPLETED'
-    # #3308: a Task whose work went into another Task's merged PR carries a
-    # merged_into marker, written by the post-merge closure. It is not a merge
-    # event of this Task, and an abandonment (above) still comes first.
-    if valid_merged_into(record.get('merged_into'), task_id=record.get('task_id')):
+    if merge_record_kind(record) is not None:
         return 'COMPLETED'
     developer = record.get('developer')
     if type(developer) is dict:

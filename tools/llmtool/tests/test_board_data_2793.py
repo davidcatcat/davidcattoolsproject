@@ -99,7 +99,7 @@ class BoardDataTests(unittest.TestCase):
             'completion': {'state': 'WAITING_PM'},
             'developer': {'state': 'DEVELOPER_RESPONDED'},
         }
-        self.assertEqual(chat_tui_status.stage(done_record)[0], 'WAITING_PM')
+        self.assertEqual(chat_tui_status.stage(done_record)[0], 'DONE')
         self.write_record(DONE, done_record)
         self.write_record(OLD, {'request': 'Old task'}, mtime=0)
 
