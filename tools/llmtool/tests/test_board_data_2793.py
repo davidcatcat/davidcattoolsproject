@@ -36,7 +36,7 @@ class BoardDataTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         os.chmod(self.root, 0o700)
         self.store = TaskStore(root=self.root)
 
