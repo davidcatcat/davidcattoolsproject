@@ -7,7 +7,6 @@
     "type": "git",
     "url": "git+https://github.com/davidcatcat/llmtool.git"
   },
-  "private": true,
   "publishConfig": {
     "access": "public"
   },

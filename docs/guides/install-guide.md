@@ -117,8 +117,8 @@ export PATH="<home>/<prefix>/bin:$PATH"
 ```
 
 **If npm does not find the package:** when npm answers that it does not find
-`@davidcatcat/llmtool`, the first release is not on npm yet. The page of the
-source repository, https://github.com/davidcatcat/llmtool, shows the state.
+`@davidcatcat/llmtool`, check the name, which begins with `@davidcatcat/`, and
+that npm uses the public registry (`npm config get registry`).
 
 **Before you run this:** replace `<home>/<prefix>` with a directory inside your
 home directory. Once installed with `<home>/<prefix>/bin` on `PATH`,
@@ -1376,6 +1376,5 @@ These are the four fixed refusal names printed by
   [issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985),
   R2, [issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649),
   and R3, [issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769)).
-- The board (`llmtool board`): not yet shown by a recorded run.
 - Native Windows support, bundled Python, and an installer: not supported in
   version 1.

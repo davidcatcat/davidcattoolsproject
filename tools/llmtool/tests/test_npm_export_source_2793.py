@@ -262,7 +262,7 @@ class ExportSourceTests(unittest.TestCase):
 
 
 class PackageFolderTests(unittest.TestCase):
-    def test_finished_folder_has_only_the_private_finding(self):
+    def test_finished_folder_has_no_finding(self):
         holder = tempfile.TemporaryDirectory()
         self.addCleanup(holder.cleanup)
         tree = Path(holder.name).resolve() / 'tree'
@@ -275,8 +275,7 @@ class PackageFolderTests(unittest.TestCase):
             shutil.copyfile(NPM / name, tree / name)
         shutil.copytree(NPM / 'bin', tree / 'bin')
         self.assertRegex(pack_manifest.write_manifest(tree), r'\A[0-9a-f]{64}\Z')
-        self.assertEqual(release_preflight.preflight(tree),
-                         [release_preflight.PRIVATE_TRUE])
+        self.assertEqual(release_preflight.preflight(tree), [])
 
 
 if __name__ == '__main__':

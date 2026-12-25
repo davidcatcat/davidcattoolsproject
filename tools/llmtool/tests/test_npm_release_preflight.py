@@ -234,7 +234,7 @@ class FindingTests(_PackageTestCase):
 
 
 class PresentPackageJsonTests(_PackageTestCase):
-    def test_present_package_json_has_only_the_private_finding(self):
+    def test_present_package_json_has_no_finding(self):
         root = self.base / 'present'
         root.mkdir()
         (root / 'package.json').write_bytes(
@@ -251,8 +251,8 @@ class PresentPackageJsonTests(_PackageTestCase):
             len(pack_manifest.write_manifest(str(root))), 64)
 
         code, lines = self.run_preflight(root)
-        self.assertEqual(code, 1)
-        self.assertEqual(lines, [release_preflight.PRIVATE_TRUE])
+        self.assertEqual(code, 0)
+        self.assertEqual(lines, [release_preflight.NO_FINDINGS])
 
 
 if __name__ == '__main__':

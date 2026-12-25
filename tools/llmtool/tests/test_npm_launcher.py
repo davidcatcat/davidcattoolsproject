@@ -251,7 +251,7 @@ class MissingCoreTests(_LauncherCase):
 
 
 class PackageMetadataTests(unittest.TestCase):
-    def test_package_json_names_the_release_and_stays_private(self):
+    def test_package_json_names_the_release_and_may_be_published(self):
         package = json.loads((_NPM / 'package.json').read_text(encoding='utf-8'))
         self.assertEqual(package['name'], '@davidcatcat/llmtool')
         self.assertEqual(package['version'], '0.1.0')
@@ -260,8 +260,8 @@ class PackageMetadataTests(unittest.TestCase):
         self.assertEqual(package['repository'], {
             'type': 'git', 'url': 'git+https://github.com/davidcatcat/llmtool.git'})
         self.assertEqual(package['publishConfig'], {'access': 'public'})
-        # Taken out only after the Owner's release GO.
-        self.assertIs(package['private'], True)
+        # Taken out after the Owner's release GO of 2026-12-26 (#2793).
+        self.assertNotIn('private', package)
         self.assertEqual(package['engines'], {'node': '>=20'})
         self.assertEqual(package['os'], ['darwin', 'linux'])
         self.assertEqual(package['bin'], {'llmtool': 'bin/llmtool.js'})

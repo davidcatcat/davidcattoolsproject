@@ -47,9 +47,9 @@ llmtool doctor
 llmtool setup
 ```
 
-When npm answers that it does not find the package, the first release is not on
-npm yet; the page of the source repository,
-https://github.com/davidcatcat/llmtool, shows the state.
+When npm answers that it does not find the package, check the name, which
+begins with `@davidcatcat/`, and that npm uses the public registry
+(`npm config get registry`).
 
 Replace `<home>/<prefix>` with a folder in your home; no administrator rights
 are needed. If Python is not on `PATH`, run
@@ -225,7 +225,7 @@ top of the package. The vendored PyYAML licence is at
 The linked records of these runs are in the development repository
 `davidcatcat/davidcattoolsproject`.
 
-Real runs to 2026-12-24 have shown:
+Real runs to 2026-12-25 have shown:
 
 - **Run 5 (2026-12-19, fresh Linux ARM64, Python 3.9):** install from a locally
   packed package for one user, guided and non-interactive `setup`, `doctor`,
@@ -267,6 +267,11 @@ Real runs to 2026-12-24 have shown:
   the merge, on one Mac, in Claude Code's auto permission mode, with no refusal
   or failed review. Limits: one Issue, one Task and one pull request to the
   merge, on one Mac.
+- **Board (2026-12-25, macOS on Intel, separate account, package built from the
+  public source)**
+  ([issue 2793, comment 8070648459](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8070648459)):
+  `llmtool board` showed the one finished Task in the browser on the same
+  machine and ended with Ctrl+C. Limits: one Task, one Mac.
 
 **Not shown by a real run yet:** an npm install or update that is really
 interrupted; install from the public npm registry;
