@@ -1260,6 +1260,63 @@ mean that the change passed.
 
 This is a gate, not a bug: empty checks do not mean the revision passed.
 
+## See your Tasks on the board
+
+The board is a small page in your browser that shows your own Tasks and where
+each one stands. It only shows: it changes no Task, no setting and no file.
+
+**Start it** in a terminal:
+
+```sh
+llmtool board
+```
+
+**What you see:** two lines. The first gives the address of the board, which
+begins with `http://127.0.0.1:`, and the second says that Ctrl+C ends it. The
+board takes a free port by itself. To choose the port, add `--port <number>`
+with a whole number from 0 to 65535; 0 means a free port.
+
+**Open it:** copy the whole address into a browser on the same machine.
+`llmtool` does not open the browser for you. The long part of the address is an
+access value: whoever has it and can reach this machine's own ports can read the
+board, so do not give the address to others. Each start gives a new address, and
+an old one no longer works. In version 1 the board cannot be opened from a phone
+or from another machine.
+
+**Keep the terminal open** while you use the board. The page asks for the newest
+state every few seconds. **End it** with Ctrl+C in that terminal; the page then
+says that it can no longer read the board.
+
+**What the columns show:**
+
+| Column | Where its Tasks stand |
+|---|---|
+| Queued | they wait for a Developer |
+| Developing | a Developer is working |
+| Testing | the result is being published or tested |
+| Review | a review is due or running, or its result is being recorded |
+| Repair | a repair is due or running |
+| Merge | they are being completed or are ready to be merged |
+| Attention | they need someone to look; the card shows the step code that says why |
+| Done | they are finished |
+
+Select a card to see its details, with a short note on the step. A dash (`-`)
+stands for a value that is not recorded. The board shows the Tasks of all
+registered projects that changed in the last seven days, at most 200 of them,
+the newest first; a Task that is not there may only be older. Without such a
+Task the page says `There is no Task yet.`
+
+**Refusals:** the command prints a code, ends with exit code 2 and shows no
+board.
+
+- `BOARD_PORT_UNAVAILABLE` — the port cannot be used, mostly because another
+  program, or another board, uses it. Start the board without `--port`, or
+  choose another number; numbers below 1024 are often reserved.
+- `BOARD_PAGE_UNREADABLE` — a file of the page is missing or cannot be read in
+  a source checkout. Restore the folder `tools/llmtool/llmtool/board_web` from
+  Git and start the board again. An installed package gives an `LLMTOOL_*` code
+  instead; then install the complete package again (Step 2).
+
 ## If an upgrade was interrupted
 
 If the install state of the installed tree is not verified — for example, an
@@ -1287,6 +1344,9 @@ environment variable or flag overrides this refusal.
 Read-only commands still run, so you can look at the state before acting:
 `doctor`, `roles`, `uninstall-report`, `setup --plan`, `user-config --plan`,
 `trust show`, `consent show`, `project list`, `config path`, and `help`.
+`board` only reads as well, but it takes its page from the verified package, so
+while the package is incomplete it ends with the `LLMTOOL_ARTIFACT_*` code and
+shows no board.
 
 The way forward is to reinstall the complete package (Step 2) and then run the
 command again. Per-user data is kept by the reinstall.
@@ -1316,5 +1376,6 @@ These are the four fixed refusal names printed by
   [issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985),
   R2, [issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649),
   and R3, [issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769)).
+- The board (`llmtool board`): not yet shown by a recorded run.
 - Native Windows support, bundled Python, and an installer: not supported in
   version 1.

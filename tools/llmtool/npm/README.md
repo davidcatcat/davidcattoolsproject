@@ -81,6 +81,8 @@ The PM guide is `llmtool guide ai-pm-for-your-project`; the full command
 sequence is in `llmtool guide a13-first-project-task`, refusal codes are in
 `llmtool guide a13-project-refusals`, and GitHub checks are explained in
 `llmtool guide a13-github-checks`. Run `llmtool guide` to list the pages.
+`llmtool board` shows your Tasks on a read-only page in the browser on your own
+machine.
 
 ## Where to report a problem
 
