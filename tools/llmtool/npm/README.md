@@ -191,10 +191,14 @@ list of projects is kept when it differs from the backup and names a project.
 
 A backup holds per-user settings files, but not project settings, Task records,
 a project's trust file, consent, acceptance, or other state files. If an
-install or update is interrupted, the commands that write user files refuse
-with an `LLMTOOL_ARTIFACT_*` code until the complete package is installed
-again; `llmtool doctor` and `llmtool lifecycle inventory` check the state. The
-same steps are in `llmtool guide install-guide`.
+install or update is interrupted and the `llmtool` command is missing, run the
+same install command again (`npm install --global --prefix <home>/<prefix>`
+with the same prefix folder as before) to repair it, then check the state with
+`llmtool doctor` and `llmtool lifecycle inventory`. If the command still runs
+but the package is incomplete, the commands that write user files refuse with an
+`LLMTOOL_ARTIFACT_*` code until the complete package is installed again;
+`llmtool doctor` and `llmtool lifecycle inventory` check the state. The same
+steps are in `llmtool guide install-guide`.
 
 ## Taking it away
 
@@ -277,9 +281,25 @@ Real runs to 2026-12-25 have shown:
   the public version `0.1.0` was installed from the registry once;
   `llmtool --version` gave `0.1.0` and the guide list opened, and no Task was
   run with this installation.
+- **Interrupted npm update (2026-12-25, macOS on Intel, empty home folders,
+  `0.1.0`)**
+  ([issue 2793, comment 8074714734](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8074714734)):
+  `npm` was ended with a kill signal at eight different moments during an
+  update of `0.1.0`, each in its own empty home folder. Four of the eight tries
+  were really interrupted (two early and two while `npm` exchanged the folders),
+  and `npm` had already finished in the other four. In the two ended early, the
+  old package was untouched and worked; in the two ended during the exchange,
+  the `llmtool` command was missing and the old package lay under a hidden name
+  beside the new folder. Settings files were unchanged in all eight tries, and
+  running the same install command again gave a complete package each time.
+  Limits: the old and new versions were the same (`0.1.0`), one `npm` version
+  was used, no Task was running, there was no loss of power, an interruption
+  between two different versions stays open, and an interrupted uninstall was
+  not tried.
 
-**Not shown by a real run yet:** an npm install or update that is really
-interrupted; a Task with an installation from the public npm registry;
+**Not shown by a real run yet:** an interrupted npm update between two
+different versions; an interrupted uninstall; a Task with an installation from
+the public npm registry;
 Linux x86_64 and macOS on ARM;
 AGY, Codex, or the home LLM as Developer; AGY as Reviewer; OpenCode or the home
 LLM as Reviewer; a remote Developer host for a user's project (not in version

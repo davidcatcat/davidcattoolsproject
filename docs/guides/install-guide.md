@@ -37,8 +37,20 @@ An installation of the public version `0.1.0` from the public npm registry
 once, with an empty home folder on a Mac, showed `llmtool --version`
 (`0.1.0`) and the guide list, and no Task was run with this installation
 ([issue 2793, comment 8073462031](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8073462031)).
-No real run has shown an npm
-install or update that is really interrupted, AGY or Codex or the home LLM as
+A trial of an interrupted npm update of `0.1.0` on 2026-12-25 on one Mac on
+Intel, with npm ended by a kill signal at eight different moments in separate
+empty home folders, had four real interruptions (two early, where the old
+package was untouched and worked, and two during the folder exchange, where the
+`llmtool` command was missing and the old package lay under a hidden name
+beside the new folder) and four tries where npm had already finished; settings
+files were unchanged in all eight tries, and running the same install command
+again gave a complete package each time
+([issue 2793, comment 8074714734](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8074714734),
+with the limits that the old and new versions were the same, one npm version was
+used, no Task was running, there was no loss of power, and an interrupted
+uninstall was not tried).
+No real run has shown an interrupted npm update between two different versions,
+an interrupted uninstall, AGY or Codex or the home LLM as
 Developer, AGY or OpenCode or the home LLM as Reviewer, a loop from an Issue to
 a merge with one AI only, a remote Developer host (not part of version 1),
 macOS on ARM, or Linux `x86_64`. Native Windows is not supported in version 1.
@@ -1206,9 +1218,9 @@ There is no update or rollback command of `llmtool` itself. An update or a retur
 2. Check the backup with `llmtool lifecycle check <backup_dir>`.
 3. Restore it with `llmtool lifecycle restore <backup_dir>`. Restore first makes another backup of the current per-user files (a pre-restore backup set) and prints its folder path; the list-of-projects rule above still applies.
 
-**After an interrupted install:** the commands that write user files refuse with an `LLMTOOL_ARTIFACT_*` code until the package is installed again completely, while the reading commands still answer. Reinstall the complete package with npm, then check the state with `llmtool doctor` and `llmtool lifecycle inventory`. While the package is incomplete, `llmtool doctor` and `llmtool setup --plan --user-config <file>` can give `WORKER_POLICY_INVALID` for a policy file that is right, so install the package again completely first and look at the policy file only when the code is still there. What npm itself leaves on disk after an interruption is not described here.
+**After an interrupted install:** if the `llmtool` command is missing after an interrupted install or update, run the same install command again (`npm install --global --prefix <home>/<prefix>` with the same prefix folder as Step 2) to repair it, then check the state with `llmtool doctor` and `llmtool lifecycle inventory`. If the command still runs on an incomplete tree, the commands that write user files refuse with an `LLMTOOL_ARTIFACT_*` code until the package is installed again completely, while the reading commands still answer. Reinstall the complete package with npm, then check the state with `llmtool doctor` and `llmtool lifecycle inventory`. While the package is incomplete, `llmtool doctor` and `llmtool setup --plan --user-config <file>` can give `WORKER_POLICY_INVALID` for a policy file that is right, so install the package again completely first and look at the policy file only when the code is still there. What npm itself documents about an interruption is unchanged: npm itself documents nothing about what an interrupted install or update leaves on disk.
 
-**Shown by run R3 and still open:** run R3 ([issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769)) showed on 2026-12-24, on macOS on Intel in a separate user account that earlier runs had used with locally packed `0.0.1` and `0.0.2`, a backup and update, an incomplete package with its refusals, going back with a restore, and uninstall with npm; settings, consents, check records and one unfinished Task were unchanged at each of the four later points. Its limits: four starts of the run script and not one uninterrupted run, not a clean account, one Mac on Intel, one remote host, one small check, and the incomplete package was made by renaming one file, not by an npm run that was really interrupted. The public version `0.1.0` was installed from the public npm registry once, with an empty home folder on a Mac, where `llmtool --version` gave `0.1.0` and the guide list opened, and no Task was run with this installation ([issue 2793, comment 8073462031](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8073462031)). Still open: a run of these steps on a clean machine, a Task with an installation from the public npm registry, and an npm install or update that is really interrupted end to end.
+**Shown by run R3 and still open:** run R3 ([issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769)) showed on 2026-12-24, on macOS on Intel in a separate user account that earlier runs had used with locally packed `0.0.1` and `0.0.2`, a backup and update, an incomplete package with its refusals, going back with a restore, and uninstall with npm; settings, consents, check records and one unfinished Task were unchanged at each of the four later points. Its limits: four starts of the run script and not one uninterrupted run, not a clean account, one Mac on Intel, one remote host, one small check, and the incomplete package was made by renaming one file, not by an npm run that was really interrupted. The public version `0.1.0` was installed from the public npm registry once, with an empty home folder on a Mac, where `llmtool --version` gave `0.1.0` and the guide list opened, and no Task was run with this installation ([issue 2793, comment 8073462031](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8073462031)). A trial of an interrupted npm update of `0.1.0` on 2026-12-25 on one Mac on Intel, ending npm with a kill signal at eight different moments in separate empty home folders, had four real interruptions out of the eight tries (two early, where the old package was untouched and worked, and two during the folder exchange, where the `llmtool` command was missing and the old package lay under a hidden name beside the new folder) and four tries where npm had already finished; settings files were unchanged in all eight tries, and running the same install command again gave a complete package each time ([issue 2793, comment 8074714734](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8074714734)). Its limits: the old and new versions were the same (`0.1.0`), one npm version was used, no Task was running, there was no loss of power, and an interrupted uninstall was not tried. Still open: a run of these steps on a clean machine, a Task with an installation from the public npm registry, an interrupted npm update between two different versions, and an interrupted uninstall.
 
 ## Uninstalling
 
@@ -1322,6 +1334,13 @@ board.
   instead; then install the complete package again (Step 2).
 
 ## If an upgrade was interrupted
+
+If the `llmtool` command is missing after an interrupted install or update
+(for example, when npm was ended while exchanging folders), run the same
+install command again (`npm install --global --prefix <home>/<prefix>` with the
+same prefix folder as Step 2) to repair it, then check the state with
+`llmtool doctor` and `llmtool lifecycle inventory`. Per-user data is kept by
+the reinstall.
 
 If the install state of the installed tree is not verified — for example, an
 upgrade that stopped partway through, or package files that changed — the
