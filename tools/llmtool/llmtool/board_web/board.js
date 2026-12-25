@@ -2,6 +2,7 @@
   'use strict';
 
   var POLL_INTERVAL_MS = 5000;
+  var FETCH_TIMEOUT_MS = 15000;
   var BOARD_PATH = 'board.json';
   var DASH = '-';
 
@@ -10,7 +11,10 @@
     staleSince: null,
     selectedCardId: null,
     selectedProject: '',
-    inFlight: false
+    inFlight: false,
+    lastProjectsKey: null,
+    lastBoardSignature: null,
+    renderedCards: []
   };
 
   var els = {
@@ -95,6 +99,15 @@
       state.selectedProject = '';
     }
 
+    var projectsKey = JSON.stringify(projects);
+    if (projectsKey === state.lastProjectsKey) {
+      if (els.projectFilter.value !== state.selectedProject) {
+        els.projectFilter.value = state.selectedProject;
+      }
+      return;
+    }
+    state.lastProjectsKey = projectsKey;
+
     var options = [];
     var allOpt = document.createElement('option');
     allOpt.value = '';
@@ -156,9 +169,16 @@
       makeMetaRow('Developer', formatValue(card && card.developer)),
       makeMetaRow('Project', formatValue(card && card.project)),
       makeMetaRow('PR', formatPr(card && card.pr)),
-      makeMetaRow('Repairs', formatValue(card && card.repairs)),
-      makeMetaRow('In step', formatDuration(card && card.since))
+      makeMetaRow('Repairs', formatValue(card && card.repairs))
     ];
+    if (card && card.column === 'attention') {
+      var stepRow = makeMetaRow('Step', formatValue(card.step));
+      stepRow[1].className = 'card-meta-value card-step-code';
+      rows.push(stepRow);
+    }
+    var stepTimeRow = makeMetaRow('In step', formatDuration(card && card.since));
+    rows.push(stepTimeRow);
+
     for (var i = 0; i < rows.length; i += 1) {
       meta.appendChild(rows[i][0]);
       meta.appendChild(rows[i][1]);
@@ -174,7 +194,36 @@
       render();
     });
 
-    return btn;
+    return {
+      id: cardId,
+      button: btn,
+      stepTimeEl: stepTimeRow[1],
+      since: card && card.since
+    };
+  }
+
+  function focusCardById(cardId) {
+    if (cardId === null || cardId === undefined) {
+      return;
+    }
+    for (var i = 0; i < state.renderedCards.length; i += 1) {
+      if (state.renderedCards[i].id === cardId) {
+        try {
+          state.renderedCards[i].button.focus({ preventScroll: true });
+        } catch (err) {
+          state.renderedCards[i].button.focus();
+        }
+        return;
+      }
+    }
+  }
+
+  function computeBoardSignature(columns, filteredCards, selectedProject) {
+    return JSON.stringify({
+      columns: columns,
+      cards: filteredCards,
+      selectedProject: selectedProject
+    });
   }
 
   function renderDetailPanel(filteredCards) {
@@ -266,6 +315,8 @@
     if (!data) {
       els.statusMeta.textContent = 'Unavailable';
       els.boardColumns.replaceChildren();
+      state.lastBoardSignature = null;
+      state.renderedCards = [];
       renderBanners(null, []);
       renderDetailPanel([]);
       return;
@@ -276,6 +327,45 @@
 
     var filteredCards = filterCards(data.cards);
     renderBanners(data, filteredCards);
+
+    var boardSignature = computeBoardSignature(data.columns, filteredCards, state.selectedProject);
+    if (boardSignature === state.lastBoardSignature) {
+      for (var r = 0; r < state.renderedCards.length; r += 1) {
+        var entry = state.renderedCards[r];
+        var isPressed = entry.id !== null && entry.id === state.selectedCardId;
+        entry.button.setAttribute('aria-pressed', isPressed ? 'true' : 'false');
+        entry.stepTimeEl.textContent = formatDuration(entry.since);
+      }
+      renderDetailPanel(filteredCards);
+      return;
+    }
+
+    var activeEl = document.activeElement;
+    var hasFocusedCard = false;
+    var focusedCardId = null;
+    for (var f = 0; f < state.renderedCards.length; f += 1) {
+      if (state.renderedCards[f].button === activeEl) {
+        hasFocusedCard = true;
+        focusedCardId = state.renderedCards[f].id;
+        break;
+      }
+    }
+
+    var columnScrolls = Object.create(null);
+    var existingColumns = els.boardColumns.querySelectorAll('.column');
+    for (var c = 0; c < existingColumns.length; c += 1) {
+      var colEl = existingColumns[c];
+      var colKey = colEl.getAttribute('data-column');
+      if (colKey !== null) {
+        var listEl = colEl.querySelector('.column-cards');
+        columnScrolls[colKey] = {
+          colTop: colEl.scrollTop,
+          colLeft: colEl.scrollLeft,
+          listTop: listEl ? listEl.scrollTop : 0,
+          listLeft: listEl ? listEl.scrollLeft : 0
+        };
+      }
+    }
 
     var byColumn = Object.create(null);
     for (var i = 0; i < filteredCards.length; i += 1) {
@@ -288,6 +378,7 @@
     }
 
     var columnEls = [];
+    var nextRenderedCards = [];
     for (var j = 0; j < data.columns.length; j += 1) {
       var col = data.columns[j];
       var key = col && typeof col.key === 'string' ? col.key : '';
@@ -317,13 +408,38 @@
       var list = document.createElement('div');
       list.className = 'column-cards';
       for (var k = 0; k < colCards.length; k += 1) {
-        list.appendChild(createCardElement(colCards[k]));
+        var cardEntry = createCardElement(colCards[k]);
+        list.appendChild(cardEntry.button);
+        nextRenderedCards.push(cardEntry);
       }
       section.appendChild(list);
       columnEls.push(section);
     }
 
     els.boardColumns.replaceChildren.apply(els.boardColumns, columnEls);
+    state.renderedCards = nextRenderedCards;
+    state.lastBoardSignature = boardSignature;
+
+    var rebuiltColumns = els.boardColumns.querySelectorAll('.column');
+    for (var s = 0; s < rebuiltColumns.length; s += 1) {
+      var rebuiltCol = rebuiltColumns[s];
+      var rebuiltKey = rebuiltCol.getAttribute('data-column');
+      if (rebuiltKey !== null && columnScrolls[rebuiltKey]) {
+        var saved = columnScrolls[rebuiltKey];
+        rebuiltCol.scrollTop = saved.colTop;
+        rebuiltCol.scrollLeft = saved.colLeft;
+        var rebuiltList = rebuiltCol.querySelector('.column-cards');
+        if (rebuiltList) {
+          rebuiltList.scrollTop = saved.listTop;
+          rebuiltList.scrollLeft = saved.listLeft;
+        }
+      }
+    }
+
+    if (hasFocusedCard) {
+      focusCardById(focusedCardId);
+    }
+
     renderDetailPanel(filteredCards);
   }
 
@@ -332,7 +448,21 @@
       return;
     }
     state.inFlight = true;
-    fetch(BOARD_PATH, { cache: 'no-store' })
+    var controller = typeof AbortController === 'function' ? new AbortController() : null;
+    var timedOut = false;
+    var timeoutId = setTimeout(function () {
+      timedOut = true;
+      if (controller) {
+        controller.abort();
+      }
+    }, FETCH_TIMEOUT_MS);
+
+    var fetchOptions = { cache: 'no-store' };
+    if (controller) {
+      fetchOptions.signal = controller.signal;
+    }
+
+    fetch(BOARD_PATH, fetchOptions)
       .then(function (response) {
         if (!response.ok) {
           throw new Error('HTTP ' + response.status);
@@ -340,6 +470,9 @@
         return response.json();
       })
       .then(function (data) {
+        if (timedOut) {
+          return;
+        }
         if (!isValidBoardDocument(data)) {
           throw new Error('Invalid board document');
         }
@@ -354,6 +487,7 @@
         render();
       })
       .finally(function () {
+        clearTimeout(timeoutId);
         state.inFlight = false;
       });
   }
@@ -364,14 +498,21 @@
   });
 
   els.detailClose.addEventListener('click', function () {
+    var previousCardId = state.selectedCardId;
     state.selectedCardId = null;
     render();
+    focusCardById(previousCardId);
   });
 
   document.addEventListener('keydown', function (event) {
     if (event.key === 'Escape' && state.selectedCardId !== null) {
+      var fromDetailPanel = els.detailPanel.contains(document.activeElement);
+      var previousCardId = state.selectedCardId;
       state.selectedCardId = null;
       render();
+      if (fromDetailPanel) {
+        focusCardById(previousCardId);
+      }
     }
   });
 

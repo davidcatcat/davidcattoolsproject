@@ -147,6 +147,26 @@ class BoardPageTests(unittest.TestCase):
                     (BOARD_WEB_DIR / name).read_bytes(),
                 )
 
+    def test_board_js_handles_diff_focus_projects_timeout_and_attention_step(self):
+        js_text = self._read_board_file('board.js')
+        # Point 1: incremental update, in-place pressed/step-time update, focus & scroll preservation
+        self.assertIn('computeBoardSignature', js_text)
+        self.assertIn('lastBoardSignature', js_text)
+        self.assertIn("setAttribute('aria-pressed'", js_text)
+        self.assertIn('formatDuration(entry.since)', js_text)
+        self.assertIn('preventScroll: true', js_text)
+        self.assertIn('scrollTop', js_text)
+        self.assertIn('focusCardById', js_text)
+        # Point 2: project list options replaced only when changed
+        self.assertIn('lastProjectsKey', js_text)
+        # Point 3: 15s request timeout using AbortController
+        self.assertIn('15000', js_text)
+        self.assertIn('AbortController', js_text)
+        self.assertIn('.abort()', js_text)
+        # Point 4: attention column cards show step code
+        self.assertIn("=== 'attention'", js_text)
+        self.assertIn('card-step-code', js_text)
+
 
 if __name__ == '__main__':
     unittest.main()

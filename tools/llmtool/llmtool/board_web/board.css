@@ -246,6 +246,11 @@ body {
   word-break: break-word;
 }
 
+.card-step-code {
+  color: var(--attention-badge);
+  font-weight: 600;
+}
+
 .detail-panel {
   flex: 0 0 21rem;
   background: var(--surface);
