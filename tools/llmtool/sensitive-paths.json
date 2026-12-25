@@ -42,6 +42,7 @@
     "tools/llmtool/llmtool/task_store.py",
     "tools/llmtool/llmtool/task_submission_cli.py",
     "tools/llmtool/llmtool/packaged_session_bind.py",
+    "tools/llmtool/llmtool/board_server.py",
     "tools/llmtool/llmtool/developer_diff_screen.py",
     "tools/llmtool/llmtool/skill_ledger.py",
     "tools/llmtool/llmtool/skill_gate.py",
