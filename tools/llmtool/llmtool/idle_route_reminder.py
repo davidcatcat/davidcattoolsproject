@@ -57,7 +57,9 @@ Task records are parsed without full validation; the inbox passes
 ``unreadable_records`` from its own validated scan. Each TaskStore instance
 keeps a per-record summary in memory, reused only while the record file's
 metadata (and that of the repair Tasks it names) is unchanged, so a waiting
-inbox does not reparse unchanged records.
+inbox does not reparse unchanged records. The inbox read carries the summaries
+of finished Tasks and of other projects' Tasks to the next process
+(finished_task_facts, #5086); this module itself writes nothing.
 
 #3195 PM-needed Tasks. ``pm_needed`` names, per Developer route, the Tasks that
 need a PM action. It is a read-only derivation from the stored Task records and
@@ -571,7 +573,9 @@ def _scan_pass(store, memo):
                     continue
                 # Keep the summary only if the file did not change around the read.
                 if key is not None and record_key(store, task_id) == key:
-                    memo[task_id] = (key, summary, need, continues, other)
+                    # The last field says whether another process may use it too.
+                    memo[task_id] = (key, summary, need, continues, other,
+                                     other or _is_finished(record))
             if continues is not None:
                 continued.add(continues)
             route, facts, runs, age = summary
