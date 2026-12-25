@@ -56,7 +56,7 @@ import stat
 import time
 from pathlib import Path
 
-from . import idle_route_notes, idle_route_reminder, review_classify
+from . import finished_task_facts, idle_route_notes, idle_route_reminder, review_classify
 from .errors import LLMToolError
 from .store_fingerprint import fingerprint_directory
 from .task_index import TaskStatusIndex, record_key
@@ -607,7 +607,9 @@ def _terminal_scan(store, session_key):
 
     Records are parsed without full validation, and a summary is reused while the
     record file is unchanged; every candidate is read again through ``get``. An
-    unreadable record is skipped here: the session scan already counts it.
+    unreadable record is skipped here: the session scan already counts it. The
+    last memo field marks a finished Task, whose summary the inbox read may keep
+    for the next process (finished_task_facts, #5086).
     """
     memo = store.__dict__.setdefault(_TERMINAL_MEMO, {})
     candidates, successors, repairs = [], {}, {}
@@ -624,10 +626,11 @@ def _terminal_scan(store, session_key):
                         directory = store._dirfd(create=False)
                         if directory is None:
                             raise OSError('Task store root is gone')
-                    summary = _terminal_summary(
-                        store._read_at(directory, task_id, validate=False))
+                    record = store._read_at(directory, task_id, validate=False)
+                    summary = _terminal_summary(record)
                     if key is not None and record_key(store, task_id) == key:
-                        memo[task_id] = (key, summary)
+                        memo[task_id] = (key, summary,
+                                         idle_route_reminder._is_finished(record))
                     else:
                         memo.pop(task_id, None)
                 session, continued, answers = summary
@@ -919,8 +922,14 @@ def read_inbox(store, session_key):
     When the Tasks cannot be listed, ``store_error_code`` is present and the
     status is ATTENTION: no event was read, so the empty ``events`` and the zero
     ``unreadable_task_count`` say nothing about the store.
+
+    #5086: what the scans learned from an unchanged record is taken from and kept
+    in one file beside the store (finished_task_facts); it changes no answer.
     """
-    return _inbox(store, session_key, reconcile=True)
+    finished_task_facts.fill(store, _TERMINAL_MEMO)
+    inbox = _inbox(store, session_key, reconcile=True)
+    finished_task_facts.keep(store, _TERMINAL_MEMO)
+    return inbox
 
 
 def _refuse_adoption(code):

@@ -230,8 +230,9 @@ class InboxReadTests(_Case):
         files = self._files()
         answer, reads = self._reads(lambda: self._inbox(store))
         self.assertEqual(answer, self.answer)
-        self.assertEqual(sorted(reads), sorted(self.finished))
-        self.assertLessEqual(max(reads.values()), 3)
+        # The writer's read kept its answers in a file beside the store.
+        self.assertEqual(reads, {})
+        self.assertLessEqual(max(reads.values(), default=0), 3)
         # Every scan of the same object keeps its answers for the next read.
         self.assertEqual(self._reads(lambda: self._inbox(store)), (self.answer, {}))
         self.assertEqual(self._files(), files)
