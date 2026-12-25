@@ -5,6 +5,9 @@ evidence and the exact remaining PM checks. No new policy, no new
 requirements, no implementation; not a design note and not a rollout
 runbook.
 
+The page also holds the [closure check of A13.6 and A13.7 for llmtool
+0.1.0](#closure-check-of-a136-and-a137-for-llmtool-010) at its end.
+
 - Pinned main: `4ffd749a95b313591c383b13e1148d80c9704cca`.
 - Authority: issue #2793, comment 7210501920; Roadmap A13.0 exit.
 - Advisor-verified snapshot facts, recorded as supplied.
@@ -448,3 +451,40 @@ creates new requirements.
 - Formal review by codex-reviewer.
 
 Docs only: no code, CI, Task-state or external repository mutations.
+
+## Closure check of A13.6 and A13.7 for llmtool 0.1.0
+
+Closing check of A13.6 and A13.7 for llmtool 0.1.0, recorded in
+[issue 2793, comment 8074714734](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8074714734).
+A13.0 to A13.5 were not judged in that check, and nothing in the older
+sections of this page is changed by it.
+
+A13.6 has no open condition. A13.7 is not closed: its one open condition is
+the one independent security review of the release.
+
+### A13.6 — Release and lifecycle
+
+Exit conditions in the words of the [Roadmap](../../tools/llmtool/ROADMAP.md):
+
+| Exit condition | State | Record |
+| --- | --- | --- |
+| Verified artifact built from the published source revision | met | [issue 2793, comment 8074714734](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8074714734) |
+| update, rollback and uninstall each shown once, including one interrupted upgrade | met | [issue 2793, comment 8074714734](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8074714734) |
+| clean export and publication preflight | met | [issue 2793, comment 8074714734](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8074714734) |
+| public publication requires explicit Owner release approval | met | [issue 2793, comment 8074714734](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8074714734) |
+
+### A13.7 — Independent-user product acceptance
+
+Exit conditions in the words of the [Roadmap](../../tools/llmtool/ROADMAP.md):
+
+| Exit condition | State | Record |
+| --- | --- | --- |
+| Three real Issue-to-merge runs as laid out in the 2026-12-12 inventory (a fourth for a Codex-only loop only by Owner decision) | met | [issue 2793, comment 8074714734](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8074714734) |
+| exact-head evidence | met | [issue 2793, comment 8074714734](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8074714734) |
+| one independent security review of the release | open | [issue 2793, comment 8074714734](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8074714734) |
+| a capability matrix that lists what was run as supported and everything else as not verified | met | [issue 2793, comment 8074714734](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8074714734); [a13-7-capability-matrix.md](./a13-7-capability-matrix.md) |
+| documented support boundaries and Owner GO | met | [issue 2793, comment 8074714734](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8074714734) |
+
+A13.7 is not closed until the one independent security review of the release
+is recorded. Security reviews of single pull requests are no substitute for
+that review.
