@@ -19,6 +19,8 @@ _SCHEMA_VERSION = 1
 _REBUILD_LOCK_TIMEOUT_SECONDS = 900.0
 _REBUILD_LOCK_POLL_SECONDS = 0.5
 _BASE_KEYS = frozenset({'stat', 'readable', 'created_at', 'pm_session_id'})
+EXTRA_KEY = 'fingerprint_modules'
+_INDEX_KEYS = frozenset({'schema_version', 'fingerprint', 'entries'})
 INBOX_NONE = 'NONE'
 INBOX_IDLE = 'IDLE'
 INBOX_PENDING = 'PENDING'
@@ -32,10 +34,49 @@ _TUI_KEYS = frozenset({'updated_at', 'stage', 'name', 'executor', 'prs', 'owner'
                        'terminal', 'events', 'event_count'})
 
 
-def validator_fingerprint():
+def validator_fingerprint(kept=None):
     """Hash the names and contents of the Python modules used by this index."""
     from .task_index_fingerprint import validator_fingerprint as _compute_fingerprint
-    return _compute_fingerprint()
+    if kept is None:
+        return _compute_fingerprint()
+    return _compute_fingerprint(kept=kept)
+
+
+def _fingerprint_using(extra):
+    """The current fingerprint, using an index extra part when supplied.
+
+    A replaced validator function takes precedence and its value is used as is.
+    """
+    if extra is None:
+        return validator_fingerprint()
+    try:
+        return validator_fingerprint(extra)
+    except TypeError:
+        # A test replacement that takes no argument still supplies the value.
+        return validator_fingerprint()
+
+
+def _current_hint(fingerprint):
+    """The index extra part for the package behind ``fingerprint``, or None."""
+    try:
+        from .task_index_fingerprint import index_hint
+        return index_hint(fingerprint=fingerprint)
+    except Exception:
+        return None
+
+
+def _extra_matches(extra, hint):
+    """True when the stored extra part already equals the current hint."""
+    if type(extra) is not dict or type(hint) is not dict:
+        return False
+    if extra.get('hash') != hint.get('hash'):
+        return False
+    modules, expected = extra.get('modules'), hint.get('modules')
+    if type(modules) is not list or type(expected) not in (list, tuple):
+        return False
+    if any(type(name) is not str for name in modules):
+        return False
+    return sorted(modules) == sorted(expected)
 
 
 def _stat_key(path):
@@ -198,8 +239,8 @@ def _acquire_rebuild_lock(directory):
     return _RebuildLock(descriptor)
 
 
-def _load(path, fingerprint):
-    """(entries, None) or (None, reason); reason is missing, unreadable or stale."""
+def _read_index(path):
+    """Read and parse the raw index JSON; (data, None) or (None, reason)."""
     try:
         info = os.stat(path, follow_symlinks=False)
     except FileNotFoundError:
@@ -235,18 +276,57 @@ def _load(path, fingerprint):
         data = json.loads(raw.decode('utf-8'))
     except Exception:
         return None, 'unreadable'
-    if (type(data) is not dict or set(data) !=
-            {'schema_version', 'fingerprint', 'entries'} or
-            type(data['schema_version']) is not int or
-            type(data['entries']) is not dict):
-        return None, 'unreadable'
-    if data['schema_version'] != _SCHEMA_VERSION or data['fingerprint'] != fingerprint:
+    return data, None
+
+
+def _valid_index_shape(data):
+    """Base keys, allowed optional extra key and JSON container types."""
+    return (type(data) is dict and
+            _INDEX_KEYS <= set(data) <= (_INDEX_KEYS | {EXTRA_KEY}) and
+            type(data['schema_version']) is int and
+            type(data['entries']) is dict)
+
+
+def _extra_from_data(data):
+    """The optional extra part when well formed, else None (ignored)."""
+    value = data.get(EXTRA_KEY)
+    if type(value) is not dict or set(value) != {'hash', 'modules'}:
+        return None
+    if type(value['hash']) is not str or type(value['modules']) is not list:
+        return None
+    return value
+
+
+def _load_with_hint(path):
+    """(data, extra, None) or (None, None, reason) for one index file."""
+    data, reason = _read_index(path)
+    if data is None:
+        return None, None, reason
+    if not _valid_index_shape(data):
+        return None, None, 'unreadable'
+    return data, _extra_from_data(data), None
+
+
+def _entries_from_data(data, fingerprint):
+    """(entries, None) or (None, reason) after the fingerprint is checked."""
+    if (data['schema_version'] != _SCHEMA_VERSION or
+            data['fingerprint'] != fingerprint):
         return None, 'stale'
     entries = data['entries']
     if any(type(task_id) is not str or not _valid_entry(task_id, value)
            for task_id, value in entries.items()):
         return None, 'unreadable'
     return entries, None
+
+
+def _load(path, fingerprint):
+    """(entries, None) or (None, reason); reason is missing, unreadable or stale."""
+    data, reason = _read_index(path)
+    if data is None:
+        return None, reason
+    if not _valid_index_shape(data):
+        return None, 'unreadable'
+    return _entries_from_data(data, fingerprint)
 
 
 def display_entries(store):
@@ -259,7 +339,10 @@ def display_entries(store):
         path = _index_path(store)
         if path is None:
             return None, 'unavailable'
-        return _load(path, validator_fingerprint())
+        data, extra, reason = _load_with_hint(path)
+        if data is None:
+            return None, reason
+        return _entries_from_data(data, _fingerprint_using(extra))
     except Exception:
         return None, 'unavailable'
 
@@ -291,11 +374,17 @@ class TaskStatusIndex:
             if path is None:
                 return
             self.path = path
-            self.fingerprint = validator_fingerprint()
             try:
-                entries, reason = _load(path, self.fingerprint)
+                data, extra, reason = _load_with_hint(path)
             except Exception:
-                entries, reason = None, 'unreadable'
+                data, extra, reason = None, None, 'unreadable'
+            self.fingerprint = _fingerprint_using(extra)
+            entries = None
+            if data is not None:
+                try:
+                    entries, reason = _entries_from_data(data, self.fingerprint)
+                except Exception:
+                    entries, reason = None, 'unreadable'
             if entries is None and reason in ('missing', 'stale'):
                 # A full rebuild is needed: only one call may do it. A call that
                 # waited here reloads the index the other call wrote.
@@ -304,11 +393,19 @@ class TaskStatusIndex:
                     self._lock_failed = True
                 else:
                     try:
-                        entries, _reason = _load(path, self.fingerprint)
+                        reloaded, reloaded_extra, _ = _load_with_hint(path)
+                        if reloaded is not None:
+                            entries, _reason = _entries_from_data(
+                                reloaded, self.fingerprint)
+                            extra = reloaded_extra
                     except Exception:
                         entries = None
             self.entries = {} if entries is None else entries
             self.enabled = True
+            if entries is not None:
+                hint = _current_hint(self.fingerprint)
+                if hint is not None and not _extra_matches(extra, hint):
+                    self._extra_missing = True
         except Exception:
             self._release_lock()
             self.path = None
@@ -357,9 +454,11 @@ class TaskStatusIndex:
         try:
             if not self.enabled or self.path is None:
                 return
-            payload = self._payload(self.entries)
+            hint = _current_hint(self.fingerprint)
+            payload = self._payload(self.entries, hint)
             if len(payload) > _MAX_INDEX_BYTES:
-                # The TUI projection is optional: keep the status and inbox metadata within the bound.
+                # The extra part is optional, and the TUI projection too:
+                # leave the extra part out first and keep metadata within the bound.
                 payload = self._payload({
                     task_id: {key: item for key, item in value.items() if key != 'tui'}
                     for task_id, value in self.entries.items()})
@@ -414,18 +513,32 @@ class TaskStatusIndex:
         except Exception:
             pass
 
-    def _payload(self, entries):
-        return json.dumps({
+    def _payload(self, entries, hint=None):
+        data = {
             'schema_version': _SCHEMA_VERSION,
             'fingerprint': self.fingerprint,
             'entries': entries,
-        }, sort_keys=True, separators=(',', ':')).encode('utf-8')
+        }
+        if hint is not None:
+            data[EXTRA_KEY] = {
+                'hash': hint['hash'],
+                'modules': list(hint['modules']),
+            }
+        return json.dumps(data, sort_keys=True, separators=(',', ':')).encode('utf-8')
 
     def flush(self):
         """Persist refreshed entries once after the status selection."""
         try:
             if getattr(self, 'changed', False):
                 self._save()
+            elif getattr(self, '_extra_missing', False):
+                hint = _current_hint(self.fingerprint)
+                if hint is not None:
+                    try:
+                        if len(self._payload(self.entries, hint)) <= _MAX_INDEX_BYTES:
+                            self._save()
+                    except Exception:
+                        pass
         finally:
             self._release_lock()
 
