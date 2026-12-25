@@ -17,17 +17,22 @@ pushing a branch need your separate consent.
   set to its absolute path.
 - Node.js 20 or newer and npm (the package requires Node `>=20`); npm is the
   only install step.
+- `git` and the GitHub CLI `gh`.
 - A target system: macOS (Intel or ARM) or Linux x86_64 or ARM64. Native
   Windows is not part of version 1.
 - At least one of `claude`, `codex`, `agy`, `opencode` on `PATH`; without one,
   `setup` cannot apply and `doctor` reports the required `agent_clis` check as
-  failed.
+  failed. The default review needs a second AI family, another one than the
+  Developer's, for example `claude` and `codex`; with one AI only, turn on the
+  single AI mode or set the formal review to not required, as
+  `llmtool guide a13-first-project-task` shows.
 - Two different GitHub accounts: one of your own and one for the AI. The file
   `owner-anchors.json` names both. With the same login for both, or with a file
   that is not right, `llmtool doctor --json` reports the part `github_identity`
   as failed; while the file or the AI account's sign-in folder is still missing,
   it reports that part as skipped.
-- A GitHub repository you may register.
+- A GitHub repository you may register. The GitHub account of the AI needs write
+  access to it, as an invited collaborator who has accepted the invitation.
 
 The guides are in English. The chat screen and some short status texts are
 partly in Traditional Chinese, and this version has no language setting.
@@ -52,7 +57,9 @@ are needed. If Python is not on `PATH`, run
 
 `llmtool doctor` changes nothing; it runs offline checks and prints `overall`
 as `ready` or `not-ready`, which proves neither sign-in nor that a model
-answers.
+answers. `overall` can stay `not-ready` on a good setup, because it comes from an
+older provider setting; `llmtool doctor --json` shows each part, and no required
+part may be failed there.
 
 `llmtool setup` is guided, needs a terminal, shows its plan, and writes only on
 `yes`; non-interactive, use `llmtool setup --plan --user-config <file>` then
@@ -213,8 +220,8 @@ top of the package. The vendored PyYAML licence is at
 
 ## What real runs have shown
 
-The pull request, commit and Issue numbers of these runs belong to the
-development repository `davidcatcat/davidcattoolsproject`.
+The linked records of these runs are in the development repository
+`davidcatcat/davidcattoolsproject`.
 
 Real runs to 2026-12-24 have shown:
 
@@ -241,8 +248,7 @@ Real runs to 2026-12-24 have shown:
   without unfinished Tasks. Limits: macOS on Intel only; no remote Developer
   host and no remote test host.
 - **Run R3 (2026-12-24, macOS on Intel, separate account earlier runs had
-  used, two locally packed packages `0.0.1` from pull request 5069, merge
-  `9a321c43`, and `0.0.2` from pull request 5075, merge `6f73f2ea`)**
+  used, two locally packed packages `0.0.1` and `0.0.2`)**
   ([issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769)):
   one real Issue went to a merge by llmtool with Claude as Developer and Codex
   as formal Reviewer, and one declared remote check passed on an SSH host at

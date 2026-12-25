@@ -5,7 +5,7 @@
 Sources read:
 - [A13.4 setup status](../design/a13-4-setup-status.md)
 - [A13.4 data directories](../design/a13-4-data-directories.md)
-- [A13 version 1 install and first-run guide](./install-guide.md)
+- [Version 1 install and first-run guide](./install-guide.md)
 - [A13.4 installed freshness design note](../design/a13-4-installed-freshness.md) (the design note merged in pull request 4578)
 - `tools/llmtool/npm/package.json`
 - `tools/llmtool/npm/LICENSE`

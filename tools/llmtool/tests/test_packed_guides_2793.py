@@ -16,7 +16,7 @@ import unittest
 from unittest.mock import patch
 
 import llmtool
-from llmtool import guide_cli, installed_package
+from llmtool import guide_cli, installed_package, user_config_plan
 from llmtool.errors import LLMToolError
 
 
@@ -220,19 +220,82 @@ class PackedGuidesBuildTests(unittest.TestCase):
                 self.assertFalse(out.exists())
 
 
+def _published_texts():
+    """The README and every packed page as they are in this checkout."""
+    guides = _TOOLS.parents[1] / 'docs' / 'guides'
+    texts = {page: (guides / page).read_text(encoding='utf-8')
+             for page in _GUIDE_PAGES}
+    texts['README.md'] = (_NPM / 'README.md').read_text(encoding='utf-8')
+    return texts
+
+
+def _heading_anchors(text):
+    """The heading links GitHub makes; a # line in a code block is no heading."""
+    text = re.sub(r'^ *```.*?^ *```', '', text, flags=re.MULTILINE | re.DOTALL)
+    anchors = set()
+    for heading in re.findall(r'^#{1,6} (.+)$', text, re.MULTILINE):
+        base = re.sub(r'[^\w\- ]', '', heading.strip().lower()).replace(' ', '-')
+        anchor, number = base, 0
+        while anchor in anchors:
+            number += 1
+            anchor = f'{base}-{number}'
+        anchors.add(anchor)
+    return anchors
+
+
 class GuidePageLinkTests(unittest.TestCase):
     def test_packed_pages_link_only_to_packed_pages_or_the_web(self):
-        guides = _TOOLS.parents[1] / 'docs' / 'guides'
+        texts = _published_texts()
         for page in _GUIDE_PAGES:
-            text = (guides / page).read_text(encoding='utf-8')
-            for target in re.findall(r'\[[^\]\n]+\]\(([^)\s]+)\)', text):
+            for target in re.findall(r'\[[^\]\n]+\]\(([^)\s]+)\)', texts[page]):
                 # A regular expression quoted in a page is no link.
-                if target.startswith(('https://', '#', '?:')):
+                if target.startswith(('https://', '?:')):
                     continue
                 with self.subTest(page=page, target=target):
-                    name = target.split('#', 1)[0]
-                    self.assertIn(name[2:] if name.startswith('./') else name,
-                                  _GUIDE_PAGES)
+                    name, _, anchor = target.partition('#')
+                    name = name[2:] if name.startswith('./') else name or page
+                    self.assertIn(name, _GUIDE_PAGES)
+                    if anchor:
+                        self.assertIn(anchor, _heading_anchors(texts[name]))
+
+
+class GuidePageTextTests(unittest.TestCase):
+    def test_no_page_holds_a_note_that_is_no_help_to_a_user(self):
+        notes = {
+            'pull request number': r'(?i)\bpull\s+requests?\s+#?\d{4}\b|\bPR #?\d{4}\b'
+                                   r'|/pull/\d{4}\b|#\d{4}\b',
+            # A refusal code that contains the word stays.
+            'UNKNOWN as a heading or an answer': r'(?<![\w*])UNKNOWN(?![\w*])',
+            'no next step': r'(?i)\bno (?:other |further |per-code |specific )?'
+                            r'(?:next step|step|user action)\b[^.;|]*\b(?:shown|seen)\b',
+        }
+        for page, text in _published_texts().items():
+            for note, pattern in notes.items():
+                with self.subTest(page=page, note=note):
+                    self.assertEqual(re.findall(pattern, text), [])
+
+    def test_smallest_setup_input_of_the_install_guide_is_accepted(self):
+        text = _published_texts()['install-guide.md']
+        document = re.search(
+            r'\*\*Smallest user-config input document.*?```json\n(.*?)```',
+            text, re.DOTALL).group(1)
+        with tempfile.TemporaryDirectory() as temp:
+            home = str(Path(temp).resolve())
+            plan = user_config_plan.build_user_config_plan(
+                document.encode('utf-8'), env={}, home=home)
+            self.assertIsNotNone(plan)
+            self.assertEqual(os.listdir(home), [])
+
+    def test_reviewer_not_allowed_is_explained(self):
+        texts = _published_texts()
+        rows = re.findall(r'^\| `REVIEWER_NOT_ALLOWED` \|.*$',
+                          texts['a13-project-refusals.md'], re.MULTILINE)
+        self.assertEqual(len(rows), 1)
+        for part in ('codex-reviewer', 'claude-reviewer', 'worker-dispatch.json',
+                     'single-ai-mode.json', 'not_required'):
+            self.assertIn(part, rows[0])
+        for page in ('a13-first-project-task.md', 'ai-pm-for-your-project.md'):
+            self.assertIn('REVIEWER_NOT_ALLOWED', texts[page])
 
 
 class GuideCommandTests(unittest.TestCase):

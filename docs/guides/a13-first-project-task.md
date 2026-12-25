@@ -6,7 +6,7 @@ For fixed refusal codes, see [Project refusal codes](./a13-project-refusals.md).
 
 ## What is shown and what is not in an installed copy
 
-- **No step of this page is known to be refused in an installed copy for a missing checkout of `llmtool`.** The earlier blocks at Developer start, formal review rules, worktree creation, and result recording have been repaired.
+- **No step of this page is known to be refused in an installed copy for a missing checkout of `llmtool`.**
 - **What has run so far,** each time on a Mac:
   - [Run R1](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985) (2026-12-23, macOS on Intel) came with an installed copy to a merge by `llmtool`, with Claude as Developer and local checks. A formal review, a check on GitHub, a private repository, a remote host, and another AI as Developer were not part of it.
   - [Run R2](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649) (2026-12-24, macOS on Intel, not a clean run) had OpenCode alongside Claude as Developer, Codex and Claude as formal Reviewer, a private repository, a GitHub check by a `push` run, and two projects at once.
@@ -24,7 +24,7 @@ Before starting a Task, finish installation, setup, sign-in, project registratio
 1. **Install and set up `llmtool`** — see [Step 4: Run `llmtool doctor`](./install-guide.md#step-4-run-llmtool-doctor) and [Step 5: Run `llmtool setup`, or use the separate steps](./install-guide.md#step-5-run-llmtool-setup-or-use-the-separate-steps), and [Choose models and roles after setup](./install-guide.md#choose-models-and-roles-after-setup) so `developer-routes.json` is present. `llmtool setup` can write `worker-dispatch.json` (when absent, all paused), `developer-routes.json`, and optionally `single-ai-mode.json`, `reviewers.json`, `places.json`, `deployment.json`, `config.yaml` (only when absent, with the Codex Developer profile from `codex_developer` and the `claude` account and named roles from `claude_account` when present in the input; `user_config_plan.py` `build_user_config_plan`, `user_config_codex_plan.py` `plan_config_file`, `user_config_claude_plan.py` `planned_document`), and `formal-review.json`. For `claude_account`, make the folder and sign in to `claude` with it yourself first; a `config.yaml` that is already there is changed by hand. For `claude-developer` on your own machine, macOS is required (`write_boundary.py` `for_platform`), and `config.yaml` must define a `claude` account, its `config_dir`, and `roles.claude-developer`.
 2. **Sign in to the AI programs you will use** — see [AI program sign-in](./ai-program-sign-in.md).
 3. **Set up GitHub logins and AI `gh` sign-in** — two different GitHub accounts are needed, one of your own and one for the AI, and `owner-anchors.json` names both. With the same login for both, or with a file that is not right, `llmtool doctor --json` reports the part `github_identity` as failed; while the file or the AI sign-in folder is still missing, it reports that part as skipped. See [Set up your GitHub logins and AI sign-in](./install-guide.md#set-up-your-github-logins-and-ai-sign-in) (`<home>/.config/llmtool/owner-anchors.json` and `GH_CONFIG_DIR="$HOME/.config/gh-ai" gh auth login`).
-4. **Register your project** — see [Step 6: Register a project](./install-guide.md#step-6-register-a-project). Confirm with `llmtool project list` that `<project-key>` shows `OK`. If `llmtool` will push, open a pull request, and merge, the project's registration must set `worktree_write`, `branch_push`, `pull_request_write`, and `merge` to `true` in `permissions` (and have at least one check in `checks` for automatic merge).
+4. **Register your project** — see [Step 6: Register a project](./install-guide.md#step-6-register-a-project). Confirm with `llmtool project list` that `<project-key>` shows `OK`. If `llmtool` will push, open a pull request, and merge, the project's registration must set `worktree_write`, `branch_push`, `pull_request_write`, and `merge` to `true` in `permissions` (and have at least one check in `checks` for automatic merge). To run a Task at all it must also declare `data_class` and `allowed_providers`, with the providers of the Developer and of the Reviewer; without them every start is refused with `PROJECT_PROVIDER_UNDECLARED`.
 5. **Grant external-write consent** — see [Step 7: Grant consent interactively](./install-guide.md#step-7-grant-consent-interactively). Grant consent for the external operations `llmtool` will run (for example `branch_push`, `pull_request_write`, and `merge`).
 6. **An open GitHub Issue** in your registered project's repository (`<issue-number>`).
 7. **Set `LLMTOOL_PROJECT=<project-key>`** in the shell where you run project Task commands (`cli.py` / `task_advance.py`).
@@ -39,6 +39,13 @@ Before starting a Task, finish installation, setup, sign-in, project registratio
 ## 2. Allow one Worker (starts paused)
 
 `llmtool setup` creates `<home>/.config/llmtool/worker-dispatch.json` with every Worker set to `PAUSED`. Edit `<home>/.config/llmtool/worker-dispatch.json` by hand to set one Worker (for example `claude-developer`, `opencode-developer`, or `agy`) to `ALLOWED` as a local user setting, as described in [worker-dispatch.json](./optional-user-settings.md#worker-dispatchjson-which-workers-may-run). In an installed copy, `gw-agent` can only be `PAUSED`.
+
+**Allow a Reviewer too, before the first Task.** A formal review is needed unless you chose otherwise, and the Reviewers are paused as well; without an allowed one the Task stops at the review with `REVIEWER_NOT_ALLOWED`.
+
+- **With two AI families:** set one Reviewer of another AI family than the Developer to `ALLOWED` in the same way: `codex-reviewer` for a Developer with a Claude model, `claude-reviewer` for a Developer with a Codex model.
+- **With one AI only:** turn on [single-ai-mode.json](./optional-user-settings.md#single-ai-modejson-a-reviewer-of-the-same-ai-family-as-the-author) and allow the Reviewer of your AI, or set `formal_review` to `not_required` in [formal-review.json](./optional-user-settings.md#formal-reviewjson-whether-a-pull-request-needs-a-formal-review). A security review that a pull request needs (step 9) still needs an allowed Reviewer.
+
+The project's `allowed_providers` must name the provider of the Reviewer too. See [Section 9 of the refusal guide](./a13-project-refusals.md#9-the-merge).
 
 Check that the policy file and setup are valid with `llmtool doctor --json` (the text form `llmtool doctor` does not read `worker-dispatch.json`):
 
@@ -87,18 +94,18 @@ Record a Task once and from one session: a second `llmtool task record-pm` for t
 - Invalid JSON, missing/extra keys, unsupported `route`, or `risk` other than `"LOW"` — `task_submission_cli.py` prints `llmtool: ...` to stderr and exits `1`. Fix `task-spec.json` to match the shape in step 3.
 - `TASK_ISSUE_INVALID` — pass a positive integer `--issue <issue-number>`.
 - `DELEGATE_TEXT_SENSITIVE` — remove any credential-shaped text from the input; do not reword real secrets.
-- `PROJECT_SELECTION_UNAVAILABLE` (or `UNKNOWN` for other project-selection refusals in `record-pm`) — confirm `<project-key>` with `llmtool project list`. See [Section 6](./a13-project-refusals.md#6-starting-a-developer-for-the-project).
+- `PROJECT_SELECTION_UNAVAILABLE` (or another code on the selected project) — confirm `<project-key>` with `llmtool project list`. See [Section 6](./a13-project-refusals.md#6-starting-a-developer-for-the-project).
 
 ## 5. Fetch the main branch of the project
 
-Creating the worktree does not fetch from `origin`, so fetch the project's `main` branch in your registered project checkout (`<project-checkout>`, the `canonical_root` from registration) and note the commit SHA:
+Creating the worktree does not fetch from `origin`, so fetch the target branch of the project in your registered project checkout (`<project-checkout>`, the `canonical_root` from registration) and note the commit SHA. In the commands, `<target-branch>` is the `target_branch` from registration; `main` is the usual one, and the only one that this version publishes for (`PROJECT_TARGET_BRANCH_UNSUPPORTED`, see [Section 7](./a13-project-refusals.md#7-publishing) of the refusal guide).
 
-Fetching `main` of a private repository needs the AI sign-in, which a plain `git fetch` does not have. The command that worked in the run is:
+Fetching from a private repository needs the AI sign-in, which a plain `git fetch` does not have. The command that worked in the run is:
 
 ```sh
 cd <project-checkout>
-GH_CONFIG_DIR="$HOME/.config/gh-ai" git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch origin main
-git rev-parse origin/main
+GH_CONFIG_DIR="$HOME/.config/gh-ai" git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch origin <target-branch>
+git rev-parse origin/<target-branch>
 ```
 
 **Answer to wait for:** exit `0` and a 40-character commit SHA (`<main-commit>`).
@@ -123,7 +130,7 @@ Replace `<developer-route>` with the Worker ID for the route (for example `claud
 - `D6_CLAUDE_AGENT_REQUIRED` — `--route claude` was passed instead of `--route claude-developer` (`project_cli.py` `run_project_worktree`).
 - `PROJECT_WORKTREE_TIMEOUT` or `PROJECT_WORKTREE_FAILED` — check `llmtool doctor` and `llmtool project list`.
 - `LLMTOOL_ARTIFACT_*` — the installed `llmtool` package failed verification; reinstall the package (see [Section 10](./a13-project-refusals.md#10-a-changed-or-incomplete-installation)).
-- `TRUST_MISSING` — see [What is shown and what is not in an installed copy](#what-is-shown-and-what-is-not-in-an-installed-copy).
+- `TRUST_MISSING` — see [Update plan and apply](./a13-project-refusals.md#update-plan-and-apply) in the refusal guide.
 
 ## 7. Start the Developer from inside the new worktree
 
@@ -133,6 +140,8 @@ Change directory into `<worktree-root>` (printed by `llmtool project worktree`),
 cd <worktree-root>
 LLMTOOL_PROJECT=<project-key> llmtool task delegate <task-id> --provider <provider> --mode direct --selection-source PM --executor-task <worktree-name> --read-path <path> --write-path <path> --acceptance "<acceptance-item>" --egress-basis "<reason>"
 ```
+
+For a project, `<provider>` is `claude`, `codex`, `opencode`, or `agy`. These are not the Worker names of `worker-dispatch.json` and of `--route` above, such as `claude-developer`; only `agy` is the same in both.
 
 Repeat `--read-path`, `--write-path`, and `--acceptance` as needed. Every `--acceptance` string must match the `acceptance` list recorded in step 4. Inside the same Claude Code session, `pm_caller.py` reads `CLAUDE_CODE_SESSION_ID` without an extra option; outside of it, pass `--pm-session <pm-session-id>` with the same value.
 
@@ -145,7 +154,8 @@ Repeat `--read-path`, `--write-path`, and `--acceptance` as needed. Every `--acc
 - `OWNER_PAUSED`, `OWNER_ASSIGNMENT_REQUIRED`, `WORKER_POLICY_*` — check `worker-dispatch.json` (step 2) and [Section 6](./a13-project-refusals.md#6-starting-a-developer-for-the-project).
 - `PROJECT_MODE_MISMATCH` or `D6_PROJECT_TASK_MISMATCH` — ensure `LLMTOOL_PROJECT=<project-key>` matches both the Task and the worktree, and run from inside `<worktree-root>`.
 - `PROJECT_DEVELOPER_ROUTE_UNSUPPORTED` — a project Task cannot run on a remote Claude or OpenCode host; configure the route locally.
-- `TRUST_MISSING`, `TRUST_CANONICAL_ROOT_INVALID`, or `<PROVIDER>_SKILL_PIN_FAILED` — see [What is shown and what is not in an installed copy](#what-is-shown-and-what-is-not-in-an-installed-copy).
+- `TRUST_MISSING` or `TRUST_CANONICAL_ROOT_INVALID` — see [Section 3](./a13-project-refusals.md#3-registering-and-updating-a-project) of the refusal guide; for a code that has no row there, do what its beginning says about a code that is not in the guide.
+- `<PROVIDER>_SKILL_PIN_FAILED` — see the row `CARD_PACKAGE_CHANGED` in [Section 6](./a13-project-refusals.md#6-starting-a-developer-for-the-project) of the refusal guide.
 
 ## 8. Check what comes next with `--plan` and advance step by step
 
@@ -169,7 +179,7 @@ LLMTOOL_PROJECT=<project-key> llmtool task advance <task-id>
 **On refusal:**
 
 - `PROJECT_PERMISSION_DENIED` — the project's registered `permissions` does not allow `worktree_write`, `branch_push`, or `pull_request_write`. See [Section 7](./a13-project-refusals.md#7-publishing).
-- `PUBLISH_BINDING_UNAVAILABLE` — llmtool has no published commit to compare the Task's work with. When the project's `main` moved on GitHub during the Task, the first publish fetches that one commit itself and goes on (`task_advance.py` `_publish_base_commits`), so normally you do nothing. The code appears when that fetch fails; nothing was committed or pushed. Then fetch `main` by hand with the AI sign-in, as in [Section 5](#5-fetch-the-main-branch-of-the-project) (`GH_CONFIG_DIR="$HOME/.config/gh-ai" git -C <project-checkout> -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch origin main`), and run `llmtool task advance <task-id>` again.
+- `PUBLISH_BINDING_UNAVAILABLE` — llmtool has no published commit to compare the Task's work with. When the project's `main` moved on GitHub during the Task, the first publish fetches that one commit itself and goes on (`task_advance.py` `_publish_base_commits`), so normally you do nothing. The code appears when that fetch fails; nothing was committed or pushed. Then fetch the target branch by hand with the AI sign-in, as in [Section 5](#5-fetch-the-main-branch-of-the-project) (`GH_CONFIG_DIR="$HOME/.config/gh-ai" git -C <project-checkout> -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch origin <target-branch>`), and run `llmtool task advance <task-id>` again.
 - `PUBLISH_OUT_OF_SCOPE`, `PUBLISH_NO_NEW_COMMIT`, `PUBLISH_NON_FAST_FORWARD`, `DEVELOPER_OUTPUT_SENSITIVE`, `PUBLISH_PUSH_FAILED`, `PUBLISH_GITHUB_FAILED` — see [Section 7](./a13-project-refusals.md#7-publishing).
 - `PROJECT_CHECK_FAILED`, `PROJECT_CHECK_NOT_FINISHED` — nothing was pushed or merged. With an AI as PM, the PM tells you which check failed and what it found, does not change the worktree by hand or propose to drop or loosen the check only to go on, and proposes a new Task from the present target branch (changing a wrong or too-slow check, or dropping the old Task, stays your decision). A user working by hand can correct the code, make a new commit in the Task's worktree, and run `llmtool task advance <task-id>` again. See [Section 8](./a13-project-refusals.md#8-the-local-and-the-github-checks).
 - `PROJECT_DECLARED_CHECKS_REFUSED` — set supported `local`, `remote`, or `github` checks with `llmtool project update` (and re-grant consent), then run `llmtool task advance <task-id>` again. See [Section 8](./a13-project-refusals.md#8-the-local-and-the-github-checks).
@@ -186,7 +196,7 @@ Whether a formal review runs depends on `<home>/.config/llmtool/formal-review.js
 
 There is one repair for each pull request, whether its `FAIL` was formal or security. After a second `FAIL`, `task advance` answers `PROJECT_REPAIR_CHAIN_UNSUPPORTED` and nothing is merged: any further commit in the same worktree is refused with the same code. Read `message` first: when it says the one repair was stopped before it did any work, it names the complete `llmtool task retry-start <repair-task-id> --executor-task <worktree-name>` command; wait for the quota or sign in again as `message` says, run that command, then run `llmtool task advance <task-id>` again, with no new Task needed. In every other case, continue the work in a new Task from the present target branch (start again at [Section 3](#3-write-the-file-for-the-task)) whose goal takes in the findings of the last review; after that you can close the old pull request (see [Section 9](./a13-project-refusals.md#9-the-merge)).
 
-**On refusal of the security question:**
+**On refusal of the review or the security question:**
 
 - `SECURITY_REVIEW_REQUIRED` — a security review is needed and has no `PASS` at this commit; nothing was merged. Start it with a version from 91 on, then run `llmtool task advance <task-id>` again. `message` in the answer holds the complete command:
 
@@ -196,7 +206,9 @@ There is one repair for each pull request, whether its `FAIL` was formal or secu
 
 - `SECURITY_REVIEW_REQUIRED_UNKNOWN` — llmtool could not find out whether a security review is needed, for example because GitHub's list of changed files could not be read; nothing was merged. Run `llmtool task advance <task-id>` again.
 
-**On another refusal:** `PROJECT_REVIEW_PENDING`, `PROJECT_FORMAL_REVIEW_FAILED`, `PROJECT_PERMISSION_DENIED`, `PROJECT_REVIEW_DISPATCH_FAILED` (see [Section 9](./a13-project-refusals.md#9-the-merge)), or `REVIEW_RULES_MAIN_UNREADABLE` in an installed copy without checkout (other internal `review_dispatch.py` refusals are `UNKNOWN`).
+- `REVIEWER_NOT_ALLOWED` — no Reviewer that may do the review is allowed; nothing was reviewed or merged. Allow one or choose a review setting as in [Section 2](#2-allow-one-worker-starts-paused), then run `llmtool task advance <task-id>` again. See [Section 9](./a13-project-refusals.md#9-the-merge) of the refusal guide.
+
+**On another refusal:** `PROJECT_REVIEW_PENDING`, `PROJECT_FORMAL_REVIEW_FAILED`, `PROJECT_PERMISSION_DENIED`, `PROJECT_REVIEW_DISPATCH_FAILED` (see [Section 9](./a13-project-refusals.md#9-the-merge)), or `REVIEW_RULES_MAIN_UNREADABLE` in an installed copy without checkout. For a code that is not in the refusal guide, keep the code and the command and report them on the [Issues page](https://github.com/davidcatcat/llmtool/issues).
 
 ## 10. Merge
 
@@ -235,7 +247,7 @@ LLMTOOL_PROJECT=<project-key> llmtool task worktree-second-look <task-id> --exec
 
 The first command is a dry run (`would_delete`); `--execute` runs the removal through `d6_worktree_lifecycle.py --project <project-key>`.
 
-**Answer to wait for:** JSON with `"deleted"` listing `<worktree-name>` (or `"already_gone"` / `"kept"` with `"reason"`; exact `task_worktree_second_look.py` output keys beyond `task_submission_cli._worktree_summary` are `UNKNOWN`).
+**Answer to wait for:** JSON with `"deleted"` listing `<worktree-name>` (a worktree that was already gone is listed there too), or `"kept"` with `"reason"` for a worktree that stays (`task_submission_cli.py` `_worktree_summary`).
 
 **On refusal or kept worktree:**
 

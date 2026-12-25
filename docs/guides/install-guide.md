@@ -1,12 +1,11 @@
-# A13 version 1 install and first-run guide
+# Version 1 install and first-run guide
 
 This guide is for a person who installs the npm package `@davidcatcat/llmtool`.
 For the fixed refusal codes a user meets while setting up and using an own project, see [Project refusal codes](./a13-project-refusals.md).
 
 The npm package name is `@davidcatcat/llmtool`. `llmtool` below is the CLI
 command name declared by `tools/llmtool/npm/package.json`, not the npm package
-name. Where a value is not settled yet, this guide says `UNKNOWN` instead of
-guessing.
+name.
 
 This guide is in English. The chat screen and some short status texts of
 llmtool are partly in Traditional Chinese, and this version has no language
@@ -71,6 +70,8 @@ You need:
 - Python 3.9 or newer, available to the launcher (`python3` or `python` on
   `PATH`, or `LLMTOOL_PYTHON` set to an absolute path; `tools/llmtool/npm/bin/llmtool.js`).
 - npm, because npm install is the only install step.
+- `git`, which llmtool starts as `/usr/bin/git` for your project
+  (`project_git_runner.py`), and the GitHub CLI `gh` on `PATH`.
 - Two different GitHub accounts: one of your own and one for the AI. The file
   `owner-anchors.json` names both (see
   [Set up your GitHub logins and AI sign-in](#set-up-your-github-logins-and-ai-sign-in)).
@@ -78,7 +79,9 @@ You need:
   `llmtool doctor --json` reports the part `github_identity` as failed; while
   the file or the AI account's sign-in folder is still missing, it reports that
   part as skipped.
-- A GitHub repository you are authorized to register.
+- A GitHub repository you are authorized to register. The GitHub account of the
+  AI needs write access to it: invite that account as a collaborator, and accept
+  the invitation while signed in as that account.
 
 ## Step 1: Confirm Python 3.9 or newer
 
@@ -317,7 +320,12 @@ requested steps `not_attempted`).
 - `schema_version` (required integer) — must be `1`.
 - `repository` (required object) — `slug` (string), `dispatch_issue` (integer
   >= 1), and `dispatch_evidence_pr` (integer >= 1); sets the repository
-  reference patterns used to validate and build `worker-dispatch.json`.
+  reference patterns used to validate and build `worker-dispatch.json`. A new
+  user enters what the guided form uses (`setup_guided.py`
+  `build_input_document`): `1` for `dispatch_issue`, `1` for
+  `dispatch_evidence_pr`, and the link of Issue 1 of your repository,
+  `https://github.com/<owner>/<name>/issues/1`, for `evidence_ref` below;
+  nothing is looked up there.
 - `policy` (required object) — `evidence_ref` (string) and `decided_at` (ISO
   date string). When `worker-dispatch.json` is absent, `user_config_plan.py`
   `_plan_policy` calls `policy_template.py` `build_all_paused_policy` to create
@@ -434,12 +442,6 @@ allows it (see
 [worker-dispatch.json](./optional-user-settings.md#worker-dispatchjson-which-workers-may-run)),
 and an existing `worker-dispatch.json` is kept unchanged.
 
-What real runs show here: run R1 included setup and
-used Claude as Developer, and run R2 used OpenCode and Claude as Developer and
-Codex and Claude as formal Reviewer. No record names the input fields `claude`,
-`opencode` or `roles`, so a real run of `llmtool setup` with these fields is not
-shown.
-
 **Smallest user-config input document (synthetic values only):**
 
 ```json
@@ -456,7 +458,7 @@ shown.
   },
   "developer_routes": {
     "agy": {
-      "default_model": "example-model",
+      "default_model": "gemini-example",
       "default_effort": "medium"
     }
   },
@@ -566,7 +568,7 @@ Through `--user-config` in `llmtool setup` (Step 5), you can configure `agy`, `c
 
 When `developer-routes.json` already exists, `setup` updates only the fields declared in your input file; any existing routes (such as `gw-agent`), unmentioned roles, and untouched keys (such as `remote_test_timeout`, `allowed_models`, or unknown keys) keep their values (`user_config_plan.py` `_apply_routes`).
 
-Naming a route or a role in `developer-routes.json` starts no AI and allows no Worker: every Worker of a new user stays `PAUSED` in `worker-dispatch.json` (`user_config_plan.py` `_plan_policy`, `policy_template.py` `build_all_paused_policy`) until the user explicitly allows it (see [worker-dispatch.json](./optional-user-settings.md#worker-dispatchjson-which-workers-may-run)), and an existing `worker-dispatch.json` is kept unchanged. What real runs show here: run R1 included setup and used Claude as Developer, and run R2 used OpenCode and Claude as Developer and Codex and Claude as formal Reviewer. No record names the input fields `claude`, `opencode` or `roles`, so a real run of `llmtool setup` with these fields is not shown.
+Naming a route or a role in `developer-routes.json` starts no AI and allows no Worker: every Worker of a new user stays `PAUSED` in `worker-dispatch.json` (`user_config_plan.py` `_plan_policy`, `policy_template.py` `build_all_paused_policy`) until the user explicitly allows it (see [worker-dispatch.json](./optional-user-settings.md#worker-dispatchjson-which-workers-may-run)), and an existing `worker-dispatch.json` is kept unchanged.
 
 What `setup` **cannot** write—and what stays by hand—is:
 
@@ -812,6 +814,13 @@ During project registration, `llmtool` checks the signed-in login of
 (`ai_github_exec.py` `verified_ai_env`, `project_observers.py`), so
 `github_identity` in the project's config file must be that same AI account.
 
+**Find the `user_id` of the AI account:** the project's config file in Step 6
+asks for the login and the number of the AI account. This command prints both:
+
+```sh
+GH_CONFIG_DIR="$HOME/.config/gh-ai" gh api user --jq '.login, .id'
+```
+
 **Where the home folder comes from:** the login check reads `owner-anchors.json`
 from the home folder that the operating system records for your account
 (`owner_anchors.py`), while `<home>/.config/gh-ai` and `doctor` follow the
@@ -912,6 +921,13 @@ Neither form prompts or needs a terminal (`project_cli.py` `run_project_register
 - The primary checkout (`canonical_root`) with its `origin` remote URL matching `repository.allowed_origins` (`project_observers.py`, `project_mutation_preflight.py`).
 - The workspace folder (`workspace_root`) as an existing, non-symlink, owner-only (not group- or world-writable) directory that does not overlap `canonical_root`, your home directory, or `<home>/.config/llmtool` (`trust.py` `_validate_roots`).
 - The tasks folder (`tasks_root`) inside `workspace_root` (a strict child of `workspace_root`) as an existing, non-symlink, owner-only directory (`trust.py` `_validate_roots`).
+- Both folders with the mode `0700`. The registration accepts more, but the first worktree is refused with `D6_PATH_INVALID` when the tasks folder has another mode (`d6_worktree_lifecycle.py` `_safe_dir`). Make them like this, with your own paths:
+
+  ```sh
+  mkdir -p /path/to/example-workspace/tasks
+  chmod 700 /path/to/example-workspace /path/to/example-workspace/tasks
+  ```
+
 - The AI account's GitHub sign-in in `<home>/.config/gh-ai` (`gh` authenticated
   as the `ai` login in `owner-anchors.json`, matching `github_identity` in the
   project's config file; see "Set up your GitHub logins and AI sign-in" above,
@@ -927,9 +943,9 @@ Required fields (10 base fields):
 
 - `canonical_root`, `workspace_root`, `tasks_root` — absolute normalized ASCII directory paths.
 - `repository` — object with `slug` (`"owner/repo"`), `allowed_origins` (1 or 2 URLs from `git@github.com:<slug>.git` and `https://github.com/<slug>.git`), and optional `approval_refs`.
-- `target_branch` — branch name accepted by `git check-ref-format --branch`.
-- `github_identity` — object with `login` and integer `user_id` (>= 1).
-- `permissions` — object with exact boolean keys `worktree_write`, `branch_push`, `pull_request_write`, `issue_write`, and `merge`.
+- `target_branch` — branch name accepted by `git check-ref-format --branch`. Use `main`: this version refuses to publish for another target branch with `PROJECT_TARGET_BRANCH_UNSUPPORTED` (`task_advance.py` `_publish_task`).
+- `github_identity` — object with `login` and integer `user_id` (>= 1) of the AI account; [Set up your GitHub logins and AI sign-in](#set-up-your-github-logins-and-ai-sign-in) shows the command that prints both.
+- `permissions` — object with exact boolean keys `worktree_write`, `branch_push`, `pull_request_write`, `issue_write`, and `merge`. For llmtool to publish and merge, `worktree_write`, `branch_push`, `pull_request_write`, and `merge` must be `true`, as in the example. `llmtool project update` cannot change them later, and your consent in [Step 7](#step-7-grant-consent-interactively) is still needed.
 - `ci_trust` — either `null` or a CI trust object (`mode`, `github_actions_app_id`, `workflows`, `not_run_checks`).
 - `checks` — list of validation check objects (`name`, `mode`, `command` or `github_check`, optional `required: true`), or `[]` for `NOT_TESTED`.
 - `tools` — object with exact keys `git`, `gh_path`, and `lsof` (each `null` or an absolute normalized path / colon-separated directory list for `gh_path`).
@@ -942,9 +958,9 @@ For a Node project without dependencies, a check's `command` list is `["/usr/loc
 env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=<empty-folder> TMPDIR=<empty-folder> /usr/local/bin/node --test test/example.test.js
 ```
 
-Optional declaration pair (both must appear together or both be omitted):
+Declaration pair, needed to run a Task (the registration accepts a file without both, but not with only one):
 
-- `data_class` (`"PUBLIC"`, `"INTERNAL"`, `"RESTRICTED"`, or `"LOCAL_ONLY"`) and `allowed_providers` (non-empty list of unique names from `"claude"`, `"codex"`, `"opencode"`, `"agy"`, `"gw-agent"`). Supplying only one is refused with `PLAN_CONFIG_INVALID`.
+- `data_class` (`"PUBLIC"`, `"INTERNAL"`, `"RESTRICTED"`, or `"LOCAL_ONLY"`) and `allowed_providers` (non-empty list of unique names from `"claude"`, `"codex"`, `"opencode"`, `"agy"`, `"gw-agent"`). Supplying only one is refused with `PLAN_CONFIG_INVALID`. Without the two, every start of a Developer and of a Reviewer is refused with `PROJECT_PROVIDER_UNDECLARED`; with them, a provider that is not in the list is refused with `PROJECT_PROVIDER_NOT_ALLOWED` (`project_provider_allowance.py`). Name the provider of the Developer and of the Reviewer: `claude` for `claude-reviewer`, `codex` for `codex-reviewer`, and `agy` for `agy-reviewer`.
 
 Observed by `llmtool` and refused in the file: `llmtool` supplies `project_id` from `<key>` and `schema_version` (`1`), observes `repository_identity` from GitHub (`repos/<slug>`) and `root_identity` from the filesystem (`canonical_root` and `.git` device/inode), and refuses any of these fields—or any unknown field—in the config file with `PLAN_CONFIG_INVALID`.
 
@@ -966,15 +982,15 @@ Apart from the three folders (`canonical_root`, `workspace_root`, `tasks_root`),
   },
   "target_branch": "main",
   "github_identity": {
-    "login": "example-user",
+    "login": "example-ai",
     "user_id": 123456
   },
   "permissions": {
-    "worktree_write": false,
-    "branch_push": false,
-    "pull_request_write": false,
+    "worktree_write": true,
+    "branch_push": true,
+    "pull_request_write": true,
     "issue_write": false,
-    "merge": false
+    "merge": true
   },
   "ci_trust": null,
   "checks": [
@@ -1186,14 +1202,14 @@ There is no update or rollback command of `llmtool` itself. An update or a retur
 2. Check the backup with `llmtool lifecycle check <backup_dir>`.
 3. Restore it with `llmtool lifecycle restore <backup_dir>`. Restore first makes another backup of the current per-user files (a pre-restore backup set) and prints its folder path; the list-of-projects rule above still applies.
 
-**After an interrupted install:** the commands that write user files refuse with an `LLMTOOL_ARTIFACT_*` code until the package is installed again completely, while the reading commands still answer. Reinstall the complete package with npm, then check the state with `llmtool doctor` and `llmtool lifecycle inventory`. While the package is incomplete, `llmtool doctor` and `llmtool setup --plan --user-config <file>` can give `WORKER_POLICY_INVALID` for a policy file that is right, so install the package again completely first and look at the policy file only when the code is still there. npm's own partial-tree state after an interruption is UNKNOWN.
+**After an interrupted install:** the commands that write user files refuse with an `LLMTOOL_ARTIFACT_*` code until the package is installed again completely, while the reading commands still answer. Reinstall the complete package with npm, then check the state with `llmtool doctor` and `llmtool lifecycle inventory`. While the package is incomplete, `llmtool doctor` and `llmtool setup --plan --user-config <file>` can give `WORKER_POLICY_INVALID` for a policy file that is right, so install the package again completely first and look at the policy file only when the code is still there. What npm itself leaves on disk after an interruption is not described here.
 
 **Shown by run R3 and still open:** run R3 ([issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769)) showed on 2026-12-24, on macOS on Intel in a separate user account that earlier runs had used with locally packed `0.0.1` and `0.0.2`, a backup and update, an incomplete package with its refusals, going back with a restore, and uninstall with npm; settings, consents, check records and one unfinished Task were unchanged at each of the four later points. Its limits: four starts of the run script and not one uninterrupted run, not a clean account, one Mac on Intel, one remote host, one small check, and the incomplete package was made by renaming one file, not by an npm run that was really interrupted. Still open: a run of these steps on a clean machine, an install from the public npm registry, and an npm install or update that is really interrupted end to end.
 
 ## Uninstalling
 
-Before uninstalling, run `llmtool uninstall-report` (pull request 4584, on
-main 1d57d0b1; `uninstall_report.py` `run_uninstall_report`). It is read-only
+Before uninstalling, run `llmtool uninstall-report`
+(`uninstall_report.py` `run_uninstall_report`). It is read-only
 and changes nothing. It prints the `llmtool` version, the install state (a
 source checkout, a verified installed artifact, or an `LLMTOOL_ARTIFACT_*`
 code), each per-user data directory as present or absent with any refusal
@@ -1212,8 +1228,7 @@ Use the same folder as for the install in Step 2: without `--global` and
 installed package stays. `npm uninstall` removes only the npm package tree and
 its command link. It runs no package script. It keeps every per-user
 configuration and state file, including `<home>/.config/llmtool` and its
-contents. This section adds the note from the uninstall addendum of pull
-request 4577.
+contents.
 
 ## First run when no checks are configured (NOT_TESTED)
 
@@ -1251,8 +1266,7 @@ If the install state of the installed tree is not verified — for example, an
 upgrade that stopped partway through, or package files that changed — the
 commands that write refuse before writing. They print an `LLMTOOL_ARTIFACT_*`
 code (the install-state code reported by `uninstall_report.py`
-`run_uninstall_report`) and exit non-zero (pull request 4602, on main
-eaba8185).
+`run_uninstall_report`) and exit non-zero.
 
 Refused before writing:
 
@@ -1267,7 +1281,7 @@ Refused before writing:
 - `config init`
 
 `llmtool task` commands that need a fresh source refuse the same way, printing
-the same `LLMTOOL_ARTIFACT_*` code before writing (pull request 4581). No
+the same `LLMTOOL_ARTIFACT_*` code before writing. No
 environment variable or flag overrides this refusal.
 
 Read-only commands still run, so you can look at the state before acting:
@@ -1294,7 +1308,7 @@ These are the four fixed refusal names printed by
 | `LLMTOOL_CORE_MISSING` | `Reinstall the llmtool package.` | Steps 4, 5 |
 | `LLMTOOL_LAUNCH_FAILED` | `The llmtool core could not be started.` | Steps 4, 5 |
 
-## UNKNOWN and open items
+## What no run has shown yet
 
 - Installation from the public npm registry: not yet shown by a recorded run.
 - Clean-machine verification on macOS on ARM and Linux `x86_64`: not yet
