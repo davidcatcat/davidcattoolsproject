@@ -177,7 +177,6 @@ def _covered_github_checks(ci_trust):
     if not _is_unique_seq(ci_trust['not_run_checks'], 0, 8, _is_valid_short_text):
         return frozenset()
 
-    paths = set()
     covered = set()
 
     for workflow in workflows:
@@ -185,9 +184,8 @@ def _covered_github_checks(ci_trust):
             return frozenset()
 
         path = workflow['path']
-        if type(path) is not str or _WORKFLOW_PATH_RE.fullmatch(path) is None or path in paths:
+        if type(path) is not str or _WORKFLOW_PATH_RE.fullmatch(path) is None:
             return frozenset()
-        paths.add(path)
 
         if not _is_valid_short_text(workflow['name']):
             return frozenset()

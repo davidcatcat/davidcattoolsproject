@@ -188,6 +188,40 @@ class ProjectChecksValidTest(unittest.TestCase):
             ),
         )
 
+    def test_valid_github_checks_from_entries_with_same_path(self):
+        ci_trust = _synthetic_ci_trust()
+        ci_trust['workflows'].append({
+            'path': '.github/workflows/synthetic-ci.yml',
+            'name': 'Synthetic CI Second',
+            'runner_names': None,
+            'runner_labels': ['ubuntu-latest'],
+            'code_check': 'synthetic-second-code-check',
+            'docs_check': 'synthetic-second-docs-check',
+        })
+        result = validate_project_checks(
+            [
+                {'name': 'ci-code', 'mode': 'github',
+                 'github_check': 'synthetic-code-check'},
+                {'name': 'ci-docs', 'mode': 'github',
+                 'github_check': 'synthetic-docs-check'},
+                {'name': 'ci-second-code', 'mode': 'github',
+                 'github_check': 'synthetic-second-code-check'},
+                {'name': 'ci-second-docs', 'mode': 'github',
+                 'github_check': 'synthetic-second-docs-check'},
+            ],
+            ci_trust=ci_trust,
+        )
+        self.assertEqual(result.status, CONFIGURED)
+        self.assertEqual(
+            [check.github_check for check in result.checks],
+            [
+                'synthetic-code-check',
+                'synthetic-docs-check',
+                'synthetic-second-code-check',
+                'synthetic-second-docs-check',
+            ],
+        )
+
     def test_valid_mixed_modes(self):
         result = validate_project_checks(
             [
@@ -254,6 +288,24 @@ class ProjectChecksRefusalTest(unittest.TestCase):
             PROJECT_CHECK_NAME_INVALID,
             [{'name': 'bad\nname_sentinel', 'mode': 'local', 'command': ['ok']}],
             forbidden_text='sentinel',
+        )
+
+    def test_duplicate_check_name_in_entries_with_same_path_refused(self):
+        ci_trust = _synthetic_ci_trust()
+        ci_trust['workflows'].append({
+            'path': '.github/workflows/synthetic-ci.yml',
+            'name': 'Synthetic CI Second',
+            'runner_names': None,
+            'runner_labels': ['ubuntu-latest'],
+            'code_check': 'synthetic-code-check',
+            'docs_check': None,
+        })
+        self.assertRefuses(
+            PROJECT_CHECK_GITHUB_UNTRUSTED,
+            [{'name': 'ci-code', 'mode': 'github',
+              'github_check': 'synthetic-code-check'}],
+            ci_trust=ci_trust,
+            forbidden_text='synthetic-code-check',
         )
 
     def test_duplicate_name_refused(self):
