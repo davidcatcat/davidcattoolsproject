@@ -140,6 +140,8 @@ def _project_ci_trust_for_legacy(ci_trust):
     rule for llmtool's own settings requires both a code and a docs name. When
     a project names only one kind, fill the missing kind in this temporary view
     only; the caller's document and every value it stores stay as written.
+    A workflow path a project repeats is given a fresh valid path in this view
+    only, while the first entry keeps its text so its form is still judged.
     """
     if ci_trust is None:
         return _PLACEHOLDER_CI_TRUST
@@ -167,18 +169,39 @@ def _project_ci_trust_for_legacy(ci_trust):
                 has_code = True
             else:
                 has_docs = True
-    if has_code and has_docs:
-        return ci_trust
     if not has_code and not has_docs:
         return ci_trust
-    missing_field = "docs_check" if has_code else "code_check"
+
+    used_paths = {
+        workflow["path"] for workflow in workflows
+        if type(workflow["path"]) is str
+    }
+    seen_paths = set()
+    filler_path = ".github/workflows/llmtool-legacy-workflow.yml"
+    missing_field = None
+    if not (has_code and has_docs):
+        missing_field = "docs_check" if has_code else "code_check"
     filler = "llmtool-legacy-check"
     while filler in names:
         filler += "-x"
     filled_workflows = []
     filled = False
     for workflow in workflows:
-        if not filled and workflow[missing_field] is None:
+        path = workflow["path"]
+        changed = False
+        if type(path) is str:
+            if path in seen_paths:
+                while filler_path in used_paths:
+                    filler_path = filler_path[:-4] + "-x.yml"
+                path = filler_path
+                used_paths.add(path)
+                changed = True
+            else:
+                seen_paths.add(path)
+        if changed:
+            workflow = {**workflow, "path": path}
+        if (missing_field is not None and not filled
+                and workflow[missing_field] is None):
             workflow = {**workflow, missing_field: filler}
             filled = True
         filled_workflows.append(workflow)

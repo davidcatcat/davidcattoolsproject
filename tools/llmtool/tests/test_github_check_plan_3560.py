@@ -178,6 +178,31 @@ class PlanItemsTest(unittest.TestCase):
         (item,) = plan_github_checks(result, _ci_trust()).items
         self.assertEqual(item.workflow_path, PATH_A)
 
+    def test_two_entries_with_same_path_give_each_check_that_path(self):
+        ci = _ci_trust()
+        ci['workflows'] = [
+            _workflow(PATH_A, 'Synthetic A', 'syn-a-code', 'syn-a-docs'),
+            _workflow(PATH_A, 'Synthetic A Two',
+                      'syn-a-second-code', 'syn-a-second-docs'),
+        ]
+        result = _validated([
+            _github('own-a-code', 'syn-a-code'),
+            _github('own-a-docs', 'syn-a-docs'),
+            _github('own-a-second-code', 'syn-a-second-code'),
+            _github('own-a-second-docs', 'syn-a-second-docs'),
+        ], ci)
+        plan = plan_github_checks(result, ci)
+        self.assertEqual(plan.code, GITHUB_CHECK_PLAN_READY)
+        self.assertEqual(
+            [(item.github_check, item.workflow_path) for item in plan.items],
+            [
+                ('syn-a-code', PATH_A),
+                ('syn-a-docs', PATH_A),
+                ('syn-a-second-code', PATH_A),
+                ('syn-a-second-docs', PATH_A),
+            ],
+        )
+
     def test_trust_config_and_read_only_settings_are_accepted(self):
         ci = _ci_trust()
         proxy = MappingProxyType({

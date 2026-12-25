@@ -200,6 +200,65 @@ class ProjectTrustOneCheckNameTest(unittest.TestCase):
             ("TRUST_CI_INVALID", "TRUST_CI_INVALID"),
         )
 
+    def test_four_checks_of_one_workflow_in_two_entries_accepted_as_written(self):
+        document = self._document(
+            _ci_trust([
+                _workflow(name="Code CI First",
+                          code_check="unit-tests", docs_check="lint"),
+                _workflow(name="Code CI Second",
+                          code_check="integration", docs_check="docs-build"),
+            ]),
+            [
+                {"name": "unit", "mode": "github", "github_check": "unit-tests"},
+                {"name": "lint", "mode": "github", "github_check": "lint"},
+                {"name": "integration", "mode": "github",
+                 "github_check": "integration"},
+                {"name": "docs", "mode": "github", "github_check": "docs-build"},
+            ],
+        )
+        original = copy.deepcopy(document)
+        self.assertEqual(self._reader_answers(document), (None, None))
+        self._validate(document)
+        self.assertEqual(document, original)
+        self.assertNotIn("llmtool-legacy-check", json.dumps(document))
+        self.assertNotIn("llmtool-legacy-workflow", json.dumps(document))
+
+    def test_only_code_names_in_two_entries_with_same_path_accepted_as_written(self):
+        document = self._document(
+            _ci_trust([
+                _workflow(name="Code CI First", code_check="unit-tests"),
+                _workflow(name="Code CI Second", code_check="integration"),
+            ]),
+            [
+                {"name": "unit", "mode": "github", "github_check": "unit-tests"},
+                {"name": "integration", "mode": "github",
+                 "github_check": "integration"},
+            ],
+        )
+        original = copy.deepcopy(document)
+        self.assertEqual(self._reader_answers(document), (None, None))
+        self._validate(document)
+        self.assertEqual(document, original)
+        for workflow in document["ci_trust"]["workflows"]:
+            self.assertIsNone(workflow["docs_check"])
+        self.assertNotIn("llmtool-legacy-check", json.dumps(document))
+        self.assertNotIn("llmtool-legacy-workflow", json.dumps(document))
+
+    def test_repeated_path_of_wrong_form_refused(self):
+        document = self._document(
+            _ci_trust([
+                _workflow(path="workflows/code.yml", name="Code CI First",
+                          code_check="unit-tests"),
+                _workflow(path="workflows/code.yml", name="Code CI Second",
+                          docs_check="docs-build"),
+            ]),
+            [{"name": "unit", "mode": "github", "github_check": "unit-tests"}],
+        )
+        self.assertEqual(
+            self._reader_answers(document),
+            ("TRUST_SCHEMA_INVALID", "TRUST_SCHEMA_INVALID"),
+        )
+
     def test_llmtool_own_settings_still_require_both_names(self):
         cases = (
             ([_workflow(code_check="unit")], "TRUST_CI_INVALID"),
@@ -224,6 +283,18 @@ class ProjectTrustOneCheckNameTest(unittest.TestCase):
             ]),
         )
         trust._validate_schema(both)
+
+    def test_llmtool_own_settings_still_refuse_a_repeated_path(self):
+        document = _legacy_trust_document(
+            self.canonical, self.workspace, self.tasks,
+            _ci_trust([
+                _workflow(code_check="unit"),
+                _workflow(name="Docs CI", docs_check="docs"),
+            ]),
+        )
+        with self.assertRaises(TrustError) as caught:
+            trust._validate_schema(document)
+        self.assertEqual(caught.exception.code, "TRUST_SCHEMA_INVALID")
 
 
 if __name__ == "__main__":
