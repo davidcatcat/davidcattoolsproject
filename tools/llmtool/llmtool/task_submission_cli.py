@@ -7264,6 +7264,48 @@ def _attach_snapshot_failure_cause(developer, exc):
         pass
 
 
+def _fixed_underlying_code(value):
+    """The fixed code form the TaskStore accepts for an error cause, else None."""
+    if type(value) is str and _ERROR_CAUSE_CODE.fullmatch(value) is not None:
+        return value
+    return None
+
+
+def _attach_opencode_underlying_cause(developer, exc):
+    """Keep the first fixed code of an unconfirmed remote end as error_cause.
+
+    Only an OpenCode error whose own code is REMOTE_PROCESS_CLEANUP_UNCONFIRMED
+    and whose underlying code passes the TaskStore form is kept; an existing
+    error_cause is never replaced. Never raises.
+    """
+    try:
+        from . import remote_developer_run
+        if (type(developer) is not dict or
+                getattr(exc, 'direct_opencode_code', None) !=
+                remote_developer_run.REMOTE_PROCESS_CLEANUP_UNCONFIRMED or
+                developer.get('error_cause')):
+            return
+        value = _fixed_underlying_code(getattr(exc, 'underlying_code', None))
+        if value is not None:
+            developer['error_cause'] = value
+    except Exception:
+        pass
+
+
+def _claude_remote_underlying_code(remote_run, code):
+    """The fixed underlying code of an unconfirmed Claude remote end, else None."""
+    try:
+        from . import remote_developer_run
+        if code != remote_developer_run.REMOTE_PROCESS_CLEANUP_UNCONFIRMED:
+            return None
+        remote = remote_run.get('remote') if type(remote_run) is dict else None
+        if type(remote) is not dict:
+            return None
+        return _fixed_underlying_code(remote.get('underlying_code'))
+    except Exception:
+        return None
+
+
 def _direct_execution(result, *, status='SUCCEEDED', evidence=False):
     execution = {
         'status': status,
@@ -10065,6 +10107,8 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
         # named host attempt that raised the error decides when known (the
         # first full host after every host was tried).
         _record_run_place(developer, run_place.place(exc))
+        # The first fixed code of an unconfirmed remote end, kept for the reader.
+        _attach_opencode_underlying_cause(developer, exc)
         # #3347: same rule as the run_route routes; a no-op unless the
         # refusal carries fixed snapshot facts.
         _attach_snapshot_failure_cause(developer, exc)
@@ -11849,7 +11893,8 @@ def _record_claude_host_proof(store, task, developer, selection, position, outco
 
 
 def _record_claude_remote_outcome(store, task_id, developer, model, state, code,
-                                  error_cause=None, run_place=None, route=None):
+                                  error_cause=None, error_cause_detail=None,
+                                  run_place=None, route=None):
     """#3718 R-4: store a Claude run that ended unavailable or with an unknown outcome.
 
     ``state`` is DEVELOPER_UNAVAILABLE or DEVELOPER_OUTCOME_UNKNOWN and
@@ -11865,6 +11910,10 @@ def _record_claude_remote_outcome(store, task_id, developer, model, state, code,
                      error_code=code, artifact=None, artifact_sha256=None)
     if error_cause is not None:
         developer['error_cause'] = error_cause
+    if error_cause is not None:
+        detail = _fixed_underlying_code(error_cause_detail)
+        if detail is not None:
+            developer['error_cause_detail'] = detail
     _record_run_place(developer, run_place, route)
     store.update(task_id, developer=developer)
     _print(_task_view(store.get(task_id)))
@@ -12579,13 +12628,15 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                 # D6, and their result is kept beside the remote state and code.
                 _attach_run_commands(developer, route)
                 _attach_sandbox_evidence(developer, route)
+                code = proof_error or remote_run['code']
                 return _record_claude_remote_outcome(
                     store, task['task_id'], developer, model,
                     'DEVELOPER_OUTCOME_UNKNOWN'
                     if remote_run['kind'] == REMOTE_OUTCOME_UNKNOWN
-                    else 'DEVELOPER_UNAVAILABLE', proof_error or remote_run['code'],
+                    else 'DEVELOPER_UNAVAILABLE', code,
                     error_cause=_claude_remote_d6_cause(
                         registration, snapshot, write_paths, config),
+                    error_cause_detail=_claude_remote_underlying_code(remote_run, code),
                     run_place=place_record, route=route)
             result = remote_run['result']
         _record_skill_delivery(task, registration, snapshot, 'claude', model,

@@ -253,6 +253,40 @@ class RemoteSelectionTests(unittest.TestCase):
             run.dispatch()
         self.assertEqual(len(run.runs), 1)
 
+    def test_an_unconfirmed_end_keeps_the_first_fixed_code_as_error_cause(self):
+        error = DirectOpenCodeError('REMOTE_PROCESS_CLEANUP_UNCONFIRMED',
+                                    attempted=True, cleanup_status='UNKNOWN',
+                                    launch_state='UNCERTAIN',
+                                    underlying_code='REMOTE_CONNECTION_LOST')
+        run = _Dispatch(self.tmp, setting=_setting({'route': 'remote',
+                                                   'host_entry': _host_entry()}),
+                        outcome=error)
+        self.assertEqual(run.dispatch(), 1)
+        developer = run.store.task['developer']
+        self.assertEqual(developer['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
+        self.assertEqual(developer['error_code'],
+                         'REMOTE_PROCESS_CLEANUP_UNCONFIRMED')
+        self.assertEqual(developer['error_cause'], 'REMOTE_CONNECTION_LOST')
+
+    def test_an_unconfirmed_end_without_a_valid_first_code_keeps_no_cause(self):
+        cases = (('missing', None), ('empty', ''), ('text', 'not a code'),
+                 ('lower', 'remote_connection_lost'))
+        for name, underlying in cases:
+            with self.subTest(name=name):
+                kwargs = {} if name == 'missing' else {'underlying_code': underlying}
+                error = DirectOpenCodeError('REMOTE_PROCESS_CLEANUP_UNCONFIRMED',
+                                            attempted=True, cleanup_status='UNKNOWN',
+                                            launch_state='UNCERTAIN', **kwargs)
+                run = _Dispatch(self.tmp, setting=_setting({
+                    'route': 'remote', 'host_entry': _host_entry()}),
+                    outcome=error, name=name)
+                self.assertEqual(run.dispatch(), 1)
+                developer = run.store.task['developer']
+                self.assertEqual(developer['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
+                self.assertEqual(developer['error_code'],
+                                 'REMOTE_PROCESS_CLEANUP_UNCONFIRMED')
+                self.assertNotIn('error_cause', developer)
+
     def test_a_not_launched_remote_failure_is_unavailable(self):
         error = DirectOpenCodeError('REMOTE_SANDBOX_UNAVAILABLE',
                                     attempted=False, cleanup_status='CONFIRMED',
