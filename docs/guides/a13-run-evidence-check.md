@@ -162,7 +162,7 @@ values into shell history or into the record.
 Run: R1 (synthetic example)
 Platform: Linux x86_64
 Main commit at start: 0000000000000000000000000000000000000000
-Package version and digest: 0.0.0-placeholder (sha256:0000000000000000)
+Package version and digest: 0.1.0 (sha256:0000000000000000)
 Project key: example-project
 Task number: 101
 Pull request: #12
@@ -171,7 +171,7 @@ Start time: 2026-12-23T09:00:00Z
 End time: 2026-12-23T09:45:00Z
 
 Steps and chosen non-secret lines:
-- Step 1: npm install --global --prefix <home>/<prefix> ./llmtool-placeholder-0.0.0-placeholder.tgz (exit 0)
+- Step 1: npm install --global --prefix <home>/<prefix> ./davidcatcat-llmtool-0.1.0.tgz (exit 0)
   llmtool --help (exit 0)
 - Step 2: llmtool setup --plan --user-config user-config.json (exit 0; appliable=yes)
   llmtool setup --apply --plan-digest <digest> --user-config user-config.json (exit 0; step=user_config result=applied)
