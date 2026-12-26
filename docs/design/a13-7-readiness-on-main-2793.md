@@ -768,7 +768,7 @@ Where it differs from the text above, this section applies.
 1. `llmtool` `0.1.0` is released on npm as `@davidcatcat/llmtool`; the release record is at [#2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8073462031).
 2. This answers the open release points on this page (Question 10 below and R3 item 3): the public repository `davidcatcat/llmtool`, the package name `@davidcatcat/llmtool`, the `MIT` licence, and the Owner's release approval at [#2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8070745567).
 3. Publishing from a GitHub workflow and npm access for an AI are not set up and each needs its own word of the Owner.
-4. The independent security review of the release is still open; see [a13-exit-evidence.md](a13-exit-evidence.md).
+4. The independent security review of the release is settled and A13.7 is closed for `0.1.0` with its recorded limits; see the [closure check in a13-exit-evidence.md](a13-exit-evidence.md#closure-check-of-a136-and-a137-for-llmtool-010).
 
 Where it differs from the text above, this section applies.
 

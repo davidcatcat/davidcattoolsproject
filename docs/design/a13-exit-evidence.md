@@ -455,12 +455,14 @@ Docs only: no code, CI, Task-state or external repository mutations.
 ## Closure check of A13.6 and A13.7 for llmtool 0.1.0
 
 Closing check of A13.6 and A13.7 for llmtool 0.1.0, recorded in
-[issue 2793, comment 8074714734](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8074714734).
+[issue 2793, comment 8074714734](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8074714734),
+with the closure ruling for A13.7 recorded at
+[issue 2793, comment 8086289527](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8086289527).
 A13.0 to A13.5 were not judged in that check, and nothing in the older
 sections of this page is changed by it.
 
-A13.6 has no open condition. A13.7 is not closed: its one open condition is
-the one independent security review of the release.
+A13.6 has no open condition. A13.7 is closed for `llmtool` `0.1.0` by the
+closure ruling, with the limits recorded below.
 
 ### A13.6 — Release and lifecycle
 
@@ -481,10 +483,23 @@ Exit conditions in the words of the [Roadmap](../../tools/llmtool/ROADMAP.md):
 | --- | --- | --- |
 | Three real Issue-to-merge runs as laid out in the 2026-12-12 inventory (a fourth for a Codex-only loop only by Owner decision) | met | [issue 2793, comment 8074714734](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8074714734) |
 | exact-head evidence | met | [issue 2793, comment 8074714734](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8074714734) |
-| one independent security review of the release | open | [issue 2793, comment 8074714734](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8074714734) |
+| one independent security review of the release | met | [review result (issue 2793, comment 8085077619)](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8085077619); [Owner decision (issue 2793, comment 8085196411)](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8085196411); [closure ruling (issue 2793, comment 8086289527)](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8086289527) |
 | a capability matrix that lists what was run as supported and everything else as not verified | met | [issue 2793, comment 8074714734](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8074714734); [a13-7-capability-matrix.md](./a13-7-capability-matrix.md) |
 | documented support boundaries and Owner GO | met | [issue 2793, comment 8074714734](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8074714734) |
 
-A13.7 is not closed until the one independent security review of the release
-is recorded. Security reviews of single pull requests are no substitute for
-that review.
+A13.7 is closed for `llmtool` `0.1.0` by the closure ruling at
+[issue 2793, comment 8086289527](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8086289527).
+The three findings of the independent security review
+([issue 2793, comment 8085077619](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8085077619))
+were handled as follows:
+
+- The size limit is fixed in the program.
+- The risk that a local check runs code written by an AI with the rights of
+  the user is accepted by the Owner for `0.1.1`
+  ([issue 2793, comment 8085196411](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8085196411))
+  with a warning in the guides; containment is tracked as issue `#5117`.
+- The guides say to name only a check host that one controls.
+
+Limits: the fix and the warning are on `main` and are not in the published
+`0.1.0`; they reach users with `0.1.1`, which needs its own approval of the
+Owner, and the independent security review was not repeated after the fix.
