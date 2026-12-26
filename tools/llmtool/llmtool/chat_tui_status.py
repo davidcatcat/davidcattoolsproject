@@ -120,6 +120,20 @@ def _repairing(record):
     return repair
 
 
+def _merged_reason(record):
+    """Which merge record a merged Task has, or None without one (task_status's rule)."""
+    from . import task_status
+    kind = task_status.merge_record_kind(record)
+    if kind is None:
+        return None
+    if kind == task_status.MERGE_EVENT:
+        return "merged: GitHub merge event"
+    if kind == task_status.MERGE_ATTEMPT:
+        return "merged: merge attempt MERGED"
+    into = record["merged_into"]
+    return "merged: work went into Task %s, PR #%d" % (into["task_id"], into["pr"])
+
+
 def stage(record):
     """(stage, reason) derived only from recognised persisted values."""
     if type(record) is not dict:
@@ -130,6 +144,10 @@ def stage(record):
         abandonment = _dict(record["abandonment"]) or {}
         return "ABANDONED", ("abandonment recorded at " + value(abandonment, "abandoned_at")
                              + ": " + value(abandonment, "reason"))
+    merged = _merged_reason(record)
+    if merged is not None:
+        # #5086: older fields (a repair claim, a waiting completion) stay in a merged record.
+        return "DONE", merged
     developer = _dict(record.get("developer"))
     state = record.get("state")
     if developer is None:
@@ -1060,11 +1078,8 @@ def _pr_state_evidence(record, review_ci):
     if len(_pr_numbers(record)) > 1:
         return ("CONFLICT（PR 編號不一致，無法判定單一 PR 的狀態）"
                 + ("；review_pr_ci 記錄 " + stored if stored else ""))
-    events = record.get("completion_events")
-    if type(events) is list and any(
-            type(event) is dict and event.get("source") == "GITHUB"
-            and event.get("marker_type") == "merge" and event.get("marker_status") == "MERGED"
-            for event in events):
+    from . import task_status
+    if task_status.merge_record_kind(record) == task_status.MERGE_EVENT:
         # The merge event is newer than evidence collected while the PR was open (Core's
         # derive_state also reads it as COMPLETED), so it comes first.
         return ("MERGED（GitHub merge 事件，completion_events）"
