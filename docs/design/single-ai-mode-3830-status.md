@@ -17,6 +17,10 @@ Status of the single-AI mode described in the design note [single-ai-mode-3830.m
 - A same-family formal verdict is stored and posted only with the label; without it the review ends not posted with the failure reason REVIEW_SAME_FAMILY_LABEL_MISSING.
 - With T6 the mode can be used from start to end for formal reviews, and every piece of the design is on main.
 
+## Real run in a user's project
+
+The first real run in a user's project is recorded on 2026-12-26 ([issue 2793, comment 8089823171](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8089823171)): the released npm package `0.1.0`, on macOS on Intel in a separate user account, took Issue 19 to pull request 20 of the public practice repository `llmtool-dryrun-game` and merged it by llmtool (head `594d8bde8da74acc9a9723aeac38c96af2acfc17`). Single-AI mode was on, formal review was required, and only `claude-developer` and `claude-reviewer` were allowed (the check for `codex-reviewer` answered `OWNER_PAUSED`); llmtool chose the Reviewer itself, and Claude gave the formal PASS at the exact head with the label naming `claude` as author and as reviewer. Limits: a prepared script gave the llmtool commands (it was not a run by chat); the Reviewer ran no tests; the project has one local check without which llmtool refuses the merge, and the run's log does not show the output of that check; there was no repair; the one AI was Claude, and a loop with Codex only is not shown; macOS on Intel only.
+
 ## Where the design note is out of date
 
 The design note is out of date in two places:

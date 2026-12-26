@@ -19,8 +19,10 @@ Owner's machines makes a row supported only for what that run did and with the
 limits that the row names; no such run is a run of an outside user. R1, R2, R3,
 the installation from the public npm registry on 2026-12-25
 ([issue 2793, comment 8073462031](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8073462031)),
-and Trial 2 on 2026-12-26
-([issue 2793, comment 8086352589](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8086352589))
+Trial 2 on 2026-12-26
+([issue 2793, comment 8086352589](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8086352589)),
+and the single-AI run on 2026-12-26
+([issue 2793, comment 8089823171](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8089823171))
 are such runs, alongside other recorded runs with an installed package such as
 run 5 and run 6 named in the rows below.
 
@@ -140,7 +142,7 @@ Six records are named more than once:
 | AI as Reviewer | Claude | **Supported** | Run R2, 2026-12-24, [issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649): Claude as formal Reviewer for OpenCode as Developer on the Owner's Mac in a separate account. Limits: macOS on Intel only, no remote Developer host. |
 | AI as Reviewer | AGY | **Not verified** | As for Codex as Reviewer. |
 | AI as Reviewer | OpenCode or home LLM | **Not verified** | The [install guide draft](../guides/a13-install-guide-draft.md) names no Reviewer role for them. |
-| Number of AIs | One AI only | **Tested only, in part** | `test_single_ai_mode_t6_dispatch.py` ([pull request 4340](https://github.com/davidcatcat/davidcattoolsproject/pull/4340), by the [single-AI mode status](single-ai-mode-3830-status.md)): a Reviewer of the Developer's own AI family is chosen when no other is allowed, and its formal PASS is kept only with the label that says so. `test_single_ai_mode_t3_merge.py` (its pull request is not named in the pages): the merge step accepts the labelled formal PASS. Both use stand-ins for the AI and GitHub, and no registered project. The loop from an Issue to a merge with one AI is not shown, and a security review by the same family is refused. Run R1 had one AI only and no review, so this row stays as it is. |
+| Number of AIs | One AI only | **Supported** | Recorded on 2026-12-26, [issue 2793, comment 8089823171](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8089823171): the released npm package `0.1.0`, on macOS on Intel in a separate user account, took Issue 19 to pull request 20 of the public practice repository `llmtool-dryrun-game` and merged it by llmtool (head `594d8bde8da74acc9a9723aeac38c96af2acfc17`). Single-AI mode was on, formal review was required, and only `claude-developer` and `claude-reviewer` were allowed (the check for `codex-reviewer` answered `OWNER_PAUSED`); llmtool chose the Reviewer itself, and Claude gave the formal PASS at the exact head with the label naming `claude` as author and reviewer. Limits: a prepared script gave the llmtool commands (not a run by chat); the Reviewer ran no tests; the project has one local check without which llmtool refuses the merge, and the run's log does not show the output of that check; there was no repair; the one AI was Claude, and a loop with Codex only is not shown; macOS on Intel only. Earlier: `test_single_ai_mode_t6_dispatch.py` ([pull request 4340](https://github.com/davidcatcat/davidcattoolsproject/pull/4340), by the [single-AI mode status](single-ai-mode-3830-status.md)) and `test_single_ai_mode_t3_merge.py` (its pull request is not named in the pages), both using stand-ins for the AI and GitHub and no registered project. A security review by the same family stays refused. |
 | Number of AIs | Several AIs | **Supported** | Run R2, 2026-12-24, [issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649): Claude as Developer with Codex as formal Reviewer on the first project, and OpenCode as Developer with Claude as formal Reviewer on the second project, on the Owner's Mac in a separate account. Limits: macOS on Intel only, no AGY/Codex/home LLM as Developer, no AGY as Reviewer, no remote Developer host. |
 | Place of the Developer | Own machine | **Supported** | Run R1, 2026-12-23, [issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985): Claude as Developer on the Owner's Mac in a clean separate account, without a command tool, with an installed package. Limits: public practice repository `llmtool-dryrun-game`; no formal review, Claude as Reviewer, GitHub check, private repository, remote host or other AI as Developer. Also Run R2, 2026-12-24, [issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649): Claude and OpenCode as Developer on the Owner's Mac in a separate account. Limits: macOS on Intel only, no remote Developer host. |
 | Place of the Developer | Remote host | **Not verified** | Not part of version 1: a remote Developer host for a user's project is out of scope for version 1 by the Owner's decision of 2026-12-24 as [a13-7-acceptance-plan-draft.md](a13-7-acceptance-plan-draft.md) states it (`task_submission_cli.py`: `_refuse_project_remote_claude_at_delegate`, `_refuse_project_remote_claude`, `_refuse_project_remote_opencode_at_delegate` refuse with `PROJECT_DEVELOPER_ROUTE_UNSUPPORTED`; `run_task_agy_delegate`, `run_task_codex_delegate` and `run_task_gw_agent_delegate` run locally only). In use by this project for llmtool's own development only ([inventory](a13-requirements-inventory-20261212.md), section 1.1), which does not count. |
@@ -167,16 +169,20 @@ a newer version, going back to an earlier version, and uninstall with npm are
 recorded by R1, R2 and R3, and setup that was interrupted and is run again is
 supported by Trial 2 (2026-12-26,
 [issue 2793, comment 8086352589](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8086352589))
-with the limits in that row, while one AI only stays tested only, in part, until
-a run with one AI and a review is recorded, and an npm run that is really
-interrupted stays not verified.
+with the limits in that row, one AI only is supported by the single-AI run on
+2026-12-26
+([issue 2793, comment 8089823171](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8089823171))
+with the limits in that row, and an npm run that is really interrupted stays not
+verified.
 
 - **R1**: recorded (2026-12-23, [issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985))
   for install on a clean machine; registration; Claude as Developer; the
   Developer on the own machine; and tests on the own machine, with the limits
-  in the [A13.7 readiness](a13-7-readiness-on-main-2793.md). Still open from
-  R1's list: one AI only, which stays tested only, in part because R1 had one
-  AI and no review.
+  in the [A13.7 readiness](a13-7-readiness-on-main-2793.md). From R1's list,
+  one AI only had stayed open because R1 had one AI and no review; it is now
+  supported by the single-AI run on 2026-12-26
+  ([issue 2793, comment 8089823171](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8089823171))
+  with the limits in that row. Nothing stays open from R1's list.
 - **R2**: recorded (2026-12-24, [issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649))
   for OpenCode as Developer, Codex and Claude as formal Reviewer, several AIs,
   tests on GitHub by a `push` run, a private repository, two projects at once,
