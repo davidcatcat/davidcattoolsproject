@@ -89,6 +89,17 @@ _RUN_ACTIONS = ('DISPATCH', 'RETRY', 'TIMEOUT_CONTINUATION', 'ROLE_TIMEOUT_RETRY
 _TERMINAL_SOURCE_INVALID = 'TERMINAL_EVENT_SOURCE_INVALID'
 _COMMIT = re.compile(r'[0-9a-f]{40}')
 _TERMINAL_MEMO = '_terminal_event_memo'
+_PM_SESSION_NOT_FOUND_HINT = (
+    'The two usual causes are that the command runs in another directory than the one in '
+    'which the session was started, or with another settings folder than the session has; '
+    'for Claude Code that folder is named by CLAUDE_CONFIG_DIR, for Codex by CODEX_HOME. '
+    'Run the command in the directory where the session was started and with the settings '
+    'folder of that session; for llmtool task record-pm the session and its directory can '
+    'also be named with --pm-session-id and --pm-cwd.')
+_CLAUDE_PM_SESSION_NOT_FOUND = (
+    'Claude Code PM session was not found for this directory. ' + _PM_SESSION_NOT_FOUND_HINT)
+_CODEX_PM_SESSION_NOT_FOUND = (
+    'Codex PM session was not found for this directory. ' + _PM_SESSION_NOT_FOUND_HINT)
 
 
 def pm_session_key(value):
@@ -202,7 +213,7 @@ def observe_codex_session(native_session_id, cwd, environ=None):
                     'Codex PM session is malformed or bound to another directory') from None
             matches.append(candidate)
     if not matches:
-        raise LLMToolError('Codex PM session was not found for this directory')
+        raise LLMToolError(_CODEX_PM_SESSION_NOT_FOUND)
     if len(matches) > 1:
         raise LLMToolError('Codex PM session was found multiple times for this directory')
     return cwd
@@ -236,11 +247,9 @@ def _check_session_path(path, *, allow_missing):
         except FileNotFoundError:
             if allow_missing:
                 return False
-            raise LLMToolError(
-                'Claude Code PM session was not found for this directory') from None
+            raise LLMToolError(_CLAUDE_PM_SESSION_NOT_FOUND) from None
         except OSError:
-            raise LLMToolError(
-                'Claude Code PM session was not found for this directory') from None
+            raise LLMToolError(_CLAUDE_PM_SESSION_NOT_FOUND) from None
         kind = stat.S_ISREG(info.st_mode) if regular else stat.S_ISDIR(info.st_mode)
         if not kind or info.st_uid != os.getuid():
             raise LLMToolError('Claude Code PM session path is not a plain user path')
