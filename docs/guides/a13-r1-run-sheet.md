@@ -352,7 +352,7 @@ cp -R tools/llmtool/npm/bin <tree>/bin
 python3 tools/llmtool/npm/vendor_yaml.py <pyyaml-archive> --sha256 <digest> --vendor-dir <tree>/python/_vendor
 python3 tools/llmtool/npm/pack_manifest.py <tree>
 npm pack <tree>
-npm install --global --prefix <home>/<prefix> ./llmtool-placeholder-0.0.0-placeholder.tgz
+npm install --global --prefix <home>/<prefix> ./davidcatcat-llmtool-<version>.tgz
 export PATH="<home>/<prefix>/bin:$PATH"
 llmtool --help
 ```
