@@ -648,6 +648,41 @@ class RemoteRunTests(_TmpCase):
         self.assertEqual(held.developer['error_code'], rdr.REMOTE_HOST_HELD)
         self._assert_no_local_run(held)
 
+    def test_an_unconfirmed_end_keeps_the_first_fixed_code_as_cause_detail(self):
+        run, _dir_t, proc_t = self._remote(process_transport=_ProcessTransport(mode='uncertain'))
+        self.assertEqual(run.run(), 1)
+        self.assertEqual(len(proc_t.runs), 1)
+        developer = run.developer
+        self.assertEqual(developer['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
+        self.assertEqual(developer['error_code'], rdr.REMOTE_PROCESS_CLEANUP_UNCONFIRMED)
+        self.assertEqual(developer['error_cause'], cli.CLAUDE_REMOTE_D6_UNCHANGED)
+        self.assertEqual(developer['error_cause_detail'], 'CLAUDE_TIMEOUT')
+
+    def test_an_unconfirmed_end_without_a_valid_first_code_keeps_no_cause_detail(self):
+        cases = (('missing', {}), ('empty', {'underlying_code': ''}),
+                 ('text', {'underlying_code': 'not a code'}),
+                 ('lower', {'underlying_code': 'remote_connection_lost'}))
+        for name, extra in cases:
+            with self.subTest(name=name):
+                run, _dir_t, _proc_t = self._remote(name=name)
+                remote = {'ok': False, 'code': rdr.REMOTE_PROCESS_CLEANUP_UNCONFIRMED,
+                          'removal_confirmed': True, 'process_cleanup_confirmed': False,
+                          'launch_state': rdr.LAUNCH_STATE_LAUNCHED, **extra}
+                outcome = {'kind': claude_route.REMOTE_OUTCOME_UNKNOWN,
+                           'code': rdr.REMOTE_PROCESS_CLEANUP_UNCONFIRMED,
+                           'launch_state': rdr.LAUNCH_STATE_LAUNCHED,
+                           'result': None, 'error': None, 'sandbox_evidence': None,
+                           'remote': remote}
+                run.patches.append(mock.patch.object(
+                    cli, 'run_remote_claude', return_value=outcome))
+                self.assertEqual(run.run(), 1)
+                developer = run.developer
+                self.assertEqual(developer['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
+                self.assertEqual(developer['error_code'],
+                                 rdr.REMOTE_PROCESS_CLEANUP_UNCONFIRMED)
+                self.assertEqual(developer['error_cause'], cli.CLAUDE_REMOTE_D6_UNCHANGED)
+                self.assertNotIn('error_cause_detail', developer)
+
     def test_an_uncertain_launch_with_confirmed_cleanup_is_unknown_not_blocked(self):
         # The connection drops after the command may have reached the host;
         # the cancel claim then confirms cleanup and removal is confirmed. The

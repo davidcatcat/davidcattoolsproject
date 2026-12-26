@@ -134,6 +134,15 @@ class RemoteFailureReasonTests(oc_run._RemoteCase):
         self.assertIsNone(developer['execution']['native_session_id'])
         self.assertEqual(developer['stderr_excerpt'], HOST_LINE)
 
+    def test_an_unconfirmed_end_keeps_the_first_fixed_code_as_error_cause(self):
+        error = self._error(process_transport=oc_run._ProcessTransport('uncertain'))
+        self.assertEqual(error.direct_opencode_code, rdr.REMOTE_PROCESS_CLEANUP_UNCONFIRMED)
+        self.assertEqual(error.underlying_code, 'REMOTE_RUN_TIMEOUT')
+        developer = self._record(error, name='unconfirmed')
+        self.assertEqual(developer['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
+        self.assertEqual(developer['error_code'], rdr.REMOTE_PROCESS_CLEANUP_UNCONFIRMED)
+        self.assertEqual(developer['error_cause'], error.underlying_code)
+
     def test_the_excerpt_is_made_by_the_local_screen_function(self):
         screen = mock.Mock(return_value='screened words')
         with mock.patch.object(developer_stderr, 'safe_excerpt', screen):

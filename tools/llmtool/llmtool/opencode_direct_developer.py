@@ -110,10 +110,13 @@ class DirectOpenCodeError(LLMToolError):
                  provider_evidence=None, stderr_excerpt=None,
                  launch_state=None, fallback_reason=None, executed_host=None,
                  executed_on=None, commands=None, commands_code=None, stopped_run=None,
-                 sandbox_evidence=None, test_requests=None, refused_before_host=False):
+                 sandbox_evidence=None, test_requests=None, refused_before_host=False,
+                 underlying_code=None):
         super().__init__('OpenCode Developer execution unavailable; details omitted')
         self.direct_opencode_code = code
         self.refused_before_host = refused_before_host
+        # The first fixed code of an unconfirmed remote end (f22a1aab5b074b0ca42532f913b14ab5).
+        self.underlying_code = underlying_code
         # #4139: the evidence a host run's supervisor received; None on the
         # Mac, before a launch, or when none arrived.
         self.sandbox_evidence = sandbox_evidence
@@ -1150,6 +1153,7 @@ def _remote_error(remote, *, source_bytes, source_file_count,
         commands_code=commands_code,
         sandbox_evidence=_remote_sandbox_evidence(remote),
         test_requests=test_requests,
+        underlying_code=(remote.get('underlying_code') if type(remote) is dict else None),
     )
 
 
