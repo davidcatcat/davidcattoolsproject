@@ -4,7 +4,9 @@ Runs a single user-confirmed check command locally with:
 - explicit argv list (``shell=False``),
 - validated existing absolute working directory,
 - positive bounded timeout with whole process-group termination on expiry,
-- bounded per-stream output hashing and byte accounting (no output text kept),
+- bounded per-stream output hashing and byte accounting (the result never holds
+  output text; only a caller inside ``keep_failed_output`` gets the last bytes
+  of a failed check, in an object of its own),
 - explicit allowlisted environment (never inheriting the parent environment),
 - standard input connected to the null device, and
 - fixed upper-case refusal codes that never echo caller values.
@@ -13,6 +15,8 @@ This module never retries and never falls back to another execution mode.
 """
 
 from collections.abc import Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
 import math
@@ -36,9 +40,11 @@ __all__ = [
     'MAX_TIMEOUT_SECONDS',
     'STATUS_EXITED',
     'STATUS_TIMEOUT',
+    'FailedOutput',
     'LocalCheckError',
     'LocalCheckResult',
     'StreamDigest',
+    'keep_failed_output',
     'run_local_check',
 ]
 
@@ -110,6 +116,39 @@ class LocalCheckResult:
         return self.status == STATUS_TIMEOUT
 
 
+class FailedOutput:
+    """The last raw bytes of a check that exited with a failure, in memory only.
+
+    ``stdout`` and ``stderr`` stay ``None`` unless a check ran to its end and
+    exited with a code other than zero.
+    """
+
+    def __init__(self, max_bytes):
+        self.max_bytes = max_bytes
+        self.stdout = None
+        self.stderr = None
+        self.stdout_cut = False
+        self.stderr_cut = False
+
+
+_FAILED_OUTPUT = ContextVar('llmtool_local_check_failed_output', default=None)
+
+
+@contextmanager
+def keep_failed_output(max_bytes):
+    """Yield a ``FailedOutput`` filled by a failed ``run_local_check`` in this block.
+
+    ``max_bytes`` bounds each stream. This is separate from the arguments and
+    the result of ``run_local_check``, so no other caller ever gets text.
+    """
+    kept = FailedOutput(_validate_output_bound(max_bytes))
+    reset = _FAILED_OUTPUT.set(kept)
+    try:
+        yield kept
+    finally:
+        _FAILED_OUTPUT.reset(reset)
+
+
 def _validate_argv(argv):
     if not isinstance(argv, (list, tuple)) or not argv:
         raise LocalCheckError(LOCAL_CHECK_ARGV_INVALID)
@@ -168,12 +207,14 @@ def _validate_env(env):
 class _StreamAccumulator:
     """Incrementally hashes up to ``max_bytes`` and counts all seen bytes."""
 
-    def __init__(self, pipe, max_bytes):
+    def __init__(self, pipe, max_bytes, tail_bytes=0):
         self._pipe = pipe
         self._max_bytes = max_bytes
         self._hasher = hashlib.sha256()
         self._seen = 0
         self._read = 0
+        self._tail_bytes = tail_bytes
+        self._tail = bytearray()
         self._lock = threading.Lock()
 
     def consume(self):
@@ -190,6 +231,9 @@ class _StreamAccumulator:
                         to_hash = chunk[:remaining]
                         self._hasher.update(to_hash)
                         self._read += len(to_hash)
+                    if self._tail_bytes:
+                        self._tail += chunk
+                        del self._tail[:-self._tail_bytes]
         except (OSError, ValueError):
             pass
         finally:
@@ -206,6 +250,11 @@ class _StreamAccumulator:
                 bytes_read=self._read,
                 bytes_truncated=self._seen - self._read,
             )
+
+    def tail(self):
+        """Return the last bytes and whether earlier bytes were dropped."""
+        with self._lock:
+            return bytes(self._tail), self._seen > len(self._tail)
 
 
 def _kill_process_group(pid):
@@ -246,6 +295,8 @@ def run_local_check(argv, cwd, timeout_seconds, max_output_bytes, env) -> LocalC
     validated_timeout = _validate_timeout(timeout_seconds)
     validated_bound = _validate_output_bound(max_output_bytes)
     validated_env = _validate_env(env)
+    kept = _FAILED_OUTPUT.get()
+    tail_bytes = 0 if kept is None else kept.max_bytes
 
     started = time.monotonic()
     deadline = started + validated_timeout
@@ -263,8 +314,8 @@ def run_local_check(argv, cwd, timeout_seconds, max_output_bytes, env) -> LocalC
     except OSError:
         raise LocalCheckError(LOCAL_CHECK_SPAWN_FAILED) from None
 
-    stdout_acc = _StreamAccumulator(proc.stdout, validated_bound)
-    stderr_acc = _StreamAccumulator(proc.stderr, validated_bound)
+    stdout_acc = _StreamAccumulator(proc.stdout, validated_bound, tail_bytes)
+    stderr_acc = _StreamAccumulator(proc.stderr, validated_bound, tail_bytes)
     stdout_thread = threading.Thread(target=stdout_acc.consume, daemon=True)
     stderr_thread = threading.Thread(target=stderr_acc.consume, daemon=True)
     stdout_thread.start()
@@ -293,6 +344,10 @@ def run_local_check(argv, cwd, timeout_seconds, max_output_bytes, env) -> LocalC
         _join_threads(threads, _POST_KILL_DRAIN_SECONDS)
 
     duration = max(0.0, time.monotonic() - started)
+
+    if kept is not None and not timed_out and exit_code != 0:
+        kept.stdout, kept.stdout_cut = stdout_acc.tail()
+        kept.stderr, kept.stderr_cut = stderr_acc.tail()
 
     return LocalCheckResult(
         status=STATUS_TIMEOUT if timed_out else STATUS_EXITED,

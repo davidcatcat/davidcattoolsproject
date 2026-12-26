@@ -5,6 +5,12 @@ claimed atomically before checks run, updated atomically in declaration order
 with each check outcome or fixed refusal, and finally given an overall
 decision.  Only fixed record fields are stored: no commands, output, paths or
 exception text are ever accepted or written.
+
+The end of the output of a local check that exited with a failure is kept in a
+separate private file beside the record (#5112), bound to the same four keys
+and the check name.  The text is cleaned and then judged by the check on emitted
+test output before it is written; refused text is never written.  This file is
+for reading only: no decision is ever taken from it.
 """
 
 from __future__ import annotations
@@ -16,10 +22,13 @@ import fcntl
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import stat
 import tempfile
 from typing import Mapping, NoReturn, Optional, Union
+import unicodedata
 
+from llmtool import test_output_excerpts
 from llmtool.local_check_runner import (
     LOCAL_EXECUTION_MODE,
     STATUS_EXITED,
@@ -34,8 +43,16 @@ from llmtool.user_config_paths import UserConfigDirError, user_config_dir
 PROJECT_CHECK_RECORDS_DIRNAME = "project-check-records"
 PROJECT_CHECK_RECORD_FILENAME = "record.json"
 PROJECT_REMOTE_CHECK_RECORD_FILENAME = "remote-record.json"
+PROJECT_CHECK_OUTPUT_FILENAME = "failed-output.json"
 MAX_RECORD_BYTES = 65536
 RECORD_SCHEMA = 1
+OUTPUT_SCHEMA = 1
+# Kept text of both streams together, in UTF-8 bytes.
+MAX_OUTPUT_TEXT_BYTES = 4000
+# Raw bytes per stream to hand to save_project_check_output.  The part before
+# the kept end is only judged, never stored: a cut can drop the word that marks
+# the value after it as a credential.
+OUTPUT_JUDGED_BYTES = 8192
 
 OUTCOME_PASS = "PASS"
 OUTCOME_FAIL = "FAIL"
@@ -92,6 +109,28 @@ _RECORD_FIELDS = frozenset({
     "decision",
 })
 _ENTRY_FIELDS = frozenset({"check", "outcome", "refusal"})
+_OUTPUT_FIELDS = frozenset({
+    "schema",
+    "project",
+    "task",
+    "head",
+    "trust_digest",
+    "check",
+    "exit_code",
+    "withheld",
+    "stdout",
+    "stderr",
+    "stdout_cut",
+    "stderr_cut",
+})
+# Terminal sequences: operating system commands, colours and cursor moves, and
+# the short escapes.
+_TERMINAL_SEQUENCE = re.compile(
+    r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|\x1b[ -/]*[0-~]"
+)
+_REPLACEMENT = "\ufffd"
 _HEX = frozenset("0123456789abcdef")
 _TASK_FIRST = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -135,6 +174,19 @@ class ProjectCheckRecord:
     @property
     def complete(self) -> bool:
         return self.decision is not None
+
+
+@dataclass(frozen=True)
+class ProjectCheckOutput:
+    """The kept end of a failed check's output; ``withheld`` means no text."""
+
+    check: str
+    exit_code: int
+    withheld: bool = False
+    stdout: str = ""
+    stderr: str = ""
+    stdout_cut: bool = False
+    stderr_cut: bool = False
 
 
 @dataclass(frozen=True)
@@ -558,9 +610,12 @@ def _write_atomic(target: Path, raw: bytes, *, create_only: bool) -> None:
                 pass
 
 
-def _read_record_bytes(target: Path) -> Optional[bytes]:
+def _read_record_bytes(
+    target: Path, *, single_link: bool = False
+) -> Optional[bytes]:
     flags = (
         os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
     )
@@ -570,6 +625,8 @@ def _read_record_bytes(target: Path) -> Optional[bytes]:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode):
             raise ProjectCheckStoreError(PROJECT_CHECK_MALFORMED)
+        if single_link and info.st_nlink != 1:
+            raise ProjectCheckStoreError(PROJECT_CHECK_FILE_UNSAFE)
         if info.st_uid != os.geteuid() or (
             stat.S_IMODE(info.st_mode) & 0o077
         ) != 0:
@@ -1032,6 +1089,247 @@ def _validated_record_keys(
     )
 
 
+def _clean_output(text: str, mark: str = _REPLACEMENT, gap: str = "") -> str:
+    """Drop terminal sequences and replace every other control character."""
+    text = _TERMINAL_SEQUENCE.sub(gap, text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return "".join(
+        mark
+        if ch not in "\n\t"
+        and unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Zl", "Zp")
+        else ch
+        for ch in text
+    )
+
+
+def _decode_output(raw: bytes, cut: bool) -> str:
+    if cut:
+        # The front may lie inside a character: drop what is left of it.
+        start = 0
+        while start < min(3, len(raw)) and raw[start] & 0xC0 == 0x80:
+            start += 1
+        raw = raw[start:]
+    return raw.decode("utf-8", errors="replace")
+
+
+def _output_end(text: str, limit: int) -> tuple[str, bool]:
+    """Return the end of ``text`` in at most ``limit`` bytes, and if it was cut."""
+    raw = text.encode("utf-8")
+    if len(raw) <= limit:
+        return text, False
+    return raw[-limit:].decode("utf-8", errors="ignore"), True
+
+
+def _output_refused(text: str) -> bool:
+    return bool(test_output_excerpts._emitted_json_sensitive(text))
+
+
+def _validate_exit_code(exit_code: object) -> int:
+    if (
+        type(exit_code) is not int
+        or exit_code == 0
+        or not -255 <= exit_code <= 255
+    ):
+        raise ProjectCheckStoreError(PROJECT_CHECK_OUTCOME_INVALID)
+    return exit_code
+
+
+def _build_output(
+    check: str,
+    exit_code: int,
+    stdout: bytes,
+    stderr: bytes,
+    stdout_cut: bool,
+    stderr_cut: bool,
+) -> ProjectCheckOutput:
+    raw = (_decode_output(stdout, stdout_cut), _decode_output(stderr, stderr_cut))
+    out, err = (_clean_output(text) for text in raw)
+    # A short stream leaves its share to the other one.
+    half = MAX_OUTPUT_TEXT_BYTES // 2
+    out_limit = max(half, MAX_OUTPUT_TEXT_BYTES - len(err.encode("utf-8")))
+    err_limit = max(half, MAX_OUTPUT_TEXT_BYTES - len(out.encode("utf-8")))
+    kept_out, out_short = _output_end(out, out_limit)
+    kept_err, err_short = _output_end(err, err_limit)
+    # Judge the exact kept text and all that was handed over.  A control
+    # character can split a word or stand right before it, so the full text is
+    # also judged with these characters dropped and with a space for each.
+    judged = (
+        (kept_out, kept_err),
+        (out, err),
+        tuple(_clean_output(text, "", "") for text in raw),
+        tuple(_clean_output(text, " ", " ") for text in raw),
+    )
+    if any(_output_refused("\n".join(pair)) for pair in judged):
+        return ProjectCheckOutput(check, exit_code, withheld=True)
+    return ProjectCheckOutput(
+        check,
+        exit_code,
+        stdout=kept_out,
+        stderr=kept_err,
+        stdout_cut=stdout_cut or out_short,
+        stderr_cut=stderr_cut or err_short,
+    )
+
+
+def _parse_output(
+    raw: bytes, keys: tuple[str, str, str, str], check: str
+) -> ProjectCheckOutput:
+    try:
+        data = json.loads(
+            raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys
+        )
+    except (UnicodeDecodeError, RecursionError, ValueError):
+        raise ProjectCheckStoreError(PROJECT_CHECK_MALFORMED) from None
+    if (
+        type(data) is not dict
+        or set(data) != _OUTPUT_FIELDS
+        or type(data["schema"]) is not int
+        or data["schema"] != OUTPUT_SCHEMA
+    ):
+        raise ProjectCheckStoreError(PROJECT_CHECK_MALFORMED)
+    bound = tuple(
+        data[field] for field in ("project", "task", "head", "trust_digest", "check")
+    )
+    if any(type(value) is not str for value in bound):
+        raise ProjectCheckStoreError(PROJECT_CHECK_MALFORMED)
+    if bound != (*keys, check):
+        raise ProjectCheckStoreError(PROJECT_CHECK_MISMATCHED)
+    texts = data["stdout"], data["stderr"]
+    flags = data["withheld"], data["stdout_cut"], data["stderr_cut"]
+    if (
+        any(type(text) is not str for text in texts)
+        or any(type(flag) is not bool for flag in flags)
+        or any(_clean_output(text) != text for text in texts)
+        or sum(len(text.encode("utf-8")) for text in texts) > MAX_OUTPUT_TEXT_BYTES
+        or (data["withheld"] and any((*texts, *flags[1:])))
+    ):
+        raise ProjectCheckStoreError(PROJECT_CHECK_MALFORMED)
+    exit_code = _validate_exit_code(data["exit_code"])
+    if not data["withheld"] and _output_refused("\n".join(texts)):
+        return ProjectCheckOutput(check, exit_code, withheld=True)
+    return ProjectCheckOutput(check, exit_code, data["withheld"], *texts, *flags[1:])
+
+
+def project_check_output_path(
+    project: str,
+    task: str,
+    head: str,
+    trust_digest: str,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    home: Optional[Union[str, os.PathLike[str]]] = None,
+) -> Path:
+    """Return the path of the kept output beside the local record (no I/O)."""
+    record = project_check_record_path(
+        project, task, head, trust_digest, env=env, home=home
+    )
+    return record.with_name(PROJECT_CHECK_OUTPUT_FILENAME)
+
+
+def discard_project_check_output(
+    project: str,
+    task: str,
+    head: str,
+    trust_digest: str,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    home: Optional[Union[str, os.PathLike[str]]] = None,
+) -> None:
+    """Remove a kept output left by an earlier run; a link stays and is refused."""
+    keys = _validated_record_keys(project, task, head, trust_digest)
+    directory = _check_existing_storage_tree(
+        _resolve_config_dir(env=env, home=home), *keys
+    )
+    if directory is None:
+        return
+    target = directory / PROJECT_CHECK_OUTPUT_FILENAME
+    try:
+        if stat.S_ISREG(os.lstat(target).st_mode):
+            os.unlink(target)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        raise ProjectCheckStoreError(PROJECT_CHECK_WRITE_FAILED) from None
+
+
+def save_project_check_output(
+    project: str,
+    task: str,
+    head: str,
+    trust_digest: str,
+    check_name: str,
+    exit_code: int,
+    stdout: bytes,
+    stderr: bytes,
+    *,
+    stdout_cut: bool = False,
+    stderr_cut: bool = False,
+    env: Optional[Mapping[str, str]] = None,
+    home: Optional[Union[str, os.PathLike[str]]] = None,
+) -> ProjectCheckOutput:
+    """Clean, judge and store the end of one failed local check's output.
+
+    ``stdout`` and ``stderr`` are the last raw bytes of the streams, and the
+    ``*_cut`` flags say that earlier bytes are missing.  Returns what was
+    stored; refused text is replaced by the ``withheld`` mark.
+    """
+    keys = _validated_record_keys(project, task, head, trust_digest)
+    check = _validate_check_name(check_name)
+    output = _build_output(
+        check, _validate_exit_code(exit_code), stdout, stderr, stdout_cut, stderr_cut
+    )
+    _config_dir, record, record_path = _load_for_update(*keys, env, home)
+    if not record.entries or record.entries[-1] != ProjectCheckEntry(
+        check, OUTCOME_FAIL
+    ):
+        raise ProjectCheckStoreError(PROJECT_CHECK_ORDER_INVALID)
+    payload = {
+        "schema": OUTPUT_SCHEMA,
+        "project": record.project,
+        "task": record.task,
+        "head": record.head,
+        "trust_digest": record.trust_digest,
+        "check": output.check,
+        "exit_code": output.exit_code,
+        "withheld": output.withheld,
+        "stdout": output.stdout,
+        "stderr": output.stderr,
+        "stdout_cut": output.stdout_cut,
+        "stderr_cut": output.stderr_cut,
+    }
+    raw = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+    if len(raw) > MAX_RECORD_BYTES:
+        raise ProjectCheckStoreError(PROJECT_CHECK_OVERSIZED)
+    target = record_path.with_name(PROJECT_CHECK_OUTPUT_FILENAME)
+    _check_update_target(target)
+    _write_atomic(target, raw, create_only=False)
+    return output
+
+
+def load_project_check_output(
+    project: str,
+    task: str,
+    head: str,
+    trust_digest: str,
+    check_name: str,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    home: Optional[Union[str, os.PathLike[str]]] = None,
+) -> Optional[ProjectCheckOutput]:
+    """Load the kept output of one failed check, or ``None`` when none exists."""
+    keys = _validated_record_keys(project, task, head, trust_digest)
+    check = _validate_check_name(check_name)
+    directory = _check_existing_storage_tree(
+        _resolve_config_dir(env=env, home=home), *keys
+    )
+    if directory is None:
+        return None
+    raw = _read_record_bytes(
+        directory / PROJECT_CHECK_OUTPUT_FILENAME, single_link=True
+    )
+    return None if raw is None else _parse_output(raw, keys, check)
+
+
 def project_remote_check_record_path(
     project: str,
     task: str,
@@ -1425,12 +1723,14 @@ __all__ = [
     "DECISION_PASSED",
     "DECISION_REFUSED",
     "DECISIONS",
+    "MAX_OUTPUT_TEXT_BYTES",
     "MAX_RECORD_BYTES",
     "OUTCOME_FAIL",
     "OUTCOME_NOT_FINISHED",
     "OUTCOME_PASS",
     "OUTCOME_REFUSED",
     "OUTCOMES",
+    "OUTPUT_JUDGED_BYTES",
     "PROJECT_CHECK_COMPLETE",
     "PROJECT_CHECK_CONFIG_DIR_INVALID",
     "PROJECT_CHECK_DECISION_INVALID",
@@ -1445,6 +1745,7 @@ __all__ = [
     "PROJECT_CHECK_NOT_CLAIMED",
     "PROJECT_CHECK_ORDER_INVALID",
     "PROJECT_CHECK_OUTCOME_INVALID",
+    "PROJECT_CHECK_OUTPUT_FILENAME",
     "PROJECT_CHECK_OVERSIZED",
     "PROJECT_CHECK_PROJECT_INVALID",
     "PROJECT_CHECK_RECORDS_DIRNAME",
@@ -1458,19 +1759,24 @@ __all__ = [
     "PROJECT_REMOTE_CHECK_RECORD_FILENAME",
     "ProjectCheckClaim",
     "ProjectCheckEntry",
+    "ProjectCheckOutput",
     "ProjectCheckRecord",
     "ProjectCheckStoreError",
     "claim_project_check_record",
     "claim_project_remote_check_record",
+    "discard_project_check_output",
+    "load_project_check_output",
     "load_project_check_record",
     "load_project_remote_check_record",
     "lock_project_remote_check_record",
     "outcome_from_result",
+    "project_check_output_path",
     "project_check_record_path",
     "project_remote_check_record_path",
     "remote_outcome_from_result",
     "save_project_check_decision",
     "save_project_check_outcome",
+    "save_project_check_output",
     "save_project_check_refusal",
     "save_project_check_result",
     "save_project_remote_check_decision",

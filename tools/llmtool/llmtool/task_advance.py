@@ -6140,6 +6140,8 @@ def _load_project(key):
 def _require_project_checks(project, task_id, head, d6):
     from . import project_check_step, project_check_store, project_checks, project_publish
     details = {'head': head}
+    # Filled only for a check that exited with a failure (#5112).
+    output = {}
     declared = project.declared_checks
     if declared is None:
         raise _PublishRefusal(PROJECT_DECLARED_CHECKS_REFUSED, details=details)
@@ -6150,12 +6152,13 @@ def _require_project_checks(project, task_id, head, d6):
         target = _project_target(project, d6['root'], d6['common_dir'], d6['branch'])
         decision, name = project_check_step.publish_checks(
             project.key, task_id, head, project.trust_digest, declared.checks,
-            project_publish.project_export_runner(target))
+            project_publish.project_export_runner(target), report=output)
     except Exception:
         raise _PublishRefusal(PROJECT_DECLARED_CHECKS_REFUSED, details=details) from None
     if decision != project_check_store.DECISION_PASSED:
         if name is not None:
             details['check'] = name
+        details.update(output)
         code = {project_check_store.DECISION_FAILED: 'PROJECT_CHECK_FAILED',
                 project_check_store.DECISION_NOT_FINISHED: 'PROJECT_CHECK_NOT_FINISHED'}
         raise _PublishRefusal(code.get(decision, PROJECT_DECLARED_CHECKS_REFUSED),

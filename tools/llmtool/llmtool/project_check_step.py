@@ -6,6 +6,10 @@ copy supplied by an export callback, through
 environment so only the fixed search path, private home and private temporary
 directory reach the child process.  Network access is allowed per the Owner
 decision on #2793.
+
+When a check exited with a failure, the end of its output is kept in a private
+file beside the check record and reported to the caller (#5112).  That text is
+for reading only: a problem with it never changes a decision.
 """
 
 from __future__ import annotations
@@ -54,7 +58,47 @@ def run_project_local_check(
     )
 
 
-def publish_checks(project, task, head, digest, checks, export):
+def _output_report(output, exit_code=None):
+    """The answer fields for the kept output of a failed check, or for none."""
+    if output is None:
+        report = {'check_output': {
+            'state': 'UNAVAILABLE',
+            'note': 'No output of this check is available.'}}
+        if type(exit_code) is int:
+            report['exit_code'] = exit_code
+        return report
+    if output.withheld:
+        shown = {'state': 'WITHHELD',
+                 'note': 'The output was withheld and not stored: the check on emitted '
+                         'test output refused it because it may hold sensitive content.'}
+    else:
+        shown = {'state': 'SHOWN', 'stdout': output.stdout, 'stderr': output.stderr,
+                 'stdout_cut': output.stdout_cut, 'stderr_cut': output.stderr_cut}
+        if output.stdout_cut or output.stderr_cut:
+            shown['note'] = 'The output was cut at the front; only its end is shown.'
+    return {'exit_code': output.exit_code, 'check_output': shown}
+
+
+def _save_output(keys, name, exit_code, kept):
+    """Store the end of a failed check's output; None when that is not possible."""
+    try:
+        if kept is None or kept.stdout is None or kept.stderr is None:
+            return None
+        return store.save_project_check_output(
+            *keys, name, exit_code, kept.stdout, kept.stderr,
+            stdout_cut=kept.stdout_cut, stderr_cut=kept.stderr_cut)
+    except Exception:
+        return None
+
+
+def _load_output(keys, name):
+    try:
+        return store.load_project_check_output(*keys, name)
+    except Exception:
+        return None
+
+
+def publish_checks(project, task, head, digest, checks, export, *, report=None):
     """Return the durable decision and, on a stop, the affected local name.
 
     Only ``local`` checks run and are recorded here, before the push.
@@ -62,6 +106,9 @@ def publish_checks(project, task, head, digest, checks, export):
     project with remote checks and no local ones gets no local record.  A
     project with only ``github`` checks runs nothing here and gets no stored
     record either; its checks are read later at the merge step.
+
+    ``report`` is an optional dict.  For a failed check it receives
+    ``check_output`` and, when known, ``exit_code``; also for a stored decision.
     """
     keys = project, task, head, digest
     local = tuple(check for check in checks if check.mode == 'local')
@@ -77,16 +124,26 @@ def publish_checks(project, task, head, digest, checks, export):
         if claim.decision == store.DECISION_PASSED:
             return claim.decision, None
         record = store.load_project_check_record(*keys)
-        return claim.decision, record.entries[-1].check if record and record.entries else None
+        stopped = record.entries[-1].check if record and record.entries else None
+        if report is not None and claim.decision == store.DECISION_FAILED:
+            report.update(_output_report(_load_output(keys, stopped)))
+        return claim.decision, stopped
     if claim.action != store.CLAIM_RUN:
         return store.DECISION_REFUSED, None
+    try:
+        store.discard_project_check_output(*keys)
+    except Exception:
+        pass  # A left-over file never stops or changes the checks.
+    kept = None
 
     def populate(directory):
         with export(head) as source:
             shutil.copytree(source, directory, symlinks=True, dirs_exist_ok=True)
 
     def run(_repository, commit, argv, **limits):
-        result = run_project_local_check(commit, argv, populate, **limits)
+        nonlocal kept
+        with local_check_runner.keep_failed_output(store.OUTPUT_JUDGED_BYTES) as kept:
+            result = run_project_local_check(commit, argv, populate, **limits)
         if result.commit != head:
             raise ValueError
         return result
@@ -96,6 +153,7 @@ def publish_checks(project, task, head, digest, checks, export):
 
     decision = store.DECISION_PASSED
     stopped = None
+    exit_code = None
     for check in local:
         try:
             item, = run_project_local_checks(
@@ -112,7 +170,12 @@ def publish_checks(project, task, head, digest, checks, export):
                 continue
             decision = (store.DECISION_FAILED if outcome == store.OUTCOME_FAIL
                         else store.DECISION_NOT_FINISHED)
+            exit_code = item.result.exit_code
         stopped = check.name
         break
     store.save_project_check_decision(*keys, decision)
+    if decision == store.DECISION_FAILED:
+        output = _save_output(keys, stopped, exit_code, kept)
+        if report is not None:
+            report.update(_output_report(output, exit_code))
     return decision, stopped
