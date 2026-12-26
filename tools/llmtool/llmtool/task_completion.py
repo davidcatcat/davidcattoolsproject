@@ -1210,35 +1210,14 @@ def _review_family_compatible(developer, reviewer_identity):
     return reviewer_family != developer_family
 
 
-def _task_has_recorded_handoff(task):
-    # #3678 HF-1b: only a Task with review repair claims can carry a handoff.
-    claims = task.get('review_repair_claims') if type(task) is dict else None
-    return type(claims) is list and bool(claims)
-
-
-def _task_has_earlier_lineage(task):
-    # #3678 I4: a continuation or split child/replan has earlier lineage Tasks
-    # whose Developers may have written part of the reviewed head.
-    if type(task) is not dict:
-        return False
-    if 'continues' in task:
-        return True
-    if 'lineage' not in task or task['lineage'] is None:
-        return False
-    lineage = task['lineage']
-    if type(lineage) is not dict:
-        return True
-    return lineage.get('kind') in ('child', 'replan')
-
-
 def _head_writer_families(task, store=None):
     """#3678 HF-1b: the HF-1a writer family set of a reviewed head, or None."""
-    from . import reviewer_families
-    if store is None and (_task_has_recorded_handoff(task) or
-                          _task_has_earlier_lineage(task)):
+    from . import reviewer_families, task_submission_cli
+    if store is None and task_submission_cli._head_may_have_other_writers(task):
         from .task_store import TaskStore
         store = TaskStore()
-    return reviewer_families.head_writer_families(task, store)
+    return task_submission_cli._with_check_repair_family(
+        reviewer_families.head_writer_families(task, store), task, store)
 
 
 def _review_task_family_compatible(task, reviewer_identity, store=None):
@@ -1251,9 +1230,9 @@ def _review_task_family_compatible(task, reviewer_identity, store=None):
     if type(task) is not dict or not _review_family_compatible(
             task.get('developer'), reviewer_identity):
         return False
-    if not _task_has_recorded_handoff(task) and not _task_has_earlier_lineage(task):
+    from . import reviewer_families, task_submission_cli
+    if not task_submission_cli._head_may_have_other_writers(task):
         return True
-    from . import reviewer_families
     return reviewer_families.reviewer_allowed_for_families(
         _head_writer_families(task, store), reviewer_identity)
 

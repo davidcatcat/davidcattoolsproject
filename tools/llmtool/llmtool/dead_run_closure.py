@@ -13,7 +13,8 @@ A Task is named only when all of these hold:
   DEVELOPER_RESPONDED run, or any finished run holding an artifact (or an
   artifact digest), stored a result;
 * it has no ``published_pr``, no ``merge_attempt`` and neither a review claim
-  (``review_dispatch_claim``) nor a repair claim (``review_repair_claims``);
+  (``review_dispatch_claim``) nor a repair claim (``review_repair_claims``, or
+  ``project_check_repair`` for a project's check repair);
 * no other given Task continues it (its ``continues`` names this Task), repairs
   it (its ``repair_packet`` names this Task) or lists it in its lineage as the
   Task it took over from (``lineage.replaces``);
@@ -238,6 +239,9 @@ def _reason(record, pm_session, continued, repaired, replaced, records_by_id=Non
         repair_reason = _claim_reason(record.get('review_repair_claims'), REPAIR_CLAIM)
         if repair_reason is not None:
             return task_id, repair_reason
+        if 'project_check_repair' in record:
+            # #5112: any stored value holds the Task back, a damaged one too.
+            return task_id, REPAIR_CLAIM
         if task_id in continued:
             return task_id, CONTINUED
         if task_id in repaired:

@@ -4,7 +4,8 @@ import re
 import sys
 from datetime import datetime, timezone
 
-from . import review_classify, task_advance, task_status, worker_dispatch
+from . import (review_classify, task_advance, task_status, task_submission_cli,
+               worker_dispatch)
 
 # The review_classify kinds a RECORD_REVIEW_RESULT claim may be read from
 # (#2680). A ruling is not a review verdict claim and is dropped, as before.
@@ -245,11 +246,16 @@ def _related(ctx, record):
     return {'events': events + outcomes, 'repair_claims': repairs}
 
 
-def _classify_repair(ctx, row, record, head, gates, rows_by_id):
-    """Classify WAITING_REPAIR from the repair Task itself, never from the parent."""
+def _classify_repair(ctx, row, record, head, gates, rows_by_id, repair=None):
+    """Classify WAITING_REPAIR from the repair Task itself, never from the parent.
+
+    ``repair`` is the check repair entry of a project's Task (#5112); without it
+    the review repair claim at ``head`` is judged.
+    """
     bc = _bc()
-    repair = next(item for item in reversed(record['review_repair_claims'])
-                  if type(item) is dict and item.get('head_sha') == head)
+    if repair is None:
+        repair = next(item for item in reversed(record['review_repair_claims'])
+                      if type(item) is dict and item.get('head_sha') == head)
     task_id = repair.get('repair_task_id')
     child = ctx.record(task_id)
     derived = task_status.derive_state(child)
@@ -277,6 +283,10 @@ def _classify_task(ctx, row, task_id, gates, rows_by_id):
     if record is None:
         return bc.ANOMALY, [f'Task {task_id} not found in TaskStore']
     bc._cover_record(ctx, row, record)
+    check_repair = task_submission_cli._project_check_repair_id(record)
+    if check_repair is not None:
+        # #5112: the check repair is listed with its Task, as a review repair is.
+        ctx.covered_tasks.add(check_repair)
     derived = task_status.derive_state(record)
     if bc._merged(record):
         return bc.DONE, ['Task COMPLETED: merge marker recorded']
@@ -306,6 +316,11 @@ def _classify_task(ctx, row, task_id, gates, rows_by_id):
                           [f'Developer state {label}; next step {step}'],
                           needs_developer=developer_state in (None, 'DEVELOPER_PENDING'))
 
+    if check_repair is not None and record.get('published_pr') is None:
+        state = task_advance.derive_repair_state(ctx.record(check_repair))
+        if state in ('PENDING', 'RUNNING'):
+            return bc._classify_repair(ctx, row, record, None, gates, rows_by_id,
+                                       repair=record['project_check_repair'])
     executor = bc._executor_task(record)
     d6 = ctx.d6_snapshot(record, executor) if executor is not None else None
     step = task_advance.decide(record, d6, pull, bc._related(ctx, record))

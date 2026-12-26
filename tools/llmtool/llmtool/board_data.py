@@ -160,11 +160,39 @@ def _pr_number(record):
     return None
 
 
+def _check_repair_id(record):
+    """The Task ID of a project's check repair (#5112), or None."""
+    entry = record.get('project_check_repair')
+    repair_id = entry.get('repair_task_id') if type(entry) is dict else None
+    return repair_id if type(repair_id) is str and _HEX32.fullmatch(repair_id) else None
+
+
+def _check_repair_step(record, read_child):
+    """The step a check repair (#5112) gives a Task without a pull request, or None.
+
+    None also when the repair ended: the next advance decides as without one.
+    """
+    if 'project_check_repair' not in record or record.get('published_pr') is not None:
+        return None
+    repair_id = _check_repair_id(record)
+    if repair_id is None:
+        return STEP_RECORD_UNREADABLE
+    from . import task_advance
+    try:
+        state = task_advance.derive_repair_state(read_child(repair_id))
+    except Exception:
+        return 'REPAIR_TASK_RECORD_UNAVAILABLE'
+    return {'PENDING': 'WAITING_REPAIR', 'RUNNING': 'WAITING_REPAIR',
+            'START_FAILED': 'DEVELOPER_START_FAILED',
+            'UNKNOWN': 'REPAIR_OUTCOME_UNKNOWN'}.get(state)
+
+
 def _repair_ids(record):
+    check_repair = _check_repair_id(record)
+    found = [] if check_repair is None else [check_repair]
     claims = record.get('review_repair_claims')
     if type(claims) is not list:
-        return []
-    found = []
+        return found
     for claim in claims:
         if type(claim) is dict:
             repair_id = claim.get('repair_task_id')
@@ -299,7 +327,8 @@ def _read_entry(store, directory, root_key, task_id, key):
             column, step = 'attention', STEP_RECORD_UNREADABLE
         else:
             try:
-                step = task_step(record, read_child)
+                step = (_check_repair_step(record, read_child) or
+                        task_step(record, read_child))
             except Exception:
                 step = STEP_RECORD_UNREADABLE
             if type(step) is not str or not step:

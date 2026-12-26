@@ -20,7 +20,8 @@ import unittest
 from unittest import mock
 
 from llmtool import local_check_runner, project_check_store as store
-from llmtool import test_output_excerpts
+from llmtool import review_repair, test_output_excerpts
+from llmtool.errors import LLMToolError
 import test_project_publish_advance_2793 as base
 
 REAL_RUN = local_check_runner.run_local_check
@@ -39,6 +40,9 @@ class AnswerTests(base._Base):
         self.script = FAILING
         self.timeout = 60
         self.runs = 0
+        # The repair after a failure has its own module; here its start is refused.
+        self.enterContext(mock.patch.object(review_repair, 'repair_project_check',
+                                            side_effect=LLMToolError('REPAIR_STAND_IN')))
 
     def local_check(self, argv, directory, timeout, limit, env):
         self.runs += 1
@@ -83,7 +87,7 @@ class AnswerTests(base._Base):
         return found
 
     def assert_failed(self, answer, state):
-        self.assertEqual(answer['codes'], ['PROJECT_CHECK_FAILED'])
+        self.assertEqual(answer['codes'], ['PROJECT_CHECK_FAILED', 'REPAIR_STAND_IN'])
         self.assertEqual((answer['head'], answer['check']),
                          (self.fx.registered_head(), 'unit'))
         self.assertEqual(answer['check_output']['state'], state)

@@ -1888,6 +1888,22 @@ def _with_task_worktrees(result, record, store):
     return result
 
 
+def _close_abandoned_check_repair(store, repair_id, *, pm_session, reason):
+    """Give up a check repair Task (#5112) together with its Task, and say how it went.
+
+    The Task itself is already given up, so a refusal here is reported and never
+    raised; the same abandon command again finishes what was left.
+    """
+    try:
+        repair = store.get(repair_id)
+        if repair.get('abandonment') is None and 'merged_into' not in repair:
+            store.abandon(repair_id, pm_session_id=pm_session, reason=reason)
+    except LLMToolError as exc:
+        return {'task_id': repair_id, 'closed': False,
+                'code': getattr(exc, 'task_store_error_code', None) or 'TASK_RECORD_UNAVAILABLE'}
+    return {'task_id': repair_id, 'closed': True}
+
+
 def run_task_abandon(args, *, store=None, stdout=None):
     """Abandon a Task only when invoked by its stored PM session."""
     store = _command_store(store, getattr(args, 'task_id', None))
@@ -1897,6 +1913,10 @@ def run_task_abandon(args, *, store=None, stdout=None):
     gw_agent_sessions.sweep_quietly(store)
     result = {'task_id': saved['task_id'], 'state': 'ABANDONED',
               'abandonment': saved['abandonment']}
+    repair_id = _project_check_repair_id(saved)
+    if repair_id is not None:
+        result['check_repair_task'] = _close_abandoned_check_repair(
+            store, repair_id, pm_session=key, reason=args.reason)
     _print(_with_task_worktrees(result, saved, store), stdout=stdout)
     return 0
 
@@ -2200,12 +2220,14 @@ def merged_pr_proof(record):
 
 def merge_closure_due(record):
     """True when the merged Task can have related Tasks: it continues another Task,
-    claims review repair Tasks, or is a non-ROOT member of a lineage."""
+    claims review repair Tasks, records a check repair Task (#5112), or is a
+    non-ROOT member of a lineage."""
     if type(record) is not dict:
         return False
     claims = record.get('review_repair_claims')
     line = record.get('lineage')
     return ('continues' in record or (type(claims) is list and bool(claims)) or
+            'project_check_repair' in record or
             (type(line) is dict and type(line.get('lineage_id')) is str and
              line['lineage_id'] != record.get('task_id')))
 
@@ -2227,13 +2249,16 @@ def _merge_closure_read(store, task_id):
 
 
 def _merge_closure_claimed(owner):
-    """The repair Task IDs the Task's review_repair_claims name, in any claim state."""
+    """The repair Task IDs the Task names, in any claim state: its review repairs
+    and its check repair (#5112)."""
+    check_repair = _project_check_repair_id(owner)
+    ids = [] if check_repair is None else [check_repair]
     claims = owner.get('review_repair_claims')
     if type(claims) is not list:
-        return []
-    return [claim['repair_task_id'] for claim in claims
-            if type(claim) is dict and type(claim.get('repair_task_id')) is str and
-            re.fullmatch(r'[0-9a-f]{32}', claim['repair_task_id'])]
+        return ids
+    return ids + [claim['repair_task_id'] for claim in claims
+                  if type(claim) is dict and type(claim.get('repair_task_id')) is str and
+                  re.fullmatch(r'[0-9a-f]{32}', claim['repair_task_id'])]
 
 
 def _merge_closure_foreign(record, pr):
@@ -3755,6 +3780,65 @@ def _repair_root_task_refusal(store, task_id):
     }
 
 
+def _project_check_repair_id(record):
+    """The Task ID of the recorded check repair (#5112), or None without one.
+
+    A damaged entry raises and is never read as "no repair".
+    """
+    from .task_store import project_check_repair
+    entry = project_check_repair(record)
+    return None if entry is None else entry['repair_task_id']
+
+
+def _task_has_recorded_handoff(task):
+    # #3678 HF-1b: only a Task with review repair claims can carry a handoff.
+    # #5112: a project's check repair is a Developer run on the head too.
+    if type(task) is not dict:
+        return False
+    claims = task.get('review_repair_claims')
+    return type(claims) is list and bool(claims) or 'project_check_repair' in task
+
+
+def _task_has_earlier_lineage(task):
+    # #3678 I4: a continuation or split child/replan has earlier lineage Tasks
+    # whose Developers may have written part of the reviewed head.
+    if type(task) is not dict:
+        return False
+    if 'continues' in task:
+        return True
+    if 'lineage' not in task or task['lineage'] is None:
+        return False
+    lineage = task['lineage']
+    if type(lineage) is not dict:
+        return True
+    return lineage.get('kind') in ('child', 'replan')
+
+
+def _head_may_have_other_writers(task):
+    """True when more than the Task's own Developer record may have written the head."""
+    return _task_has_recorded_handoff(task) or _task_has_earlier_lineage(task)
+
+
+def _with_check_repair_family(families, task, store):
+    """Add the writer family of a project's check repair (#5112); None is doubt.
+
+    The repair runs on the same route, but a route can author with another
+    model by then, so its own record decides.
+    """
+    if families is None or type(task) is not dict or 'project_check_repair' not in task:
+        return families
+    from .task_store import project_check_repair
+    try:
+        repair = store.get(project_check_repair(task)['repair_task_id'])
+    except Exception:
+        return None
+    developer = repair.get('developer') if type(repair) is dict else None
+    if type(developer) is not dict or developer.get('state') != 'DEVELOPER_RESPONDED':
+        return families  # no result, so nothing of it is in the head
+    family = task_completion._reviewer_author_family(developer)
+    return None if family is None else families | {family}
+
+
 def _listed_repair_root_id(store, task_id):
     """Keep the public listing and read semantics of custom stores."""
     if not callable(getattr(store, 'task_ids', None)):
@@ -3767,6 +3851,8 @@ def _listed_repair_root_id(store, task_id):
             raise ValueError('invalid Task record')
         if record.get('task_id') == task_id:
             continue
+        if _project_check_repair_id(record) == task_id:
+            return record.get('task_id')
         claims = record.get('review_repair_claims')
         if claims is None:
             continue
@@ -11493,10 +11579,7 @@ def _carry_lineage_ids(store, task):
     ids = set()
     for record in records[1:]:
         ids.add(record.get('task_id'))
-        claims = record.get('review_repair_claims')
-        for claim in claims if type(claims) is list else ():
-            if type(claim) is dict and type(claim.get('repair_task_id')) is str:
-                ids.add(claim['repair_task_id'])
+        ids.update(_merge_closure_claimed(record))
     return frozenset(ids)
 
 
@@ -15312,9 +15395,14 @@ def _collect_ec2_repair_task_ids(record, new_ids, legacy_ids):
     New EC2 claims ('-ec2' family, comment_id None) go to ``new_ids``; legacy
     EC2 claims (base family, comment_id None) go to ``legacy_ids``. A malformed
     claims list or claim adds nothing, so its run stays on the review count.
+    A project's check repair (#5112) is a test-failure repair too, so it never
+    uses up the review repair of the pull request.
     """
     from .review_repair import ec2_claim_kind
 
+    check_repair = _project_check_repair_id(record)
+    if check_repair is not None:
+        new_ids.add(check_repair)
     claims = record.get('review_repair_claims')
     if type(claims) is not list:
         return
@@ -15446,6 +15534,12 @@ def _claimed_repair_task_ids(records):
     for record in records:
         if type(record) is not dict:
             return None
+        try:
+            check_repair = _project_check_repair_id(record)
+        except LLMToolError:
+            return None
+        if check_repair is not None:
+            claimed.add(check_repair)
         claims = record.get('review_repair_claims')
         if claims is None:
             continue
@@ -17149,6 +17243,27 @@ def _start_retry_claim_family(claim):
     return claim.get('family', f"pr-{claim.get('pr')}")
 
 
+def _start_retry_check_repair_packet(task, root, store):
+    """The bound packet of a project's check repair Task (#5112), else a refusal.
+
+    The entry of the root takes the place of the review repair claim. Its state
+    may still be CLAIMED: the Developer's start is recorded on the repair Task
+    first.
+    """
+    from .task_store import project_check_repair
+    entry, developer = project_check_repair(root), task.get('developer')
+    if (type(developer) is not dict or root.get('published_pr') is not None or
+            root.get('abandonment') is not None or
+            entry['executor_task'] != _start_retry_executor(task) or
+            entry['head_sha'] != developer.get('source_sha')):
+        raise LLMToolError('START_RETRY_REPAIR_CLAIM_INVALID')
+    packet = start_failure.decode_repair_packet(task['repair_packet'])
+    if packet is None or not start_failure.check_repair_packet_matches(
+            packet, entry, root, store):
+        raise LLMToolError('START_RETRY_REPAIR_PACKET_MISMATCH')
+    return packet
+
+
 def _start_retry_repair_packet(store, task):
     """#2188 design section 4: the bound repair packet P of Task T, or None.
 
@@ -17157,8 +17272,10 @@ def _start_retry_repair_packet(store, task):
     one claim C naming T is required; C must be the last DISPATCHED claim of
     its family on the failed developer's D6 and head, and P must be bound to
     C and R (start_failure.repair_packet_matches). Every miss refuses with a
-    START_RETRY_REPAIR_* code; nothing is written.
+    START_RETRY_REPAIR_* code; nothing is written. A project's check repair
+    (#5112) is bound by the root's own entry instead of a claim.
     """
+    from .task_store import project_check_repair
     task_id = task.get('task_id')
     developer = task.get('developer')
     try:
@@ -17174,9 +17291,15 @@ def _start_retry_repair_packet(store, task):
         except Exception:
             raise LLMToolError('START_RETRY_REPAIR_ROOT_UNKNOWN') from None
         claims = other.get('review_repair_claims', []) if type(other) is dict else None
+        try:
+            check_repair = None if claims is None else project_check_repair(other)
+        except LLMToolError:
+            claims = None
         if type(claims) is not list or any(type(item) is not dict for item in claims):
             # A claim that cannot be read could name T: fail closed.
             raise LLMToolError('START_RETRY_REPAIR_ROOT_UNKNOWN')
+        if check_repair is not None and check_repair['repair_task_id'] == task_id:
+            matches.append((other, None))
         matches.extend((other, index) for index, item in enumerate(claims)
                        if item.get('repair_task_id') == task_id)
     if 'repair_packet' not in task:
@@ -17189,6 +17312,8 @@ def _start_retry_repair_packet(store, task):
     if len(matches) != 1:
         raise LLMToolError('START_RETRY_REPAIR_ROOT_UNKNOWN')
     root, index = matches[0]
+    if index is None:
+        return _start_retry_check_repair_packet(task, root, store)
     claims = root['review_repair_claims']
     claim = claims[index]
     family = _start_retry_claim_family(claim)
@@ -17988,6 +18113,29 @@ def _repair_made_no_commit(root, head, next_head, trusted_base_sha):
         return False
 
 
+def _project_check_repair_entries(task, store, *, executor_task, common_dir, root, branch):
+    """The verified check repair (#5112) as the chain's first (start HEAD, Developer).
+
+    Empty without a recorded one. Any head other than the first result plus
+    exactly that one commit raises, and the caller refuses the chain.
+    """
+    from . import task_advance
+    entry, member = _project_check_repair_member(task, store, executor_task)
+    if entry is None:
+        return []
+    registration = task_completion.read_d6_registration(
+        executor_task, common_dir, allowed_states=task_completion._D6_EVIDENCE_STATES)
+    d6 = {'root': root, 'common_dir': common_dir, 'branch': branch}
+    if (registration.root != root or registration.branch != branch or
+            not _project_check_repair_admitted(
+                task, store, executor_task, registration.result_sha,
+                project=task_advance._project_mode(task), d6=d6)):
+        _artifact_chain_invalid()
+    developer = member.get('developer')
+    return [(entry['head_sha'],
+             developer if task_advance._repair_has_result(developer) else None)]
+
+
 def _completion_repair_artifact_segments(task, store, *, executor_task, common_dir,
                                          root, branch, source_sha, trusted_base_sha=None):
     """Bind the original and repair proposals to consecutive D6 heads.
@@ -18005,14 +18153,17 @@ def _completion_repair_artifact_segments(task, store, *, executor_task, common_d
     claims = task.get('review_repair_claims')
     record_only = _binds_no_artifact(task)
     members = _continuation_repair_members(task, store, executor_task)
-    if claims is None and not members:
+    if claims is None and not members and 'project_check_repair' not in task:
         return None
     invalid = _artifact_chain_invalid
 
     try:
         if claims is None:
             claims = []
-        if type(claims) is not list or (not claims and not members):
+        check_repair = _project_check_repair_entries(
+            task, store, executor_task=executor_task, root=root, branch=branch,
+            common_dir=common_dir)
+        if type(claims) is not list or (not claims and not members and not check_repair):
             invalid()
         # Review and EC2 repairs number their attempts per family, so each
         # family must hold attempts 1..n in stored order; the chain itself is
@@ -18066,7 +18217,8 @@ def _completion_repair_artifact_segments(task, store, *, executor_task, common_d
         # repair that moved the head without a recorded result, and an UNKNOWN
         # claim whose repair Task did respond, stay invalid (fail closed).
         # Each entry is (start HEAD, responded Developer or None).
-        claim_entries = []
+        # #5112: the check repair of a project's Task comes before every claim.
+        claim_entries = list(check_repair)
         for claim in candidates:
             head = claim.get('head_sha')
             repair_id = claim.get('repair_task_id')
@@ -18164,6 +18316,67 @@ def _project_repair_enabled(task):
     return bool(task.get('project_id'))
 
 
+def _project_repair_member_bound(task, member, failed, executor_task):
+    """True when a repair Task's Developer, once there is one, is bound to this Task's
+    worktree, start at ``failed`` and write list."""
+    developer = member.get('developer')
+    return developer is None or not (
+        developer.get('source_sha') != failed or
+        developer.get('executor_task_id', executor_task) != executor_task or
+        (member.get('completion') or {}).get('executor_task_id') != executor_task or
+        member['completion']['evidence']['common_dir'] !=
+        task['completion']['evidence']['common_dir'] or
+        developer.get('write_paths') != task['developer']['write_paths'])
+
+
+def _project_check_repair_member(task, store, executor_task):
+    """(entry, repair Task) of the recorded check repair (#5112), or (None, None).
+
+    A damaged entry, another Task or worktree, a repair handed to another route
+    and an unreadable repair Task raise.
+    """
+    from .task_store import project_check_repair
+    entry = project_check_repair(task)
+    if entry is None:
+        return None, None
+    member = store.get(entry['repair_task_id'])
+    if (entry['executor_task'] != executor_task or
+            member.get('task_id') != entry['repair_task_id'] or
+            member.get('project_id') != task.get('project_id') or
+            member.get('continues') or member.get('review_repair_claims') or
+            'project_check_repair' in member or
+            (member.get('developer') or {}).get('direct_handoffs') or
+            not _project_repair_member_bound(task, member, entry['head_sha'], executor_task)):
+        _artifact_chain_invalid()
+    return entry, member
+
+
+def _project_check_repair_admitted(task, store, executor_task, head, *, project, d6):
+    """True when ``head`` is the first result plus the one recorded check repair commit.
+
+    The one rule of every step after the publish. A Task without a check repair
+    passes: its head is judged as before. A review repair of the pull request
+    starts from the published head, so its own failed head is judged here and its
+    own commit where that repair is judged. Reads only; any doubt is False.
+    """
+    from . import task_advance
+    try:
+        entry, member = _project_check_repair_member(task, store, executor_task)
+        if entry is None:
+            return True
+        claims = task.get('review_repair_claims')
+        if claims:
+            head = claims[0]['head_sha']
+        developer = member.get('developer')
+        if not task_advance._repair_has_result(developer):
+            # Without a usable repair only the first result itself is left.
+            return head == entry['head_sha']
+        return _project_repair_diff_matches(
+            project, d6, entry['head_sha'], head, developer, at_head=False)
+    except Exception:
+        return False
+
+
 def _project_repair_member(task, store, executor_task):
     """Bind the only supported repair to the root, failed PR and Developer D6."""
     from . import lineage_counts, task_advance
@@ -18211,19 +18424,18 @@ def _project_repair_member(task, store, executor_task):
             member.get('project_id') != task.get('project_id') or
             member.get('continues') or member.get('review_repair_claims')):
         _artifact_chain_invalid()
-    developer = member.get('developer')
-    if developer is not None and (
-            developer.get('source_sha') != failed or
-            developer.get('executor_task_id', executor_task) != executor_task or
-            (member.get('completion') or {}).get('executor_task_id') != executor_task or
-            member['completion']['evidence']['common_dir'] != task['completion']['evidence']['common_dir'] or
-            developer.get('write_paths') != task['developer']['write_paths']):
+    if not _project_repair_member_bound(task, member, failed, executor_task):
         _artifact_chain_invalid()
     return member
 
 
-def _project_repair_diff_matches(project, d6, failed, head, developer):
-    """Check the actual commit over the published head against the captured diff."""
+def _project_repair_diff_matches(project, d6, failed, head, developer, *, at_head=True):
+    """Check the actual commit over the failed head against the captured diff.
+
+    The commit must be the worktree's HEAD. With at_head=False it may lie below
+    HEAD (a review repair can stand on a check repair), and its paths are held
+    against the write list here too.
+    """
     from . import project_git_runner, task_advance
     artifact = developer.get('artifact')
     if (not task_advance._repair_has_result(developer) or
@@ -18233,10 +18445,19 @@ def _project_repair_diff_matches(project, d6, failed, head, developer):
             not re.fullmatch(r'[0-9a-f]{40}', head)):
         return False
     runner = task_advance._project_git_runner(project, d6)
-    commits = task_advance._publish_added_commits(
-        runner, d6['root'], [failed], check_grafts=False)
-    if commits != [(head, [failed])]:
-        return False
+    if at_head:
+        commits = task_advance._publish_added_commits(
+            runner, d6['root'], [failed], check_grafts=False)
+        if commits != [(head, [failed])]:
+            return False
+    else:
+        listed = project_git_runner.run_project_git(
+            d6['root'], d6['common_dir'], ['rev-list', '--parents', head, '--not', failed],
+            allowed_origins=project.allowed_origins).stdout
+        if (listed != f'{head} {failed}\n'.encode('ascii') or
+                not task_advance._publish_commit_paths(runner, d6['root'], head, [failed])
+                <= set(developer['write_paths'])):
+            return False
     raw = project_git_runner.run_project_git(
         d6['root'], d6['common_dir'],
         ['diff', '--binary', '--no-ext-diff', '--no-textconv', '--no-renames', failed, head],
@@ -18324,6 +18545,18 @@ def result_head_admitted(task, store, evidence, *, executor_task, root, recorded
     merges of authenticated main, or as the end of a Task-bound repair chain. A
     bare new Developer commit is neither. Anything unreadable is not admitted.
     """
+    if type(task) is dict and 'project_check_repair' in task:
+        # #5112: first, since a recorded result can already name the repaired head.
+        from . import task_advance
+        try:
+            project = task_advance._project_mode(task)
+            d6 = task_advance._d6_snapshot(task, executor_task, project=project)
+        except Exception:
+            return False
+        if (project is None or d6.get('root') != root or
+                not _project_check_repair_admitted(
+                    task, store, executor_task, head, project=project, d6=d6)):
+            return False
     if recorded_head is None or recorded_head == head:
         return True
     try:
