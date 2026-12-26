@@ -1,5 +1,7 @@
 # A13.7 readiness on main: the three real runs (#2793)
 
+`llmtool` `0.1.0` is released on npm as `@davidcatcat/llmtool` — see [State after the release of 0.1.0, 2026-12-26](#state-after-the-release-of-010-2026-12-26).
+
 Readiness note for row A13.7 of the [Roadmap](../../tools/llmtool/ROADMAP.md),
 on main `bbe337ac`. It answers the three questions of the Task in the form of
 [A13.3 on main](a13-3-gap-on-main-2793.md). File names without a folder are in
@@ -758,6 +760,15 @@ Run R3 is **done** on 2026-12-24, recorded in [issue 2793, comment 8039142769](h
 Shown: one real Issue went to a merge by llmtool with Claude as Developer and Codex as formal Reviewer, and one declared remote check passed on an SSH host at exactly the merged head; then a backup and the update, an incomplete package with its refusals, going back with a restore, and the uninstall with npm were done, and the settings, consents, check records and one unfinished Task were unchanged at each of the four later points.
 
 Limits: four starts of the run script and not one uninterrupted run, not a clean account, one Mac on Intel, one remote host, one small check, and the incomplete package was made by renaming one file and not by an npm run that was really interrupted (so an npm run that is really interrupted stays not verified).
+
+Where it differs from the text above, this section applies.
+
+## State after the release of 0.1.0, 2026-12-26
+
+1. `llmtool` `0.1.0` is released on npm as `@davidcatcat/llmtool`; the release record is at [#2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8073462031).
+2. This answers the open release points on this page (Question 10 below and R3 item 3): the public repository `davidcatcat/llmtool`, the package name `@davidcatcat/llmtool`, the `MIT` licence, and the Owner's release approval at [#2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8070745567).
+3. Publishing from a GitHub workflow and npm access for an AI are not set up and each needs its own word of the Owner.
+4. The independent security review of the release is still open; see [a13-exit-evidence.md](a13-exit-evidence.md).
 
 Where it differs from the text above, this section applies.
 

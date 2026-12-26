@@ -1,5 +1,7 @@
 # A13.6 on main: what is built for release and lifecycle, and what is missing (#2793)
 
+`llmtool` `0.1.0` is released on npm as `@davidcatcat/llmtool` — see [State after the release of 0.1.0, 2026-12-26](#state-after-the-release-of-010-2026-12-26).
+
 Gap note for row A13.6 of the [Roadmap](../../tools/llmtool/ROADMAP.md),
 read at `b383d292605da3259dcd6910947ad49a5e975078`. The Task named main
 `bbe337ac` for its starting facts; the difference between the two was not
@@ -183,6 +185,15 @@ Where it differs from the text above and from the questions below, this section 
 3. The order from here: one pull request sets the package name, the version, the `repository` entry, the `license` entry, the licence text, and the README together; the source is exported from the head of that pull request and the Owner approves its digest; that pull request is merged only after this approval, because this repository is public and a licence text in it counts at once; after the merge, the export is made again and must give the same digest. The entry `"private": true` stays in `tools/llmtool/npm/package.json` until the Owner's release GO.
 4. Each of these four steps needs its own Owner word: the publication of the source, the workflow file, the npm access, and the release GO.
 5. What the npm pages state, read on 2026-12-24: publishing from a GitHub workflow without a stored npm credential (trusted publishing) needs npm `11.5.1` or later, Node.js `22.14.0` or later, and a GitHub-hosted runner, and the `repository` entry in `package.json` must match the public repository (`davidcatcat/llmtool`) exactly ([trusted-publishers](https://docs.npmjs.com/trusted-publishers/)); the `npm trust` command page states that the package must already exist on npm ([npm-trust](https://docs.npmjs.com/cli/v11/commands/npm-trust)); a new setting of this kind expires when no publish succeeds with it within 2 days; and a package under an account name is private unless it is published with public access. Two things are not settled by these pages: whether the very first version can be published this way at all, and whether a finished package file can be published this way with a record of its origin. So the first publish may need the Owner's own npm sign-in, and this is checked again before the Owner is asked for npm access. Nothing has been published.
+
+Where it differs from the text above and from the questions below, this section applies.
+
+## State after the release of 0.1.0, 2026-12-26
+
+1. `llmtool` `0.1.0` is released on npm as `@davidcatcat/llmtool`; the release record is at [#2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8073462031).
+2. This answers the open release points on this page (Questions 1 and 2 below): the public repository `davidcatcat/llmtool`, the package name `@davidcatcat/llmtool` (with `0.1.0`, `"license": "MIT"`, `"publishConfig": {"access": "public"}`, and no `"private"` entry in `tools/llmtool/npm/package.json`), the `MIT` licence, and the Owner's release approval at [#2793 comment](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8070745567).
+3. Publishing from a GitHub workflow and npm access for an AI are not set up and each needs its own word of the Owner.
+4. The independent security review of the release is still open; see [a13-exit-evidence.md](a13-exit-evidence.md).
 
 Where it differs from the text above and from the questions below, this section applies.
 
