@@ -10,7 +10,8 @@ import unittest
 from unittest import mock
 
 from llmtool import local_check_runner, project_check_store as decisions
-from llmtool import project_checks, task_advance
+from llmtool import project_checks, review_repair, task_advance
+from llmtool.errors import LLMToolError
 import test_project_publish_advance_2793 as base
 import test_task_advance
 
@@ -113,16 +114,19 @@ class PublishChecksTests(base._Base):
         self.assertEqual(self.events, [('pr', 'GET')])
         self.assert_nothing_unprotected()
 
-    def assert_stop(self, mode, code):
+    def assert_stop(self, mode, *codes):
         self.mode = mode
         first = self.advance(self.task())
-        self.assertEqual(first['codes'], [code])
+        self.assertEqual(first['codes'], list(codes))
         self.assertEqual(first['check'], 'unit')
-        self.assertEqual(self.resume()['codes'], [code])
+        self.assertEqual(self.resume()['codes'], list(codes))
         self.assertEqual([event[0] for event in self.events], ['record', 'unit'])
 
     def test_failure(self):
-        self.assert_stop('fail', 'PROJECT_CHECK_FAILED')
+        # The repair after a failure (#5112) has its own module; its start is refused here.
+        with mock.patch.object(review_repair, 'repair_project_check',
+                               side_effect=LLMToolError('REPAIR_STAND_IN')):
+            self.assert_stop('fail', 'PROJECT_CHECK_FAILED', 'REPAIR_STAND_IN')
 
     def test_timeout(self):
         self.assert_stop('timeout', 'PROJECT_CHECK_NOT_FINISHED')

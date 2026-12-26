@@ -6048,6 +6048,10 @@ PROJECT_ACCOUNT_MISMATCH_MESSAGE = (
 PROJECT_DECLARED_CHECKS_REFUSED = 'PROJECT_DECLARED_CHECKS_REFUSED'
 PROJECT_STEP_UNSUPPORTED = 'PROJECT_STEP_UNSUPPORTED'
 PROJECT_REPAIR_CHAIN_UNSUPPORTED = 'PROJECT_REPAIR_CHAIN_UNSUPPORTED'
+PROJECT_CHECK_FAILED = 'PROJECT_CHECK_FAILED'
+# The step that hands the first failed declared local check of a project's Task
+# back to its Developer once, before anything is pushed (#5112).
+REPAIR_PROJECT_CHECK = 'REPAIR_PROJECT_CHECK'
 PROJECT_GUIDANCE_UNSUPPORTED = 'PROJECT_GUIDANCE_UNSUPPORTED'
 PROJECT_GITHUB_CLI_UNSUPPORTED = 'PROJECT_GITHUB_CLI_UNSUPPORTED'
 # The merge gate's refusal for a project that declares no checks.
@@ -6159,7 +6163,7 @@ def _require_project_checks(project, task_id, head, d6):
         if name is not None:
             details['check'] = name
         details.update(output)
-        code = {project_check_store.DECISION_FAILED: 'PROJECT_CHECK_FAILED',
+        code = {project_check_store.DECISION_FAILED: PROJECT_CHECK_FAILED,
                 project_check_store.DECISION_NOT_FINISHED: 'PROJECT_CHECK_NOT_FINISHED'}
         raise _PublishRefusal(code.get(decision, PROJECT_DECLARED_CHECKS_REFUSED),
                               details=details)
@@ -6663,6 +6667,247 @@ def _project_repair_step(project, record, store, guard, plan, record_result_call
     return dict(result, task_id=task_id, step='PUBLISH', next='ADVANCE', codes=[], acked=[])
 
 
+def _check_repair_refusal(record, message):
+    """PROJECT_REPAIR_CHAIN_UNSUPPORTED for a check repair (#5112), with fixed words."""
+    return dict(_advance_refused(record['task_id'], PROJECT_REPAIR_CHAIN_UNSUPPORTED),
+                message=message)
+
+
+def _check_repair_waiting(record, repair_task_id):
+    message = ('A declared check of the project failed. Its one automatic repair is running, '
+               'and this Task waits for it. Nothing is pushed until the checks pass.')
+    return dict(task_id=record['task_id'], step='WAITING_REPAIR', next='ADVANCE', codes=[],
+                acked=[], message=message,
+                result={'repair_task_id': repair_task_id, 'message': message})
+
+
+def _check_repair_stopped(record, entry, member, executor):
+    """The stop for a check repair whose Developer never started, with its restart command."""
+    developer = member['developer']
+    first = ''
+    if start_failure.is_auth_refusal_record(member):
+        first = 'The sign-in of its AI program was refused, so sign in there again first. '
+    elif (developer.get('error_code') ==
+            start_failure.QUOTA_STOP_CODES.get(developer.get('provider_profile'), '')):
+        first = 'The quota of its AI program is used up, so wait for the quota first. '
+    command = (f'llmtool task retry-start {member["task_id"]} --executor-task {executor}')
+    return dict(
+        _advance_refused(record['task_id'], PROJECT_CHECK_FAILED),
+        codes=[PROJECT_CHECK_FAILED, 'DEVELOPER_START_FAILED'], next=command,
+        result={'repair_task_id': member['task_id'], 'next_command': command},
+        check=entry['check'], head=entry['head_sha'],
+        message=('A declared check of the project failed, and its one automatic repair was '
+                 f'stopped before it did any work. Nothing was pushed. {first}Start the same '
+                 f'repair again with: {command}. After that llmtool task advance goes on.'))
+
+
+def _project_check_repair_step(project, record, store, guard, plan, d6, executor,
+                               git_runner, record_result_call):
+    """What the recorded check repair (#5112) of a Task without a pull request asks for.
+
+    None lets the ordinary publish go on at the first result: the repair was never
+    started, or it ended without a usable change and left the worktree clean.
+    A usable result is committed over the failed head and published from here.
+    """
+    try:
+        entry, member = task_submission_cli._project_check_repair_member(
+            record, store, executor)
+    except Exception:
+        return _check_repair_refusal(record, (
+            'The record of the automatic repair of this Task, or its repair Task, cannot be '
+            'read or does not belong to this worktree. Nothing was pushed.'))
+    failed, developer = entry['head_sha'], member.get('developer')
+    clean = (not d6['dirty'] and d6['result_head'] == failed and
+             d6['recorded_result_head'] == failed)
+    if not _repair_has_result(developer):
+        reading = None
+        if developer is not None:
+            try:
+                reading = derive_advance_repair_state(member, d6=d6)
+            except Exception:
+                reading = 'UNKNOWN'
+            if reading in ('PENDING', 'RUNNING'):
+                return _check_repair_waiting(record, member['task_id'])
+        if not clean:
+            return _check_repair_refusal(record, (
+                'The automatic repair of the failed check gave no result, but the worktree is '
+                'not as the first result left it. Nothing was committed or pushed. Look at '
+                f'the worktree of this Task and at: llmtool task brief {member["task_id"]}'))
+        if reading == 'START_FAILED':
+            return _check_repair_stopped(record, entry, member, executor)
+        if reading in ('UNKNOWN', 'RECOVERABLE_DIRECT') and unknown_repair_reason(
+                member, entry, d6, None) is not None:
+            return _check_repair_refusal(record, (
+                'It is not known how the automatic repair of the failed check ended, so '
+                'nothing was pushed. Look at it with: llmtool task brief '
+                f'{member["task_id"]}'))
+        return None
+    if clean:
+        return _check_repair_refusal(record, (
+            'The automatic repair of the failed check gave a result, but its change is not in '
+            'the worktree. Nothing was committed or pushed.'))
+    if plan:
+        return (_planned_project_check(project, record, store, d6, executor) or
+                _plan_action(record, 'PUBLISH', []))
+    try:
+        result = _publish_task(
+            record, d6, executor, project=project, check_repair=(failed, developer),
+            git_runner=git_runner,
+            gh_runner=_guarded_runner(guard, _project_publish_gh, gh=True),
+            record_result_call=record_result_call)
+    except _PublishRefusal as exc:
+        refused = _publish_refusal_result(store, record['task_id'], exc)
+        if exc.code == PROJECT_CHECK_FAILED:
+            refused['message'] = _CHECK_REPAIR_USED
+        elif exc.code == PROJECT_REPAIR_CHAIN_UNSUPPORTED:
+            refused['message'] = (
+                'The worktree does not hold the first result plus exactly the one recorded '
+                'repair, so nothing was pushed.')
+        return refused
+    except _ExternalActionRefused:
+        raise
+    except Exception:
+        return _advance_refused(record['task_id'], 'PUBLISH_FAILED')
+    try:
+        store.record_published_pr(record['task_id'], result['pr'], result['head'])
+    except Exception:
+        return dict(_advance_refused(record['task_id'], 'PUBLISH_PR_RECORD_FAILED'), **result)
+    return dict(result, task_id=record['task_id'], step='PUBLISH', next='ADVANCE', codes=[],
+                acked=[])
+
+
+_CHECK_REPAIR_USED = (
+    'A declared check of the project failed again. The one automatic repair of this Task is '
+    'used. Nothing was pushed.')
+_CHECK_REPAIR_ENDED = (
+    'A declared check of the project failed, and the one automatic repair of this Task ended '
+    'without a usable change. That repair is used. Nothing was pushed, and the first commit '
+    'is as it was.')
+_CHECK_REPAIR_STARTED = (
+    'A declared check of the project failed. Its result went back once to the same Developer '
+    'for an automatic repair. The checks run again on the repaired commit before anything is '
+    'pushed.')
+
+
+def _project_check_failed(project, store, guard, task_id, executor, refusal):
+    """Answer the failed local check of a publish at the first result (#5112).
+
+    The first such failure starts the one repair. A used repair, and a refusal
+    before its start, stop with PROJECT_CHECK_FAILED.
+    """
+    refused = _publish_refusal_result(store, task_id, refusal)
+    head = refused.get('head')
+    try:
+        record = store.get(task_id)
+        entry, member = task_submission_cli._project_check_repair_member(
+            record, store, executor)
+    except Exception:
+        return dict(refused, codes=[*refused['codes'], PROJECT_REPAIR_CHAIN_UNSUPPORTED],
+                    message=('The record of the automatic repair of this Task cannot be read, '
+                             'so no repair was started. Nothing was pushed.'))
+    if entry is not None:
+        if entry['head_sha'] != head:
+            return dict(refused, message=_CHECK_REPAIR_USED)
+        if member.get('developer') is not None or member.get('abandonment') is not None:
+            return dict(refused, message=_CHECK_REPAIR_ENDED)
+    guard()
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            started = review_repair.repair_project_check(
+                store=store, project=project, task_id=task_id, executor_task=executor,
+                head=head)
+    except Exception as exc:
+        code = _refusal(exc, 'review_repair_code')
+        if code == review_repair.PROJECT_CHECK_REPAIR_NOT_DUE:
+            return refused
+        if code == review_repair.PROJECT_CHECK_REPAIR_BUSY:
+            # Another call holds or has just made the start.
+            try:
+                repair_id = task_submission_cli._project_check_repair_id(store.get(task_id))
+            except Exception:
+                repair_id = None
+            return _check_repair_waiting(record, repair_id)
+        resume = getattr(exc, 'route_pause_resume_step', None)
+        return dict(refused, codes=[*refused['codes'], code], message=(
+            f'A declared check of the project failed. Its automatic repair did not start '
+            f'({code}), so it is not used and nothing was pushed. '
+            + (f'{resume} ' if type(resume) is str and resume else '') +
+            f'Run llmtool task advance {task_id} again when it can start.'))
+    return dict(task_id=task_id, step=REPAIR_PROJECT_CHECK, next='ADVANCE', codes=[], acked=[],
+                message=_CHECK_REPAIR_STARTED,
+                result=dict(started, message=_CHECK_REPAIR_STARTED))
+
+
+def _planned_project_check(project, record, store, d6, executor):
+    """What a plan shows for a stored failed local check at the committed head, or None.
+
+    Reads the stored decision only: no check runs and nothing is written.
+    """
+    if d6['dirty'] or d6['recorded_result_head'] != d6['result_head']:
+        return None
+    task_id, head = record['task_id'], d6['result_head']
+    name = review_repair.failed_project_check(project, task_id, head)
+    if name is None:
+        return None
+    stop = {'step': 'REFUSED', 'codes': [PROJECT_CHECK_FAILED], 'check': name, 'head': head}
+    try:
+        entry, member = task_submission_cli._project_check_repair_member(
+            record, store, executor)
+    except Exception:
+        return dict(stop, codes=[PROJECT_CHECK_FAILED, PROJECT_REPAIR_CHAIN_UNSUPPORTED])
+    if entry is not None and entry['head_sha'] != head:
+        return dict(stop, message=_CHECK_REPAIR_USED)
+    if entry is not None and (member.get('developer') is not None or
+                              member.get('abandonment') is not None):
+        return dict(stop, message=_CHECK_REPAIR_ENDED)
+    refusal = external_action_refusal(record)
+    if refusal is not None:
+        return {'step': 'REFUSED', 'codes': [refusal]}
+    return {'step': REPAIR_PROJECT_CHECK, 'codes': [], 'check': name, 'head': head, 'message': (
+        'A declared check of the project failed. The next advance gives it back once to the '
+        'same Developer for an automatic repair.')}
+
+
+def _project_check_repair_refusal(project, record, store):
+    """The code refusing a published head that is not the first result plus the one
+    recorded check repair (#5112), or None."""
+    if 'project_check_repair' not in record:
+        return None
+    executor = (record.get('completion') or {}).get('executor_task_id')
+    if type(executor) is not str:
+        return 'D6_BINDING_UNAVAILABLE'
+    d6 = _d6_snapshot(record, executor, project=project)
+    if d6.get('state') == 'D6_BINDING_UNAVAILABLE':
+        return d6['code']
+    return (None if task_submission_cli._project_check_repair_admitted(
+        record, store, executor, record['published_pr']['head_sha'], project=project, d6=d6)
+        else PROJECT_REPAIR_CHAIN_UNSUPPORTED)
+
+
+def _close_project_check_repair(result, store, record, plan):
+    """Close the check repair Task (#5112) of a Task whose pull request is merged.
+
+    The merge closure of llmtool's own Tasks (#3308) does it: idempotent, and a
+    failure is only named in the answer. Also for a Task that replaced
+    (continues) one with a check repair. Nothing happens without a check repair.
+    """
+    if plan or result.get('step') not in ('PROJECT_MERGED', PROJECT_MERGE_FOUND,
+                                          'PROJECT_MERGE_DONE'):
+        return result
+    if 'project_check_repair' not in record:
+        if 'continues' not in record:
+            return result
+        try:
+            related, doubt = task_submission_cli._merge_closure_related(
+                store, record, record['published_pr']['pr'])
+        except Exception:
+            related, doubt = (), True  # the closure itself names the failure
+        if not doubt and not any('project_check_repair' in item for item in related):
+            return result
+    return _merge_closure_after_merge(result, store, record['task_id'], record,
+                                      merged_pr=record['published_pr']['pr'])
+
+
 def _project_merge_operation(project, task_id, branch, answer, outcome):
     """The operation log entry that keeps the merge commit of a finished project PR."""
     return dict(task_id=task_id, repository=project.slug, branch=branch,
@@ -6801,6 +7046,9 @@ def _advance_project_merge(project, record, store, guard, plan, dispatch, repair
         return _record_found_project_merge(project, record, store, guard, plan, pull)
     if prior is not None and prior['state'] != 'UNKNOWN':
         return _advance_refused(task_id, 'MERGE_ALREADY_CLAIMED')
+    code = _project_check_repair_refusal(project, record, store)
+    if code is not None:
+        return _advance_refused(task_id, code)
     if project.declared_checks is None:
         return _advance_refused(task_id, PROJECT_DECLARED_CHECKS_REFUSED)
     if not plan and any(check.mode == 'remote' for check in project.declared_checks.checks):
@@ -7332,7 +7580,8 @@ def _adopt_remote_main_merge(git_runner, root, d6, changed, local_head, remote_h
 
 
 def _publish_task(record, d6, executor_task, *, git_runner=None,
-                  gh_runner=None, record_result_call=None, project=None, repair_developer=None):
+                  gh_runner=None, record_result_call=None, project=None, repair_developer=None,
+                  check_repair=None):
     """Commit scoped D6 changes, record the result, push and open or reuse a PR.
 
     #2793 piece 3b: with ``project`` (a ProjectMode) ``git_runner`` is the
@@ -7347,6 +7596,11 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
     before any Git command here (so before any add or commit and before the
     result is recorded) unless the registered ``worktree_write`` permission
     is exactly true.
+
+    #5112: ``check_repair`` is the (failed head, repair Developer) of a project's
+    check repair. HEAD must then be the failed head plus exactly that repair's
+    captured change, committed here or by an interrupted earlier call; the
+    declared checks run on the new head and both commits are published.
     """
     push_denial = None
     if project is not None:
@@ -7453,6 +7707,10 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
             raise _PublishRefusal(PROJECT_REPAIR_CHAIN_UNSUPPORTED)
         _project_publish_pr(gh_runner, project, branch, remote_head, None, None,
                             bound_pr=bound_pr)
+    if check_repair is not None and (
+            project is None or bool(changed) != (local_head == check_repair[0]) or
+            d6['recorded_result_head'] not in (check_repair[0], local_head)):
+        raise _PublishRefusal(PROJECT_REPAIR_CHAIN_UNSUPPORTED)
     recorded_main = None if bound_pr is not None else _publish_recorded_main_pin(record)
 
     # A direct-route result records its authenticated pin before this publish.
@@ -7574,6 +7832,9 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
     # A head committed by an earlier interrupted publish is recorded here too.
     if bound_pr is not None and not task_submission_cli._project_repair_diff_matches(
             project, d6, failed, local_head, repair_developer):
+        raise _PublishRefusal(PROJECT_REPAIR_CHAIN_UNSUPPORTED)
+    if check_repair is not None and not task_submission_cli._project_repair_diff_matches(
+            project, d6, check_repair[0], local_head, check_repair[1]):
         raise _PublishRefusal(PROJECT_REPAIR_CHAIN_UNSUPPORTED)
     if changed or d6.get('recorded_result_head') != local_head:
         try:
@@ -13307,6 +13568,11 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
                 formal_review_setting.SECURITY_REVIEW_REQUIRED in planned['codes']) and
                 type(result.get('message')) is str):
             planned['message'] = result['message']
+        if (PROJECT_CHECK_FAILED in planned['codes'] or
+                planned['step'] in (REPAIR_PROJECT_CHECK, 'WAITING_REPAIR')):
+            # #5112: the failed check and its repair, in the words of the real advance.
+            planned.update({key: result[key] for key in ('check', 'head', 'message')
+                            if type(result.get(key)) is str})
         if ('MERGE_PR_CONFLICT' in planned['codes'] and
                 type(result.get('conflict')) is dict):
             planned['conflict'] = result['conflict']
@@ -13467,8 +13733,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
             if (attempt.get('state') == 'MERGED' and attempt.get('pr') == published.get('pr')
                     and attempt.get('head_sha') == published.get('head_sha')):
                 ack_context['project_merge'] = True
-                return dict(task_id=task_id, step='PROJECT_MERGE_DONE', result=None,
-                            next='PROJECT_MERGE_DONE', codes=['PROJECT_MERGE_DONE'], acked=[])
+                return _close_project_check_repair(
+                    dict(task_id=task_id, step='PROJECT_MERGE_DONE', result=None,
+                         next='PROJECT_MERGE_DONE', codes=['PROJECT_MERGE_DONE'], acked=[]),
+                    store, record, plan)
     # #4116: refuse before any step when another live Task continues this one.
     # The check runs under the caller's advance lease (plan mode reads only).
     # #4116 follow-up: a check that cannot read a record is not made; it refuses with
@@ -13522,8 +13790,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
     if project is not None:
         if record.get('published_pr') is not None:
             ack_context['project_merge'] = True
-            return _advance_project_merge(project, record, store, guard, plan, dispatch_review_call,
-                                          repair_review_call, record_result_call)
+            return _close_project_check_repair(
+                _advance_project_merge(project, record, store, guard, plan, dispatch_review_call,
+                                       repair_review_call, record_result_call),
+                store, record, plan)
         if _pr_number(record, None) is not None:
             return _advance_refused(task_id, PROJECT_STEP_UNSUPPORTED)
     # #2793 A13.0 slice 6: resolve the CI profile once per step. None (invalid)
@@ -13581,6 +13851,12 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         installed_git_runner = publish_git_runner
         publish_gh_runner = merge_gh_runner = label_gh_runner = _project_gh_refused
         chain_kwargs = dict(chain_kwargs, project=project)
+        if 'project_check_repair' in record:
+            repaired = _project_check_repair_step(
+                project, record, store, guard, plan, d6, executor_task, publish_git_runner,
+                record_result_call)
+            if repaired is not None:
+                return repaired
     else:
         d6 = _d6_snapshot(record, executor_task) if type(executor_task) is str else None
     if type(d6) is dict and d6.get('code') == PROJECT_MODE_MISMATCH:
@@ -14178,6 +14454,10 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
         except test_place_selection.SettingsFilesRetired as exc:
             ack_context['failed'] = True
             return _advance_refused(task_id, exc.code)
+    if plan and project is not None:
+        planned_check = _planned_project_check(project, record, store, d6, executor_task)
+        if planned_check is not None:
+            return planned_check
     if plan and not ci_routed and step in _PLAN_ACTION_STEPS:
         # #1019: the decision is made; everything below here acts on it.
         if step == 'DISPATCH_REVIEW' and redispatch_reason is not None:
@@ -14900,6 +15180,8 @@ def _advance_step(*, task_id, store, guard, pr_number=None, integration_pr=None,
                 record_result_call=record_result_call,
                 **({} if project is None else {'project': project}))
         except _PublishRefusal as exc:
+            if project is not None and exc.code == PROJECT_CHECK_FAILED:
+                return _project_check_failed(project, store, guard, task_id, executor_task, exc)
             return _publish_refusal_result(store, task_id, exc)
         except Exception:
             return {'task_id': task_id, 'codes': ['PUBLISH_FAILED']}

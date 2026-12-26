@@ -96,8 +96,17 @@ def _review_ci(record):
     return completion, _dict(evidence.get("review_pr_ci"))
 
 
+def _check_repairing(record):
+    """The check repair of a project's Task that has no pull request yet (#5112), or None."""
+    entry = _dict(record.get("project_check_repair"))
+    return entry if entry is not None and record.get("published_pr") is None else None
+
+
 def _repairing(record):
     """A dispatched/claimed repair newer than any review claim (by head version)."""
+    check_repair = _check_repairing(record)
+    if check_repair is not None:
+        return check_repair
     repair = _latest(record.get("review_repair_claims"))
     if repair is None or repair.get("state") not in ("CLAIMED", "DISPATCHED"):
         return None
@@ -164,7 +173,8 @@ def stage(record):
     if blocked is not None:
         return "BLOCKED", blocked
     if _repairing(record) is not None:
-        return "REPAIRING", "review repair claim " + str(_repairing(record).get("state"))
+        kind = "review" if _check_repairing(record) is None else "check"
+        return "REPAIRING", kind + " repair claim " + str(_repairing(record).get("state"))
     completion, review_ci = _review_ci(record)
     if completion:
         cstate = completion.get("state")
@@ -623,7 +633,7 @@ def background_items(records):
         numbers = sorted({number for number, _label in _pr_sources(record)})
         developer = _dict(record.get("developer")) or {}
         if derived == "REPAIRING":
-            claim = _latest(record.get("review_repair_claims"))
+            claim = _repairing(record)
             started_at = claim.get("claimed_at") if claim is not None else None
         elif derived == "WAITING_REVIEW":
             claim = _formal_claim(record.get("review_dispatch_claim"))
@@ -893,6 +903,7 @@ def detail_extra(record):
     lines = []
     for label, key in (("Review dispatch claims", "review_dispatch_claim"),
                        ("Review repair claims", "review_repair_claims"),
+                       ("Check repair", "project_check_repair"),
                        ("Remote test outcomes", "remote_test_outcomes")):
         if key in record:
             lines.append(label + ": " + json.dumps(record[key], ensure_ascii=False,
