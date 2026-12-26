@@ -1,6 +1,8 @@
 # A13.4 Setup and Packaging Status
 
-**Status record only.** This page is a status record of the A13.4 Roadmap row against the authorized read set and decides nothing. It changes no policy, design, or Roadmap entry (`tools/llmtool/ROADMAP.md` is unchanged).
+**Historical record (2026-12-23 and before).** This page is a status record of 2026-12-23 and before against the authorized read set; its older rows below stay as they were recorded then. **A13.4 is closed for `llmtool` `0.1.0` since 2026-12-26**, recorded in the [closure check of A13.1 to A13.5](./a13-exit-evidence.md#closure-check-of-a131-to-a135-for-llmtool-010).
+
+**Status record only.** This page decides nothing and changes no policy, design, or Roadmap entry.
 
 Sources read for this edit:
 - `docs/design/a13-4-github-identity.md`

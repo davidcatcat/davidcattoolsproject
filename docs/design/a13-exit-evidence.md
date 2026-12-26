@@ -6,7 +6,9 @@ requirements, no implementation; not a design note and not a rollout
 runbook.
 
 The page also holds the [closure check of A13.6 and A13.7 for llmtool
-0.1.0](#closure-check-of-a136-and-a137-for-llmtool-010) at its end.
+0.1.0](#closure-check-of-a136-and-a137-for-llmtool-010) and the
+[closure check of A13.1 to A13.5 for llmtool
+0.1.0](#closure-check-of-a131-to-a135-for-llmtool-010) at its end.
 
 - Pinned main: `4ffd749a95b313591c383b13e1148d80c9704cca`.
 - Authority: issue #2793, comment 7210501920; Roadmap A13.0 exit.
@@ -458,8 +460,10 @@ Closing check of A13.6 and A13.7 for llmtool 0.1.0, recorded in
 [issue 2793, comment 8074714734](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8074714734),
 with the closure ruling for A13.7 recorded at
 [issue 2793, comment 8086289527](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8086289527).
-A13.0 to A13.5 were not judged in that check, and nothing in the older
-sections of this page is changed by it.
+A13.0 was closed on 2026-12-19 above; A13.1 to A13.5 were checked on
+2026-12-26 in the
+[closure check of A13.1 to A13.5](#closure-check-of-a131-to-a135-for-llmtool-010)
+below, and nothing in the older sections of this page is changed by it.
 
 A13.6 has no open condition. A13.7 is closed for `llmtool` `0.1.0` by the
 closure ruling, with the limits recorded below.
@@ -503,3 +507,87 @@ were handled as follows:
 Limits: the fix and the warning are on `main` and are not in the published
 `0.1.0`; they reach users with `0.1.1`, which needs its own approval of the
 Owner, and the independent security review was not repeated after the fix.
+
+## Closure check of A13.1 to A13.5 for llmtool 0.1.0
+
+Row-by-row closure check of A13.1 to A13.5 for `llmtool` `0.1.0` on
+2026-12-26, recorded in
+[issue 2793, comment 8086352589](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8086352589).
+A13.1 to A13.4 are **closed** for `llmtool` `0.1.0`. **A13.5** is the one
+**open** phase, with one missing run (a real Issue taken to a merge with one
+AI only, in single-AI mode and with formal review required). A13 as a whole
+remains **in progress**.
+
+### A13.1 — Project registration, trust and authorization
+
+Closed for `llmtool` `0.1.0`.
+
+| Exit condition | State | Record |
+| --- | --- | --- |
+| Register and validate one authorized external repository with the merged commands | met | Run R1 ([issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985)) |
+| Negative case: unregistered target refused | met | Refused with `PROJECT_NOT_REGISTERED` ([issue 2793, comment 7846412463](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-7846412463)) |
+| Negative case: cross-project access refused | met | Refused with `PROJECT_CONTEXT_MISMATCH` in run R2 ([issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649)) |
+| Negative cases: wrong origin, wrong root and wrong identity refused | met | Trial 1, 2026-12-26 ([issue 2793, comment 8086352589](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8086352589); details below) |
+
+### A13.2 — External repository development closed loop
+
+Closed for `llmtool` `0.1.0`.
+
+| Exit condition | State | Record |
+| --- | --- | --- |
+| One real Issue to an authorized merge on local checks, with no EC2 and no GitHub Actions | met | Run R1 ([issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985)), and with formal review in run R2 ([issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649)) and the chat-only run ([issue 2793, comment 8031729355](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8031729355)) |
+| Rejection of failed or missing required evidence and of a `NOT_TESTED` automatic merge | met | `PROJECT_CHECK_FAILED` and `NOT_TESTED_AUTO_MERGE_FORBIDDEN` in run R1 ([issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985)) |
+| Rejection of an unauthorized target and of cross-project evidence | met (runs); stored-evidence refusals shown by automatic tests only | Refused in the runs named under A13.1 (`PROJECT_NOT_REGISTERED` in [issue 2793, comment 7846412463](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-7846412463); `PROJECT_CONTEXT_MISMATCH` in run R2, [issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649)); the same refusals inside the stored evidence are **shown by automatic tests only** |
+| One repair where the project's review setting requires it | not asked in Owner-named test repository | Not shown in a user's project; the [Roadmap](../../tools/llmtool/ROADMAP.md) row does not ask for it in the test repository that the Owner named |
+
+### A13.3 — Multiple projects and isolation
+
+Closed for `llmtool` `0.1.0`.
+
+| Exit condition | State | Record |
+| --- | --- | --- |
+| Two distinct authorized repositories complete real work, the second while the first is open | met | Run R2 ([issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649)): two repositories had open Issues at the same time and both came to a merge |
+| Identical Issue/branch numbers do not collide | met | Run R2 ([issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649)): both used Issue number `10` without a collision; also covered by `tools/llmtool/tests/test_two_projects_one_store_2793.py` (`TwoProjectsOneStoreTests`) |
+| Cross-project evidence and credentials rejected | met | Another project's evidence refused in run R2 ([issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649)); wrong GitHub account refused in trial 1 ([issue 2793, comment 8086352589](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8086352589)) and covered by `tools/llmtool/tests/test_project_account_match_2793.py` (`ProjectAccountMatchTests.test_another_account_refuses_with_mismatch`) |
+
+### A13.4 — npm packaging and onboarding
+
+Closed for `llmtool` `0.1.0`.
+
+| Exit condition | State | Record |
+| --- | --- | --- |
+| Install from a locally packed npm artifact on a clean supported machine; setup, preview/apply, registration and doctor work with no original repo, no Owner-specific path and no hand edit of an internal file | met | Run 5 on issue 3094 (Linux ARM64, [issue 3094, comment 7869952227](https://github.com/davidcatcat/davidcattoolsproject/issues/3094#issuecomment-7869952227)) and run R1 (macOS on Intel, [issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985)) |
+| Human (with questions) and noninteractive (without questions) paths each shown once | met | Run 5 on issue 3094 ([issue 3094, comment 7869952227](https://github.com/davidcatcat/davidcattoolsproject/issues/3094#issuecomment-7869952227)) |
+| Interruption recovery | met | Trial 2, 2026-12-26 ([issue 2793, comment 8086352589](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8086352589); details below) |
+| Paused/blocked readiness where authorization or prerequisites are missing | met | Run 5 on issue 3094 ([issue 3094, comment 7869952227](https://github.com/davidcatcat/davidcattoolsproject/issues/3094#issuecomment-7869952227)) and run R1 ([issue 2793, comment 8007064985](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8007064985)) |
+| Public npm publication and package-name availability separately verified/authorized | met | Approved by the Owner ([issue 2793, comment 8070745567](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8070745567)) and verified ([issue 2793, comment 8073462031](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8073462031)) |
+
+### A13.5 — User-owned providers and execution environment
+
+**Open** for `llmtool` `0.1.0` with one missing run.
+
+| Exit condition | State | Record |
+| --- | --- | --- |
+| Loop in an external project with several AIs | met | Run R2 ([issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649)) |
+| Unavailable route fails or diverts as configured, with no hidden paid fallback and no original credential access | met | Run R3 ([issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769)): unavailable route failed with `CLAUDE_AUTH_REFUSED` and no other route took over |
+| One run with a Developer on a remote host with more than one place and a second host | out of version 1 | Owner agreed on 2026-12-24 that version 1 ships without remote development of a user's own project; that answer does not speak of remote checks ([issue 2793, comment 8021040241](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8021040241)) |
+| Loop in an external project in single-AI mode (one AI only, with formal review required, so that the same AI reviews with its label) | **open** (shown by automatic tests only) | Missing real run: run R1 used Claude alone, but with formal review switched off; review by the same AI is **shown by automatic tests only** (`tools/llmtool/tests/test_single_ai_mode_t6_dispatch.py`, `tools/llmtool/tests/test_single_ai_mode_t3_merge.py`) |
+
+### Supporting trials (2026-12-26)
+
+Recorded in [issue 2793, comment 8086352589](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8086352589):
+
+- **Trial 1 (2026-12-26):** macOS on Intel, source checkout of `main` at pull
+  request `5119` (merge `426f8d00`) and not an installed copy; read-only
+  preview of a project registration. With everything right, the plan was shown
+  with exit `0`; another origin gave `TRUST_REPOSITORY_INVALID`, a root that is
+  no Git checkout gave `PROJECT_IDENTITY_UNVERIFIED`, and another GitHub
+  account number gave `PROJECT_GITHUB_IDENTITY_MISMATCH`, each with exit `1`.
+- **Trial 2 (2026-12-26):** macOS on Intel, the release file of `0.1.0`,
+  separate empty homes. The apply step of setup was ended with `SIGKILL` when
+  one, two and three of its four settings files were there; each time the old
+  plan was refused with `SETUP_CLI_PLAN_DIGEST_MISMATCH`, a new plan and apply
+  gave exit `0`, and all four files were the same as after a setup without an
+  interruption. Limits: trial 2 included no project registration and no power
+  loss; macOS on ARM and Linux x86_64 stay not verified; an npm run that is
+  interrupted stays not verified.
