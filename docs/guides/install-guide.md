@@ -974,6 +974,18 @@ For a Node project without dependencies, a check's `command` list is `["/usr/loc
 env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=<empty-folder> TMPDIR=<empty-folder> /usr/local/bin/node --test test/example.test.js
 ```
 
+### What local and remote checks run with
+
+- **Local checks (`mode: "local"`):** a declared local check runs your project's own `command` on code that an AI has just written, on your own machine with your own user rights and network access. Its private temporary folders (`HOME` and `TMPDIR`) and small `PATH` narrow what the command sees by default; they are not a security sandbox (`selfdev_local_check.py` `run_exported_local_check` states this at the top of the module, and same-user code can still read everything your user can read).
+- **Remote checks (`mode: "remote"`):** a declared remote check is judged by the answer returned by your own SSH host (`remote_check_runner.py` `run_remote_check`). Whoever controls that host can make a check look passed, and when `merge` permission and consent are given, `llmtool` then merges automatically when nothing else stands in the way (`project_merge_decision.py` `decide_project_task_merge`).
+
+What you can do with the options `llmtool` provides:
+
+- Declare as a `"mode": "local"` check only a command you would run yourself on code you have not read yet.
+- For code that should not run with your own rights, use a `"mode": "github"` check (see [GitHub checks for a registered project](./a13-github-checks.md)) or a `"mode": "remote"` check on a separate SSH host that holds nothing private (configured in `remote-checks.json` and `places.json`).
+- Name as a remote host only a machine you control.
+- Leave the `merge` permission off when a person should look before each merge—either by setting `"merge": false` in `permissions` here (`project update` cannot change `permissions` later) or by omitting `merge` from `llmtool consent grant` in [Step 7](#step-7-grant-consent-interactively). `llmtool` then refuses automatic merge (with `PROJECT_PERMISSION_DENIED` when `permissions.merge` is `false`, or for missing `merge` consent) and merges nothing: you inspect and merge the pull request yourself on GitHub, and a later `llmtool task advance` sees the merge (`PROJECT_MERGE_FOUND`, `task_advance.py` `_record_found_project_merge`) and finishes the Task.
+
 Declaration pair, needed to run a Task (the registration accepts a file without both, but not with only one):
 
 - `data_class` (`"PUBLIC"`, `"INTERNAL"`, `"RESTRICTED"`, or `"LOCAL_ONLY"`) and `allowed_providers` (non-empty list of unique names from `"claude"`, `"codex"`, `"opencode"`, `"agy"`, `"gw-agent"`). Supplying only one is refused with `PLAN_CONFIG_INVALID`. Without the two, every start of a Developer and of a Reviewer is refused with `PROJECT_PROVIDER_UNDECLARED`; with them, a provider that is not in the list is refused with `PROJECT_PROVIDER_NOT_ALLOWED` (`project_provider_allowance.py`). Name the provider of the Developer and of the Reviewer: `claude` for `claude-reviewer`, `codex` for `codex-reviewer`, and `agy` for `agy-reviewer`.
@@ -1074,6 +1086,8 @@ llmtool consent revoke <key>
 **What you are asked to type (`consent_prompt.py` `prompt_external_write_consent`):** for `grant` and `revoke`, `llmtool` prints the project key, repository slug, and requested operations to `/dev/tty` and asks you to type `yes <key>` exactly (with no extra characters). Any other answer, end of input, or interrupt declines without saving or revoking (`CONFIRMATION_DECLINED`, or exit `130` with `llmtool: interrupted`).
 
 **Operations and project `permissions`:** `--operation` accepts `branch_push`, `pull_request_write`, `issue_write`, and `merge` (`external_write_authorization.py` `ALLOWED_OPERATIONS`). `permissions` in the project's trust settings (Step 6) sets the project-level boolean flags (which also include `worktree_write`), whereas `consent` records the human's per-project, per-operation confirmation bound to the current trust digest (`trust_sha256`). Registration or a `permissions` flag alone never authorizes an external write, and `consent grant` does not check the project's `permissions` flags before it asks (`consent_cli.py` `_grant`). Which later steps check the recorded consent is not described in this guide.
+
+Before granting `merge` consent—or if you want a person to look before each merge—read [What local and remote checks run with](#what-local-and-remote-checks-run-with) in Step 6: leaving `merge` out of `llmtool consent grant` (or setting `"merge": false` in Step 6) stops automatic merge so you merge on GitHub yourself and `llmtool task advance` records `PROJECT_MERGE_FOUND`.
 
 **Settings changes make consent lapse:** every consent record is bound to the project's registered `trust_sha256`. When the project's settings change (for example via `project update`), that digest changes, so the consent lapses (`state: lapsed (the project trust file changed)` in `consent show`, `refuse_trust_mismatch` in `external_write_authorization.py`) and must be granted again with `consent grant`.
 

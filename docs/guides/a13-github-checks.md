@@ -30,7 +30,14 @@ command can run on your own machine with no GitHub Actions workflow. Local
 checks need no `ci_trust` entry, run during the publish step, and are stored
 in the project's check record. A GitHub check is only worth the extra setup
 when the command already runs in CI on `push` or you specifically need GitHub's
-check result for the pushed head commit.
+check result for the pushed head commit. Note that a local check runs AI-written
+code on your own machine with your own user rights and network (its temporary
+folders and small environment are not a sandbox), and a remote check is judged
+by the answer of your own SSH host. For code you would not run with your own
+rights, use a GitHub check or a separate host with nothing private, and leave
+`merge` permission off when a person should look before each merge; see
+[What local and remote checks run with](./install-guide.md#what-local-and-remote-checks-run-with)
+in the install guide.
 
 ## What to look up on GitHub first
 
