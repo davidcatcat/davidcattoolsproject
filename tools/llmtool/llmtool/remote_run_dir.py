@@ -86,6 +86,8 @@ import json
 import os
 import re
 import subprocess
+import threading
+import time
 
 from . import developer_stopped_run
 
@@ -123,6 +125,12 @@ _SSH_OPTIONS = ('-o', 'BatchMode=yes', '-o', 'ForwardAgent=no',
 # Isolated mode, UTF-8 mode (paths are written as their UTF-8 bytes on any
 # host locale), program on standard input.
 _HOST_PYTHON_FLAGS = ('-I', '-X', 'utf8', '-')
+# The answer is read in chunks of at most this many bytes, so the transport
+# holds at most the call's limit plus one such chunk.
+_ANSWER_CHUNK = 4096
+# A program already told to end is only reaped; a short fixed wait for that
+# is not a limit for the call itself.
+_STOP_WAIT = 5
 
 STATUSES = frozenset(('added', 'changed', 'removed'))
 KINDS = frozenset(('file', 'symlink', 'directory', 'fifo', 'socket',
@@ -863,15 +871,122 @@ class _Refused(Exception):
         self.code = code
 
 
+class _AnswerTooLarge(Exception):
+    """The host answer passed the call's limit while it was being read."""
+
+
+class _AnswerUnreadable(Exception):
+    """The host answer could not be read."""
+
+
 def _ssh_env():
     return {key: os.environ[key] for key in _SSH_ENV_KEEP if key in os.environ}
 
 
-def _ssh_transport(argv, script, timeout):
-    """Run one SSH call; ``timeout`` is the caller's limit for the operation."""
-    return subprocess.run(argv, input=script.encode('utf-8'), stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, timeout=timeout, check=False,
-                          env=_ssh_env())
+def _read_bounded(stream, limit, holder):
+    """Read ``stream`` to EOF, stopping as soon as it passes ``limit`` bytes.
+
+    At most ``limit + _ANSWER_CHUNK`` bytes are ever held. The result goes
+    into ``holder``: ``out`` (the bytes), ``too_large`` or ``failed``.
+    """
+    chunks = []
+    total = 0
+    try:
+        while True:
+            chunk = stream.read(_ANSWER_CHUNK)
+            if not chunk:
+                break
+            if type(chunk) is not bytes:
+                holder['failed'] = True
+                return
+            total += len(chunk)
+            if total > limit:
+                holder['too_large'] = True
+                return
+            chunks.append(chunk)
+    except (OSError, ValueError):
+        holder['failed'] = True
+        return
+    holder['out'] = b''.join(chunks)
+
+
+def _write_and_close(stream, data):
+    try:
+        view = memoryview(data)
+        while view:
+            written = stream.write(view)
+            if not written:
+                break
+            view = view[written:]
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except (OSError, ValueError):
+            pass
+
+
+def _stop_process(proc):
+    try:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=_STOP_WAIT)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+
+
+def _ssh_transport(argv, script, timeout, limit):
+    """Run one SSH call with its answer bounded while it is read.
+
+    stdout is read in chunks and the call is stopped as soon as the answer
+    passes ``limit`` bytes (``_AnswerTooLarge``); the whole call, including
+    sending the program on stdin, ends by ``timeout``
+    (``subprocess.TimeoutExpired``). stderr is never captured, so no host
+    output beyond the bounded answer is held.
+    """
+    argv = list(argv)
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        shell=False,
+        close_fds=True,
+        env=_ssh_env(),
+        bufsize=0,
+    )
+    deadline = time.monotonic() + timeout
+    holder = {}
+    writer = threading.Thread(target=_write_and_close,
+                              args=(proc.stdin, script.encode('utf-8')), daemon=True)
+    reader = threading.Thread(target=_read_bounded,
+                              args=(proc.stdout, limit, holder), daemon=True)
+    try:
+        writer.start()
+        reader.start()
+        left = max(deadline - time.monotonic(), 0)
+        reader.join(left)
+        if reader.is_alive():
+            raise subprocess.TimeoutExpired(argv, timeout)
+        if holder.get('too_large'):
+            raise _AnswerTooLarge()
+        if 'out' not in holder:
+            raise _AnswerUnreadable()
+        left = max(deadline - time.monotonic(), 0)
+        returncode = proc.wait(timeout=left)
+        return subprocess.CompletedProcess(argv, returncode, holder['out'], b'')
+    finally:
+        _stop_process(proc)
+        if writer.ident is not None:
+            writer.join(_STOP_WAIT)
+        if reader.ident is not None:
+            reader.join(_STOP_WAIT)
+        for stream in (proc.stdin, proc.stdout):
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
 
 
 def _absolute(value):
@@ -916,7 +1031,14 @@ def _relative_ok(path):
 def _call(target, words, timeout, limit, transport, script=_HOST_SCRIPT):
     argv = ['ssh', *_SSH_OPTIONS, '--', target, 'python3', *_HOST_PYTHON_FLAGS, *words]
     try:
-        result = (transport or _ssh_transport)(argv, script, timeout)
+        if transport is None:
+            result = _ssh_transport(argv, script, timeout, limit)
+        else:
+            result = transport(argv, script, timeout)
+    except _AnswerTooLarge:
+        raise _Refused(ANSWER_TOO_LARGE) from None
+    except _AnswerUnreadable:
+        raise _Refused(ANSWER_MALFORMED) from None
     except subprocess.TimeoutExpired:
         raise _Refused(SSH_TIMEOUT) from None
     except OSError:

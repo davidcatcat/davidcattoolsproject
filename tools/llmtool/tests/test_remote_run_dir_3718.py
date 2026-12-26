@@ -9,6 +9,7 @@ temporary base directory.
 
 import ast
 import concurrent.futures
+import io
 import json
 import os
 import re
@@ -920,24 +921,55 @@ class MacSideTests(unittest.TestCase):
         self.assertEqual(host.ops(), ['collect'])
 
     def test_default_transport_sends_no_mac_environment_and_no_forwarding(self):
-        answer = subprocess.CompletedProcess([], 0, b'{"ok":true,"state":"ALREADY_GONE"}', b'')
+        class Stream:
+            def __init__(self):
+                self.data = bytearray()
+                self.closed = False
+
+            def write(self, data):
+                if self.closed:
+                    raise ValueError('closed')
+                self.data.extend(data)
+                return len(data)
+
+            def close(self):
+                self.closed = True
+
+        class Process:
+            def __init__(self):
+                self.stdin = Stream()
+                self.stdout = io.BytesIO(b'{"ok":true,"state":"ALREADY_GONE"}')
+                self.returncode = 0
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def kill(self):
+                self.returncode = -9
+
+        proc = Process()
         extra = {'LANG': 'C.UTF-8', 'LC_ALL': 'C', 'LLMTOOL_RUN_DIR_MARKER': 'present'}
         with mock.patch.dict(os.environ, extra), \
-                mock.patch.object(rrd.subprocess, 'run', return_value=answer) as run:
+                mock.patch.object(rrd.subprocess, 'Popen', return_value=proc) as popen:
             reply = rrd.remove(user=USER, host=HOST, directory=self.directory, timeout=23)
         self.assertEqual(reply, {'ok': True, 'state': 'ALREADY_GONE'})
-        argv = run.call_args.args[0]
-        kwargs = run.call_args.kwargs
+        argv = popen.call_args.args[0]
+        kwargs = popen.call_args.kwargs
         self.assertEqual(argv[0], 'ssh')
         for option in ('BatchMode=yes', 'ForwardAgent=no', 'ForwardX11=no',
                        'ClearAllForwardings=yes', 'PermitLocalCommand=no'):
             self.assertIn(option, argv)
-        self.assertNotIn('shell', kwargs)
-        self.assertEqual(kwargs['timeout'], 23)
-        self.assertEqual(kwargs['input'], rrd._HOST_SCRIPT.encode('utf-8'))
+        self.assertIs(kwargs['shell'], False)
+        self.assertEqual(kwargs['stdin'], subprocess.PIPE)
+        self.assertEqual(kwargs['stdout'], subprocess.PIPE)
+        self.assertEqual(kwargs['stderr'], subprocess.DEVNULL)
         self.assertLessEqual(set(kwargs['env']), set(rrd._SSH_ENV_KEEP))
         for name in extra:
             self.assertNotIn(name, kwargs['env'])
+        self.assertEqual(bytes(proc.stdin.data), rrd._HOST_SCRIPT.encode('utf-8'))
         self.assertEqual(_words(argv), ['remove', '23', '/tmp', self.directory])
 
 
@@ -962,12 +994,38 @@ class StaticTests(unittest.TestCase):
 
     def test_no_fixed_time_limit_of_its_own(self):
         tree = ast.parse(self.source)
-        imported = {alias.name for node in ast.walk(tree)
-                    if isinstance(node, ast.Import) for alias in node.names}
-        self.assertNotIn('time', imported)
+        # Reading a clock is allowed only to know what is left of the caller's
+        # limit: deadline = time.monotonic() + timeout, then deadline - clock.
+        parents = {}
+        for node in ast.walk(tree):
+            for child in ast.iter_child_nodes(node):
+                parents[child] = node
+        clocks = []
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == 'time'
+                    and node.func.attr in ('monotonic', 'time')):
+                clocks.append(node)
+                parent = parents[node]
+                if isinstance(parent, ast.BinOp) and isinstance(parent.op, ast.Add):
+                    other = parent.right if parent.left is node else parent.left
+                    self.assertIsInstance(other, ast.Name)
+                    self.assertEqual(other.id, 'timeout')
+                elif isinstance(parent, ast.BinOp) and isinstance(parent.op, ast.Sub):
+                    self.assertIs(parent.right, node)
+                    self.assertIsInstance(parent.left, ast.Name)
+                    self.assertEqual(parent.left.id, 'deadline')
+                else:
+                    self.fail('clock read is not bounded by the caller limit')
+        self.assertTrue(clocks)
+        # Every timeout keyword is the caller's limit, what is left of it, or
+        # the short fixed wait to reap a program already told to end.
         for node in ast.walk(tree):
             if isinstance(node, ast.keyword) and node.arg == 'timeout':
                 self.assertIsInstance(node.value, ast.Name)
+                self.assertIn(node.value.id, {'timeout', 'left', '_STOP_WAIT'})
+        self.assertLessEqual(rrd._STOP_WAIT, 10)
         # #3718: SSH's connection bound and alive check are not a run limit of
         # this module's own; they still sit on the command line.
         self.assertIn("'ConnectTimeout=10'", self.source)
