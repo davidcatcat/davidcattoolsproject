@@ -125,8 +125,10 @@ _SSH_OPTIONS = ('-o', 'BatchMode=yes', '-o', 'ForwardAgent=no',
 # Isolated mode, UTF-8 mode (paths are written as their UTF-8 bytes on any
 # host locale), program on standard input.
 _HOST_PYTHON_FLAGS = ('-I', '-X', 'utf8', '-')
-# The answer is read in chunks of at most this many bytes, so the transport
-# holds at most the call's limit plus one such chunk.
+# The answer is read in pieces of at most this many bytes. The reader keeps
+# the accepted bytes in one growing buffer of at most the call's limit, so
+# its memory stays close to the number of bytes received whatever size the
+# pieces are; it stops as soon as the answer passes the limit.
 _ANSWER_CHUNK = 4096
 # A program already told to end is only reaped; a short fixed wait for that
 # is not a limit for the call itself.
@@ -886,10 +888,13 @@ def _ssh_env():
 def _read_bounded(stream, limit, holder):
     """Read ``stream`` to EOF, stopping as soon as it passes ``limit`` bytes.
 
-    At most ``limit + _ANSWER_CHUNK`` bytes are ever held. The result goes
-    into ``holder``: ``out`` (the bytes), ``too_large`` or ``failed``.
+    The accepted bytes are kept in one growing buffer of at most ``limit``
+    bytes, so memory stays close to the number of bytes received whatever
+    size the pieces from ``stream`` are; one complete copy is made when the
+    answer is handed on. The result goes into ``holder``: ``out`` (the
+    bytes), ``too_large`` or ``failed``.
     """
-    chunks = []
+    data = bytearray()
     total = 0
     try:
         while True:
@@ -903,11 +908,11 @@ def _read_bounded(stream, limit, holder):
             if total > limit:
                 holder['too_large'] = True
                 return
-            chunks.append(chunk)
+            data.extend(chunk)
     except (OSError, ValueError):
         holder['failed'] = True
         return
-    holder['out'] = b''.join(chunks)
+    holder['out'] = bytes(data)
 
 
 def _write_and_close(stream, data):

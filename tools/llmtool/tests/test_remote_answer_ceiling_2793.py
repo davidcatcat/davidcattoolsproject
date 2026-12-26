@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 import textwrap
+import tracemalloc
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -95,6 +96,39 @@ class AnswerCeilingTests(unittest.TestCase):
         ''')
         result = self._call(timeout=30)
         self.assertEqual(result, {'ok': True, 'state': 'ALREADY_GONE'})
+
+    def test_the_reader_holds_one_buffer_for_an_answer_in_one_byte_pieces(self):
+        answer = bytes(range(256)) * (2 * LIMIT // 256) + b'end'
+        self.assertGreater(len(answer), rrd._SMALL_ANSWER_LIMIT)
+        limit = len(answer)
+
+        class Pieces:
+            def __init__(self, width):
+                self.width = width
+                self.at = 0
+
+            def read(self, size):
+                piece = answer[self.at:self.at + self.width]
+                self.at += len(piece)
+                return piece
+
+        def read_with_peak(width):
+            holder = {}
+            stream = Pieces(width)
+            tracemalloc.start()
+            try:
+                rrd._read_bounded(stream, limit, holder)
+                _, high = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            return holder, high
+
+        one_byte, one_byte_peak = read_with_peak(1)
+        wide, wide_peak = read_with_peak(rrd._ANSWER_CHUNK)
+        self.assertEqual(one_byte, {'out': answer})
+        self.assertEqual(wide, {'out': answer})
+        self.assertLess(one_byte_peak, 4 * len(answer))
+        self.assertLess(one_byte_peak, 3 * wide_peak)
 
     def test_a_silent_program_ends_with_ssh_timeout_and_the_program_ends(self):
         self._write_ssh(f'''
