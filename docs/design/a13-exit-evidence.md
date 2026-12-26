@@ -512,11 +512,15 @@ Owner, and the independent security review was not repeated after the fix.
 
 Row-by-row closure check of A13.1 to A13.5 for `llmtool` `0.1.0` on
 2026-12-26, recorded in
-[issue 2793, comment 8086352589](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8086352589).
-A13.1 to A13.4 are **closed** for `llmtool` `0.1.0`. **A13.5** is the one
-**open** phase, with one missing run (a real Issue taken to a merge with one
-AI only, in single-AI mode and with formal review required). A13 as a whole
-remains **in progress**.
+[issue 2793, comment 8086352589](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8086352589)
+and completed for A13.5 by the single-AI run on 2026-12-26 recorded in
+[issue 2793, comment 8089823171](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8089823171).
+A13.1 to A13.5 are **closed** for `llmtool` `0.1.0`. With every stage A13.0 to
+A13.7 closed, **A13 is done for `llmtool` `0.1.0`** by that run and the
+Owner's agreement on 2026-12-26, relayed in
+[issue 2793, comment 8090568099](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8090568099)
+(「同意，把 A13 標成 0.1.0 已完成」; this is no approval of a release
+`0.1.1`).
 
 ### A13.1 — Project registration, trust and authorization
 
@@ -564,14 +568,14 @@ Closed for `llmtool` `0.1.0`.
 
 ### A13.5 — User-owned providers and execution environment
 
-**Open** for `llmtool` `0.1.0` with one missing run.
+Closed for `llmtool` `0.1.0`.
 
 | Exit condition | State | Record |
 | --- | --- | --- |
 | Loop in an external project with several AIs | met | Run R2 ([issue 2793, comment 8020892649](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649)) |
 | Unavailable route fails or diverts as configured, with no hidden paid fallback and no original credential access | met | Run R3 ([issue 2793, comment 8039142769](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769)): unavailable route failed with `CLAUDE_AUTH_REFUSED` and no other route took over |
 | One run with a Developer on a remote host with more than one place and a second host | out of version 1 | Owner agreed on 2026-12-24 that version 1 ships without remote development of a user's own project; that answer does not speak of remote checks ([issue 2793, comment 8021040241](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8021040241)) |
-| Loop in an external project in single-AI mode (one AI only, with formal review required, so that the same AI reviews with its label) | **open** (shown by automatic tests only) | Missing real run: run R1 used Claude alone, but with formal review switched off; review by the same AI is **shown by automatic tests only** (`tools/llmtool/tests/test_single_ai_mode_t6_dispatch.py`, `tools/llmtool/tests/test_single_ai_mode_t3_merge.py`) |
+| Loop in an external project in single-AI mode (one AI only, with formal review required, so that the same AI reviews with its label) | met (with limits) | 2026-12-26 run ([issue 2793, comment 8089823171](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8089823171)): released npm package `0.1.0` on macOS on Intel in a separate user account, public practice repository `llmtool-dryrun-game`, Issue 19 to PR 20 merged by llmtool (head `594d8bde8da74acc9a9723aeac38c96af2acfc17`), single-AI mode on, formal review required, only `claude-developer` and `claude-reviewer` allowed (`codex-reviewer` check answered `OWNER_PAUSED`); llmtool chose the Reviewer itself and Claude gave the formal PASS at the exact head with the label naming `claude` as author and reviewer. Limits: a prepared script gave the llmtool commands (not a run by chat); the Reviewer ran no tests; the project has one local check without which llmtool refuses the merge and the run's log does not show the output of that check; no repair; the one AI was Claude (a loop with Codex only is not shown); macOS on Intel only. Earlier automatic tests: `tools/llmtool/tests/test_single_ai_mode_t6_dispatch.py`, `tools/llmtool/tests/test_single_ai_mode_t3_merge.py` |
 
 ### Supporting trials (2026-12-26)
 
