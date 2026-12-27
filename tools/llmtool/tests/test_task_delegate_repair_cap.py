@@ -1474,6 +1474,13 @@ class HighDebugRunBindingTests(unittest.TestCase):
 class HighDebugRouteTests(unittest.TestCase):
     """The high-debug action routes to Codex by default; a direct Claude route is refused."""
 
+    def setUp(self):
+        # Codex-first route; the Owner pause of codex-debug is covered in
+        # test_high_debug_fallback.PausedCodexDebugTests.
+        paused = patch('llmtool.high_debug._codex_debug_owner_paused', return_value=False)
+        paused.start()
+        self.addCleanup(paused.stop)
+
     def _parser(self):
         parser = argparse.ArgumentParser()
         actions = parser.add_subparsers(dest='action')
