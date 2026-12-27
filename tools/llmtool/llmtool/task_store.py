@@ -1373,6 +1373,15 @@ _DEVELOPER_TEST_REQUESTS_FIELDS = frozenset(('test_requests',))
 SANDBOX_EVIDENCE_FIELD = 'sandbox_evidence'
 SANDBOX_EVIDENCE_INVALID = 'DEVELOPER_SANDBOX_EVIDENCE_INVALID'
 _DEVELOPER_SANDBOX_EVIDENCE_FIELDS = frozenset((SANDBOX_EVIDENCE_FIELD,))
+# #5086: how a finished Claude Developer run came to its usage, as whole numbers
+# only: its turns, its Read calls, the different files read, and its Glob and
+# Grep calls together. A count the run did not report is absent, never zero.
+# Optional; a record written before it omits it.
+RUN_COUNTS_FIELD = 'run_counts'
+RUN_COUNTS_KEYS = frozenset(('turns', 'read_calls', 'files_read', 'search_calls'))
+MAX_RUN_COUNT = 1_000_000
+RUN_COUNTS_INVALID = 'DEVELOPER_RUN_COUNTS_INVALID'
+_DEVELOPER_RUN_COUNTS_FIELDS = frozenset((RUN_COUNTS_FIELD,))
 MAX_OUTSIDE_READ_TARGETS = 64
 MAX_OUTSIDE_READ_TARGET_CHARS = 256
 MAX_OUTSIDE_READ_COUNT = 1_000_000
@@ -1399,6 +1408,7 @@ _DEVELOPER_OPTIONAL_FIELDS = (frozenset((_DIRECT_DISPATCH_BOUNDARY, _DIRECT_HAND
                               _DEVELOPER_PRACTICE_FIELDS |
                               _DEVELOPER_TEST_REQUESTS_FIELDS |
                               _DEVELOPER_SANDBOX_EVIDENCE_FIELDS |
+                              _DEVELOPER_RUN_COUNTS_FIELDS |
                               {developer_stopped_run.FIELD})
 
 
@@ -1416,6 +1426,31 @@ def valid_sandbox_evidence(value):
         return remote_sandbox_evidence.parse_evidence(raw) == value
     except Exception:
         return False
+
+
+def valid_run_counts(value):
+    """#5086: strict value of developer.run_counts.
+
+    A non-empty dict with only RUN_COUNTS_KEYS, each a whole number from 0 to
+    MAX_RUN_COUNT. bool is never accepted as a number.
+    """
+    return (type(value) is dict and bool(value) and set(value) <= RUN_COUNTS_KEYS and
+            all(type(count) is int and 0 <= count <= MAX_RUN_COUNT
+                for count in value.values()))
+
+
+def _check_developer_run_counts(developer):
+    """#5086: refuse developer.run_counts in any but its exact shape.
+
+    A record without the field (any record written before it) passes. The
+    field is accepted only on a record of the Claude route, run by its CLI.
+    """
+    if RUN_COUNTS_FIELD not in developer:
+        return
+    if (developer.get('provider_profile') != 'claude' or
+            developer.get('backend_session_semantics') != 'CLI_REPORTED_SESSION_ID' or
+            not valid_run_counts(developer[RUN_COUNTS_FIELD])):
+        _fail(RUN_COUNTS_INVALID)
 
 
 def valid_outside_reads(value):
@@ -5102,6 +5137,7 @@ def _validate(record, *, strict=True, repository_pattern=None):
             _check_developer_practice(developer)
             _check_developer_test_requests(developer)
             _check_developer_sandbox_evidence(developer)
+            _check_developer_run_counts(developer)
             if developer_stopped_run.FIELD in developer and not developer_stopped_run.valid(developer):
                 _fail('DEVELOPER_STOPPED_RUN_INVALID')
             if 'd6_partial_work' in developer:
