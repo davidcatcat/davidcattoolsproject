@@ -17,7 +17,7 @@ import tempfile
 import time
 
 from .errors import LLMToolError
-from . import developer_routes, github_identity, own_repository_rules, repair_policy, review_classify, reviewer_setting, role_config, skill_manifest, task_completion, trust, worker_availability, worker_dispatch
+from . import claude_stated_reset, developer_routes, github_identity, own_repository_rules, repair_policy, review_classify, reviewer_setting, role_config, skill_manifest, task_completion, trust, worker_availability, worker_dispatch
 from .resource_locator import (AMBIGUOUS_RESOURCE_CODE, ResourceLocatorError,
                                locate_resource, script_candidate_dirs)
 
@@ -2395,6 +2395,13 @@ _LIMIT_RESET_ISO_RE = re.compile(
     r'\bresets?\b[^\n]{0,40}?\b(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(:\d{2})?Z\b',
     re.IGNORECASE)
 _LIMIT_RESET_EPOCH_RE = re.compile(r'\|\s*(\d{9,11})\s*\Z')
+# #3662: a limit message whose reset is only a clock time. The whole message must
+# fit, so a day, a date or a second time anywhere in it is refused, not guessed.
+_LIMIT_CLOCK_RESET_RE = re.compile(
+    rf'{_LIMIT_STATEMENT}{_LIMIT_SEP}(?:your\s+limit\s+)?(?:will\s+)?resets?\s+(?:at\s+)?'
+    r'\d{1,2}(?::\d{2})?\s*(?:am|pm)?\s*\(?[a-z_]+(?:/[a-z_]+)*\)?'
+    rf'(?:{_LIMIT_SEP}{_LIMIT_UPGRADE})?\s*[.!]?',
+    re.IGNORECASE)
 QUOTA_RESET_STAMP_RE = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z')
 
 
@@ -2411,9 +2418,11 @@ def _limit_only_answer(text):
 def _limit_reset_at(text):
     """The UTC reset time a limit message states, as a fixed stamp, else None.
 
-    Only an explicit UTC date-time ("resets at 2026-12-05T22:00:00Z") or the
-    CLI's "...limit reached|<epoch seconds>" form counts. A local clock time
-    with no date gives None, so the default hold applies. No text is kept.
+    An explicit UTC date-time ("resets at 2026-12-05T22:00:00Z") or the CLI's
+    "...limit reached|<epoch seconds>" form is read first. Otherwise a clock
+    time with a known zone ("resets 3pm (Asia/Taipei)") means the next such
+    time from now. A clock time with a day or date, or without a clear zone,
+    gives None, so the default hold applies. No text is kept.
     """
     if type(text) is not str:
         return None
@@ -2426,12 +2435,16 @@ def _limit_reset_at(text):
                 '%Y-%m-%dT%H:%M:%S').replace(tzinfo=timezone.utc)
         else:
             epoch = _LIMIT_RESET_EPOCH_RE.search(stripped)
-            if epoch is None:
-                return None
-            value = datetime.fromtimestamp(int(epoch.group(1)), timezone.utc)
+            if epoch is not None:
+                value = datetime.fromtimestamp(int(epoch.group(1)), timezone.utc)
+            elif _LIMIT_CLOCK_RESET_RE.fullmatch(stripped) is not None:
+                value = claude_stated_reset.parse_stated_reset(
+                    stripped, worker_availability._utc_now(None))
+            else:
+                value = None
     except (ValueError, OverflowError, OSError):
         return None
-    return value.strftime('%Y-%m-%dT%H:%M:%SZ')
+    return None if value is None else value.strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
 def _quota_reset_kwargs(exc):
