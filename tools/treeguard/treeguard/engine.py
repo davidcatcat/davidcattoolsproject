@@ -795,14 +795,19 @@ class TreeGuard:
 
     # -- recovery ----------------------------------------------------------
 
-    def rebind(self, name: str) -> dict[str, Any]:
-        """Accept a new device id after a reboot, if nothing else changed (R7)."""
+    def rebind(self, name: str, *, moved: bool = False) -> dict[str, Any]:
+        """Accept a new device id after a reboot, if nothing else changed (R7).
+
+        ``moved`` also accepts a new inode, for a worktree copied to another
+        computer; the device must still be a new one.
+        """
         with self._registry_lock():
             record = self._load(name)
             if record["state"] != ACTIVE:
                 raise TreeGuardError("STATE_" + record["state"])
             seen, reasons = self._mismatches(record)
-            others = [reason for reason in reasons if reason != "DEVICE_CHANGED"]
+            accepted = ("DEVICE_CHANGED", "INODE_CHANGED") if moved is True else ("DEVICE_CHANGED",)
+            others = [reason for reason in reasons if reason not in accepted]
             head = record["head"]
             if "HEAD_MISMATCH" in others and self.is_ancestor(head, seen["HEAD"]) is True:
                 # Work committed before the reboot and not yet recorded.  The
@@ -815,11 +820,14 @@ class TreeGuard:
                 "real_path": record["worktree_path"], "HEAD": head,
                 **{key: record[key] for key in ("device", "inode", "owner_uid", "mode", "branch")},
             }
-            decision = rebind.decide_rebind(recorded, seen)
+            decision = rebind.decide_rebind(recorded, seen, moved=moved)
             if not decision.allowed:
                 raise TreeGuardError("REBIND_REFUSED", decision.reasons)
             note = f"{int(time.time())} rebind device {record['device']} -> {seen['device']}"
-            return self._save(record, device=seen["device"], audit=record["audit"] + [note])
+            if moved is True:
+                note += f" inode {record['inode']} -> {seen['inode']} (moved computer)"
+            return self._save(record, device=seen["device"], inode=seen["inode"],
+                              audit=record["audit"] + [note])
 
     def reconcile(self) -> list:
         """Every disagreement as ``(item, reasons)``; changes nothing (R9)."""

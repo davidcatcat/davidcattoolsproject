@@ -6,7 +6,7 @@ only when every *other* identity fact (the R3 - Verify facts from issue
 #2787) still matches the recorded identity.  This module delivers only the
 pure decision for one worktree; writing the record back is a later slice.
 
-``decide_rebind(recorded, observed)`` takes two identity mappings:
+``decide_rebind(recorded, observed, moved=False)`` takes two identity mappings:
 
 * ``recorded`` -- the identity as recorded before the reboot;
 * ``observed`` -- the identity as observed after the reboot.
@@ -31,6 +31,10 @@ Decision rules
 * Allowed only when the ``device`` value differs and every other identity
   fact is equal.  Each differing other fact produces its own reason and
   all applicable reasons are returned together, never only the first.
+* With ``moved=True`` (the files were copied to another computer, so every
+  directory got a new inode) the ``inode`` value may differ too.  Nothing
+  else is relaxed: the device must still differ, so a directory swapped on
+  the same disk stays a refusal.
 * An equal device value is not a rebind: the result is refused with its
   own reason (``REBIND_DEVICE_UNCHANGED``) and no new identity is
   returned.
@@ -145,7 +149,8 @@ def _fact_ok(value: Any, expected: type) -> bool:
     return isinstance(value, expected)
 
 
-def decide_rebind(recorded: Any, observed: Any) -> RebindDecision:
+def decide_rebind(recorded: Any, observed: Any,
+                  moved: bool = False) -> RebindDecision:
     """Decide, purely, whether a worktree may be rebound after a reboot.
 
     See the module docstring for the argument shapes and the decision
@@ -183,6 +188,8 @@ def decide_rebind(recorded: Any, observed: Any) -> RebindDecision:
         if fact == 'device':
             if recorded[fact] == observed[fact]:
                 reasons.append('REBIND_DEVICE_UNCHANGED')
+        elif fact == 'inode' and moved is True:
+            continue
         elif recorded[fact] != observed[fact]:
             reasons.append('REBIND_' + fact.upper() + '_MISMATCH')
 
@@ -212,6 +219,8 @@ def decide_rebind(recorded: Any, observed: Any) -> RebindDecision:
         'old_device': recorded['device'],
         'new_device': observed['device'],
     }
+    if moved is True:
+        audit.update(old_inode=recorded['inode'], new_inode=observed['inode'])
     return RebindDecision(True, (), new_identity, audit)
 
 

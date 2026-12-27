@@ -94,6 +94,13 @@ class AcceptedOperationsTests(unittest.TestCase):
         parsed = self.parse(arguments)
         self.assertEqual((parsed.command, parsed.name), ("rebind", "task1"))
 
+    def test_rebind_of_a_moved_computer_is_accepted(self):
+        arguments = build("rebind", {"name": "task1", "moved_computer": True})
+        self.assertEqual(arguments, ["rebind", "task1", "--moved-computer"])
+        self.assertTrue(self.parse(arguments).moved_computer)
+        self.assertEqual(build("rebind", {"name": "task1", "moved_computer": False}),
+                         ["rebind", "task1"])
+
     def test_worktree_name_commands_are_accepted(self):
         for operation in ("verify", "status", "repair"):
             with self.subTest(operation=operation):
@@ -227,6 +234,12 @@ class RefusalTests(unittest.TestCase):
             with self.subTest(facts=facts):
                 self.assertRefusal(build("rebind", facts),
                                    treeguard_command.MALFORMED_FACT, "facts")
+
+    def test_moved_computer_must_be_a_boolean(self):
+        for value in (1, "true", None):
+            with self.subTest(value=value):
+                self.assertRefusal(build("rebind", {"name": "task1", "moved_computer": value}),
+                                   treeguard_command.MALFORMED_FACT, "moved_computer")
 
 
 if __name__ == "__main__":

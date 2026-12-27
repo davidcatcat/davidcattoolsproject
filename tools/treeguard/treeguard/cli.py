@@ -82,7 +82,9 @@ def _parser() -> argparse.ArgumentParser:
                         help="new backup directory; written unless the policy proves the commits published")
     retire.add_argument("--remove-seconds", type=int, metavar="N",
                         help="seconds to wait for the removal of the worktree (default: Git's usual wait)")
-    command("rebind", "accept a new device id after a reboot")
+    moved = command("rebind", "accept a new device id after a reboot")
+    moved.add_argument("--moved-computer", action="store_true",
+                       help="also accept a new inode: the worktree was copied to another computer")
     command("reconcile", "report every disagreement; changes nothing", named=False)
     command("repair", "finish one interrupted create or retire")
     return parser
@@ -156,7 +158,7 @@ def _run(args: argparse.Namespace, engine: dict) -> tuple[str, str, dict]:
             answer["ignored_removed"] = record["ignored_removed"]
         return ok, "RETIRED", answer
     if command == "rebind":
-        guard.rebind(args.name)
+        guard.rebind(args.name, moved=args.moved_computer)
         return ok, "REBOUND", {}
     if command == "reconcile":
         found = guard.reconcile()

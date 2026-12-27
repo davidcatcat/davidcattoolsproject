@@ -177,6 +177,24 @@ class IdentityTests(EngineCase):
         self.guard._save(record, device=record["device"] + 1, inode=record["inode"] + 1)
         self.assertEqual(self.refuses("REBIND_REFUSED", self.guard.rebind, "one"), ["INODE_CHANGED"])
 
+    def test_rebind_of_a_moved_computer_accepts_a_new_inode_only_with_a_new_device(self):
+        record = self.create()
+        # Same disk, other directory: a swap, refused also with the option.
+        self.guard._save(record, inode=record["inode"] + 1)
+        with self.assertRaises(TreeGuardError) as raised:
+            self.guard.rebind("one", moved=True)
+        self.assertEqual(list(raised.exception.reasons), ["REBIND_DEVICE_UNCHANGED"])
+        self.guard._save(record, device=record["device"] + 1, inode=record["inode"] + 1)
+        rebound = self.guard.rebind("one", moved=True)
+        self.assertEqual((rebound["device"], rebound["inode"]), (record["device"], record["inode"]))
+        self.assertIn("(moved computer)", rebound["audit"][-1])
+        self.assertEqual(self.guard.verify("one"), [])
+        self.guard._save(record, device=record["device"] + 1, inode=record["inode"] + 1,
+                         mode=record["mode"] ^ 1)
+        with self.assertRaises(TreeGuardError) as raised:
+            self.guard.rebind("one", moved=True)
+        self.assertEqual(list(raised.exception.reasons), ["MODE_CHANGED"])
+
     def test_rebind_keeps_unrecorded_commits(self):
         record = self.create()
         self.commit(self.wt, "b.txt")

@@ -47,7 +47,8 @@ Both retire commands take three optional options. Without them, behaviour is as 
   Without it every Git call keeps its fixed 120 seconds.
 
 `list`, `status`, `verify` and `reconcile` only read. `backup`, `repair` (finish an
-interrupted create or retire), `rebind` (after a reboot) and `lease-recover` (an
+interrupted create or retire), `rebind` (after a reboot; with `--moved-computer`
+also after the worktree was copied to another computer) and `lease-recover` (an
 expired lease whose token is lost) cover the rest. Each call prints one JSON
 object; the exit status is 0 ok, 1 refused, 2 unknown, 3 bad input, 4 error.
 

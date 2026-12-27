@@ -394,6 +394,27 @@ class RebindNonMappingTests(unittest.TestCase):
             decision.reasons, ('RECORDED_NOT_MAPPING', 'OBSERVED_NOT_MAPPING'))
 
 
+class RebindMovedComputerTests(unittest.TestCase):
+    def test_new_device_and_inode_are_allowed_only_when_moved(self):
+        observed = make_identity(device=623, inode=43)
+        self.assertEqual(decide_rebind(make_identity(), observed).reasons,
+                         ('REBIND_INODE_MISMATCH',))
+        decision = decide_rebind(make_identity(), observed, moved=True)
+        self.assertTrue(decision.allowed)
+        self.assertEqual(decision.new_identity['inode'], 43)
+        self.assertEqual((decision.audit['old_inode'], decision.audit['new_inode']), (42, 43))
+
+    def test_every_other_fact_still_refuses(self):
+        same_disk = make_identity(inode=43)
+        self.assertEqual(decide_rebind(make_identity(), same_disk, moved=True).reasons,
+                         ('REBIND_DEVICE_UNCHANGED',))
+        observed = make_identity(device=623, inode=43, real_path='/other', owner_uid=1,
+                                 mode=1, branch='other', HEAD='other')
+        self.assertEqual(decide_rebind(make_identity(), observed, moved=True).reasons, (
+            'REBIND_REAL_PATH_MISMATCH', 'REBIND_OWNER_UID_MISMATCH',
+            'REBIND_MODE_MISMATCH', 'REBIND_BRANCH_MISMATCH', 'REBIND_HEAD_MISMATCH'))
+
+
 class RebindReasonCatalogTests(unittest.TestCase):
     def test_every_reason_is_stable_upper_case(self):
         for reason in REBIND_REASON_ORDER:
