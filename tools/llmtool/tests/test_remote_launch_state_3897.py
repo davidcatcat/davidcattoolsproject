@@ -542,7 +542,8 @@ class RunnerLaunchStateTests(unittest.TestCase):
 class LaunchStepTests(unittest.TestCase):
     """The launch step reports the CLI exec outcome, not just sandbox readiness (review F1)."""
 
-    def _run_step(self, cli: Path):
+    def _run_step(self, cli: Path, *, umask: int = -1):
+        # The umask is set in the child only; -1 keeps the one of this process.
         status_r, status_w = os.pipe()
         try:
             env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin')}
@@ -553,6 +554,7 @@ class LaunchStepTests(unittest.TestCase):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 pass_fds=(status_w,),
+                umask=umask,
                 timeout=30,
                 check=False,
             )
@@ -621,6 +623,26 @@ class LaunchStepTests(unittest.TestCase):
         proc, status = self._run_step(cli)
         self.assertEqual(status, b'RL')
         self.assertEqual(proc.returncode, -15)
+
+    def _cli_umask(self, umask: int) -> bytes:
+        cli = self.tmp / 'cli'
+        cli.write_text(
+            f'#!{sys.executable}\n'
+            'import os, sys\n'
+            'sys.stdout.write(format(os.umask(0o077), "03o"))\n',
+            encoding='utf-8',
+        )
+        cli.chmod(0o755)
+        proc, status = self._run_step(cli, umask=umask)
+        self.assertEqual(status, b'RL')
+        self.assertEqual(proc.returncode, 0)
+        return proc.stdout
+
+    def test_group_writable_umask_is_tightened_for_the_cli(self):
+        self.assertEqual(self._cli_umask(0o002), b'022')
+
+    def test_stricter_umask_is_kept_for_the_cli(self):
+        self.assertEqual(self._cli_umask(0o077), b'077')
 
 
 class RunResultLaunchStateTests(_HoldCleanupMixin, unittest.TestCase):
