@@ -1089,8 +1089,11 @@ class CanonicalStepStructureTests(unittest.TestCase):
         self.assertIn('printf \'select result: %s\\nshards result: %s\\n\' "$SELECT_RESULT" "$SHARDS_RESULT"', step_run)
         self.assertIn("exit 1", step_run)
 
+        self.assertEqual(jobs["select"].get("runs-on"), "ubuntu-24.04")
         for job_name, job_data in jobs.items():
             job_runs = str(job_data.get("runs-on", ""))
+            if job_name == "select":
+                continue
             self.assertNotIn("self-hosted", job_runs)
             self.assertTrue(
                 "macos-15" in job_runs or "macos-15-intel" in job_runs,

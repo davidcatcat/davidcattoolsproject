@@ -7,8 +7,12 @@ name: llmtool Mac CI
 # job checks out github.sha, the SHA the run reports. pull_request jobs
 # run on macos-15 unless the PR has the mac-ci-intel
 # label, and workflow_dispatch (main full suite) runs on macos-15-intel (#1253,
-# Owner 2026-11-09: the repository is public; the Owner's Mac no longer takes
-# CI jobs). Python
+# Owner 2026-11-09: the repository is public; the Owner's Mac takes no CI jobs
+# from GitHub). The choice of tests (select) needs no Mac and runs on Linux.
+# Owner 2026-12-28: the Owner's Mac may run the full suite of one of our own PRs
+# in a VM (tools/mac-runner/owner_mac_ci.py) and record a PASS as a commit status
+# on the exact head. Only the project's AI account is
+# accepted as its author. With it, this run leaves its shards out; without it nothing changes. Python
 # 3.13 comes from actions/setup-python (pinned by SHA) and is copied into a
 # job-owned venv that the verified-Python step checks byte for byte. The
 # company LLM, its VPN and any company configuration are never used here; all
@@ -35,6 +39,7 @@ on:
 permissions:
   contents: read
   actions: read
+  statuses: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && 'full-main' || format('{0}-{1}', github.event_name, github.ref) }}
@@ -44,13 +49,13 @@ jobs:
   select:
     name: select
     if: vars.HOSTED_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mac-ci')) && (github.event.action != 'labeled' || github.event.label.name == 'mac-ci' || github.event.label.name == 'mac-ci-intel')
-    runs-on: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'mac-ci-intel') && 'macos-15' || 'macos-15-intel' }}
+    runs-on: ubuntu-24.04
     outputs:
       mode: ${{ steps.coverage.outputs.mode }}
       verify: ${{ steps.coverage.outputs.verify }}
       test_ids: ${{ steps.coverage.outputs.test_ids }}
       due: ${{ steps.full-due.outputs.run }}
-      run: ${{ steps.full-due.outputs.run }}
+      run: ${{ steps.full-due.outputs.run || steps.owner-mac.outputs.run }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
@@ -154,6 +159,19 @@ jobs:
             echo "::error::unexpected full-suite gate result"
             exit 1
           fi
+      # The newest status of this name on the exact PR head decides. Anything but
+      # a readable success leaves the shards to run here.
+      - name: Owner Mac result
+        id: owner-mac
+        if: github.event_name == 'pull_request' && steps.coverage.outputs.mode == 'full' && !contains(github.event.pull_request.labels.*.name, 'mac-ci-intel')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          state=$(gh api "repos/$GITHUB_REPOSITORY/commits/$EXPECTED_SHA/statuses?per_page=100" \
+            --jq '[.[] | select(.context == "llmtool mac full (owner mac)" and .creator.login == "ddavidccatssun")][0].state // "none"') || state=unreadable
+          echo "owner Mac full suite at $EXPECTED_SHA: $state"
+          if [ "$state" = success ]; then echo 'run=false' >> "$GITHUB_OUTPUT"; fi
 
   shards:
     name: shards (${{ matrix.shard }}/3)
@@ -373,7 +391,7 @@ jobs:
     # Runs after a failed select or shard, so that the failure is reported, but not
     # in a cancelled run: always() kept its place in the queue there.
     if: ${{ !cancelled() && vars.HOSTED_CI_ENABLED == 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mac-ci')) && (github.event.action != 'labeled' || github.event.label.name == 'mac-ci' || github.event.label.name == 'mac-ci-intel') }}
-    runs-on: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'mac-ci-intel') && needs.select.outputs.mode != 'full' && 'macos-15' || 'macos-15-intel' }}
+    runs-on: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'mac-ci-intel') && (needs.select.outputs.mode != 'full' || needs.select.outputs.run == 'false') && 'macos-15' || 'macos-15-intel' }}
     steps:
       # Test the PR's own head commit, not GitHub's temporary merge commit
       # (GITHUB_SHA), so a run is exact evidence for the SHA it reports.
@@ -409,6 +427,18 @@ jobs:
               echo "::notice::head does not contain base $BASE_SHA; CI tested the exact PR head (loose merge rule, Issue #1317); the merge gate checks GitHub mergeability"
             fi
           fi
+      # The shards were left out on the word of select: read the status again here,
+      # so that this check never passes without it.
+      - name: Owner Mac result
+        if: github.event_name == 'pull_request' && needs.select.outputs.run == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          state=$(gh api "repos/$GITHUB_REPOSITORY/commits/$EXPECTED_SHA/statuses?per_page=100" \
+            --jq '[.[] | select(.context == "llmtool mac full (owner mac)" and .creator.login == "ddavidccatssun")][0].state // "none"') || state=unreadable
+          echo "owner Mac full suite at $EXPECTED_SHA: $state"
+          test "$state" = success
       - name: Shard results
         if: always() && (needs.select.outputs.mode == 'full' || needs.select.result != 'success') && needs.select.outputs.run != 'false'
         env:

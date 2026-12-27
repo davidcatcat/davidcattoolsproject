@@ -1,3 +1,30 @@
+# Mac CI on the Owner's Mac (Owner 2026-12-28)
+
+GitHub-hosted Macs run the Mac CI. When their queue is long, the Owner's Mac can
+run the full suite of one PR instead:
+
+```sh
+python3 tools/mac-runner/owner_mac_ci.py next            # show which PR waits the longest
+python3 tools/mac-runner/owner_mac_ci.py next --execute  # run it
+python3 tools/mac-runner/owner_mac_ci.py pr 123 --execute
+```
+
+- The Mac is not a registered runner and GitHub sends it no jobs. The program
+  takes only an open PR to `main` with the `mac-ci` label, whose branch is in this
+  repository and that has no `mac-ci-intel` label.
+- It copies the VM `llmtool-ci-trial`, runs the steps of the three `shards` jobs
+  of that commit in the copy, and deletes the copy. The VM holds no sign-in. It
+  can reach the network of the Mac, so never use it for code from outside.
+- A PASS is recorded as the commit status `llmtool mac full (owner mac)` on the
+  exact head, and the `mac-ci` label is set again so that a new run reads it. That
+  run leaves the shards out, and `check (macOS 3.13)` reads the status once more.
+- Anything else records nothing, and GitHub runs the shards as before. A new
+  commit needs a new run. The full run of `main` always stays on GitHub.
+- The VM has an Apple processor. Use `mac-ci-intel` for a change that needs Intel.
+- Logs: `~/.local/state/llmtool/owner-mac-ci/`. One run at a time.
+- Limit: an AI with this account could write such a status without a run, just as
+  it could merge directly. This is not a security boundary.
+
 # Mac self-hosted runner isolation (Issue #99)
 
 This self-hosted setup is retired (Owner #1253, 2026-11-09): Mac CI runs on
