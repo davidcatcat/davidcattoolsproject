@@ -7,9 +7,11 @@ import sys
 import tempfile
 import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 import yaml
+
+from local_http_server import LocalHTTPServer
 
 ROOT = Path(__file__).resolve().parents[3]
 MARKER = b'QG_QA1_JOURNEY_OK\n'
@@ -49,7 +51,7 @@ class TargetedJourneyTests(unittest.TestCase):
         self.home = self.root / 'home'
         self.home.mkdir()
         self.state = self.root / 'state'
-        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.server = LocalHTTPServer(('127.0.0.1', 0), Handler)
         self.server.calls, self.server.fail, self.server.hold = 0, False, False
         self.server.received, self.server.release = threading.Event(), threading.Event()
         self.server.condition = threading.Condition()
