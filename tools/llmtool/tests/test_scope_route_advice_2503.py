@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from llmtool import deployment_setting
 from llmtool import read_scope_advice as advice
 from llmtool import task_store, task_submission_cli
 
@@ -33,6 +34,23 @@ class RoutePathTest(unittest.TestCase):
 
 
 class ShellAskTest(unittest.TestCase):
+    def setUp(self):
+        self._absent = {'ok': True, 'code': 'DEPLOYMENT_ABSENT', 'setting': None}
+        patcher = mock.patch.object(
+            deployment_setting, 'read_deployment_setting', return_value=self._absent)
+        self.read_setting = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def _deployment_ok(role, assignment):
+        setting = deployment_setting.Deployment(
+            roles={role: assignment},
+            tests=deployment_setting.TestPlaces(),
+            boundaries={},
+            local_ids=('local-1',),
+        )
+        return {'ok': True, 'code': 'DEPLOYMENT_OK', 'setting': setting}
+
     def test_capability_comes_from_route_code(self):
         self.assertIs(advice.route_has_shell('claude'), False)
         self.assertIs(advice.route_has_shell('gw-agent'), False)
@@ -52,11 +70,60 @@ class ShellAskTest(unittest.TestCase):
                      "Don't git commit.", 'Edit without running any command scripts.'):
             with self.subTest(text=text):
                 self.assertEqual(advice.shell_items('claude', [text]), [])
+        self.read_setting.assert_not_called()
 
     def test_route_with_shell_or_unknown_gets_nothing(self):
         self.assertEqual(advice.shell_items('agy', ['Run the tests.']), [])
         with mock.patch.object(advice, 'route_has_shell', return_value=True):
             self.assertEqual(advice.shell_items('claude', ['Run the tests.']), [])
+        self.read_setting.assert_not_called()
+
+    def test_commands_on_at_all_listed_places_gives_no_advice(self):
+        self.read_setting.return_value = self._deployment_ok(
+            'opencode-developer',
+            deployment_setting.Assignment(
+                places=('run-1', 'run-2'),
+                overflow=None,
+                commands=frozenset({'run-1', 'run-2'}),
+            ),
+        )
+        self.assertEqual(advice.shell_items('opencode', ['Run the focused tests.']), [])
+
+    def test_commands_on_at_one_of_two_places_gives_advice(self):
+        self.read_setting.return_value = self._deployment_ok(
+            'opencode-developer',
+            deployment_setting.Assignment(
+                places=('run-1', 'run-2'),
+                overflow=None,
+                commands=frozenset({'run-1'}),
+            ),
+        )
+        items = advice.shell_items('opencode', ['Run the focused tests.'])
+        self.assertEqual([i['kind'] for i in items], ['ROUTE_NO_SHELL'])
+
+    def test_commands_on_with_overflow_place_without_commands_gives_no_advice(self):
+        self.read_setting.return_value = self._deployment_ok(
+            'opencode-developer',
+            deployment_setting.Assignment(
+                places=('run-1', 'run-2'),
+                overflow='run-3',
+                commands=frozenset({'run-1', 'run-2'}),
+            ),
+        )
+        self.assertEqual(advice.shell_items('opencode', ['Run the focused tests.']), [])
+
+    def test_absent_or_refused_deployment_setting_gives_advice(self):
+        for outcome in (
+            {'ok': True, 'code': 'DEPLOYMENT_ABSENT', 'setting': None},
+            {'ok': False, 'code': 'DEPLOYMENT_JSON_INVALID', 'setting': None},
+        ):
+            with self.subTest(code=outcome['code']):
+                self.read_setting.return_value = outcome
+                items = advice.shell_items('opencode', ['Run the focused tests.'])
+                self.assertEqual([i['kind'] for i in items], ['ROUTE_NO_SHELL'])
+        self.read_setting.side_effect = OSError('unreadable')
+        items = advice.shell_items('opencode', ['Run the focused tests.'])
+        self.assertEqual([i['kind'] for i in items], ['ROUTE_NO_SHELL'])
 
 
 class SizeTest(unittest.TestCase):
@@ -100,7 +167,11 @@ class CombinedRouteAdviceTest(unittest.TestCase):
                                      repair_packet=None, high_debug_task=None,
                                      read_path=['.claude/skills/x.md'],
                                      write_path=['.claude/skills/x.md'], cwd='/nonexistent')
-        items = task_submission_cli._scope_advice_items(args, store)
+        with mock.patch.object(
+            deployment_setting, 'read_deployment_setting',
+            return_value={'ok': True, 'code': 'DEPLOYMENT_ABSENT', 'setting': None},
+        ):
+            items = task_submission_cli._scope_advice_items(args, store)
         kinds = [i['kind'] for i in items]
         self.assertIn('ROUTE_PATH_DENIED', kinds)
         self.assertIn('ROUTE_NO_SHELL', kinds)

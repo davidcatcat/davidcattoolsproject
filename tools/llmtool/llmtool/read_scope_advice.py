@@ -840,6 +840,28 @@ def route_has_shell(provider):
     return None
 
 
+def _commands_on_at_all_listed_places(provider):
+    """True when deployment.json turns commands on at every listed place for provider's role."""
+    try:
+        from . import deployment_setting
+        from .worker_dispatch import worker_key_for
+        role = worker_key_for(provider)
+        if not role:
+            return False
+        result = deployment_setting.read_deployment_setting()
+        if (not isinstance(result, dict) or not result.get('ok') or
+                result.get('code') != 'DEPLOYMENT_OK'):
+            return False
+        setting = result.get('setting')
+        if setting is None:
+            return False
+        assignment = setting.assignment(role)
+        return bool(assignment.places) and all(
+            place in assignment.commands for place in assignment.places)
+    except Exception:
+        return False
+
+
 def shell_items(provider, texts):
     """The spec asks for a shell, test or Git step the route cannot do (#2503 PR-6 b)."""
     if route_has_shell(provider) is not False:
@@ -849,6 +871,8 @@ def shell_items(provider, texts):
                       if not _NEGATED.search(text[max(0, found.start() - 24):found.start()])),
                      None)
         if match:
+            if _commands_on_at_all_listed_places(provider):
+                return []
             return [item(ROUTE_NO_SHELL, None,
                          (provider + ' has no shell or Git; the spec asks: ' +
                           match.group(0))[:MAX_NOTE_CHARS])]
