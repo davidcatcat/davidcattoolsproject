@@ -122,13 +122,17 @@ def score(level, root):
     level_dir = root / "tools" / "llmtool" / "eval" / "gw_ladder" / level
     hidden_test = level_dir / "hidden_test.py"
     if not hidden_test.is_file():
-        return {"level": level, "result": "ERROR", "ran": 0, "failures": 0}
+        return {"level": level, "result": "ERROR", "ran": 0, "failures": 0,
+                "reason": "hidden test file missing"}
     with tempfile.TemporaryDirectory(prefix="gw-ladder-") as directory:
         result_path = os.path.join(directory, "result.json")
         command = [sys.executable, "-I", "-B", "-c", _HARNESS,
                    os.fspath(level_dir), result_path]
-        result, ran, failures, _reason = _run_tests(command, root, result_path)
-    return {"level": level, "result": result, "ran": ran, "failures": failures}
+        result, ran, failures, reason = _run_tests(command, root, result_path)
+    printed = {"level": level, "result": result, "ran": ran, "failures": failures}
+    if result == "ERROR":
+        printed["reason"] = reason
+    return printed
 
 
 def main(argv=None):

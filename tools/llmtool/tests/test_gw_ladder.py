@@ -100,7 +100,23 @@ class GwLadderTests(unittest.TestCase):
             "sys.stderr.flush()\n"
             "os._exit(0)\n")
         result = load_scorer().score("L1", root)
-        self.assertEqual(result, {"level": "L1", "result": "ERROR", "ran": 0, "failures": 0})
+        self.assertEqual(
+            result,
+            {"level": "L1", "result": "ERROR", "ran": 0, "failures": 0,
+             "reason": "test harness did not report a result"})
+        self.assertNotEqual(result["reason"], "")
+
+    def test_missing_hidden_test_is_error_with_reason(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = pathlib.Path(directory.name)
+        (root / "tools" / "llmtool" / "eval" / "gw_ladder" / "L1").mkdir(parents=True)
+        result = load_scorer().score("L1", root)
+        self.assertEqual(
+            result,
+            {"level": "L1", "result": "ERROR", "ran": 0, "failures": 0,
+             "reason": "hidden test file missing"})
+        self.assertNotEqual(result["reason"], "")
 
     def test_failing_hidden_test_is_fail_with_counts(self):
         root = self._level(
