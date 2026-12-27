@@ -70,9 +70,11 @@ def _refuse(code, successor=None, *, detail=None, holder=None, held_seconds=None
 
 
 # #2188 section 6: fields that a successor left by a delegate refused before its
-# first write still has empty. 'claims' covers both claim lists.
+# first write still has empty. 'claims' covers both claim lists and the check
+# repair of a project's Task (#5112).
 _EMPTY_SUCCESSOR_FIELDS = ('developer', 'completion', 'lineage',
-                           'review_repair_claims', 'review_dispatch_claim')
+                           'review_repair_claims', 'review_dispatch_claim',
+                           'project_check_repair')
 
 
 def _empty_successor(record, task_id):

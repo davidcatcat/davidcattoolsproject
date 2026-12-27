@@ -307,7 +307,8 @@ FIELDS = _FIELDS_V2_ROUTE_COMPLETION | frozenset((
     'published_pr', 'repair_cap_override', 'publish_operations',
     'review_exception', 'lineage', 'review_disputes', 'waiting', 'continues',
     'file_ops', 'file_ops_evidence', 'file_ops_reservation',
-    'start_failures', 'repair_packet', 'read_scope_advice', 'issue', 'merged_into'))
+    'start_failures', 'repair_packet', 'read_scope_advice', 'issue', 'merged_into',
+    'project_check_repair'))
 # #3560: the optional project binding the A13.1 binding rule
 # (task_project_binding.resolve_task_project_binding) reads: the project the
 # Task belongs to, the binding digest of that project's trust and the audit
@@ -616,6 +617,18 @@ _REVIEW_REPAIR_OPTIONAL_FIELDS = frozenset(('repair_task_id', 'family',
                                              'high_debug_report_sha256', 'high_debug_source_task',
                                              'pm_guidance'))
 _REVIEW_REPAIR_GUIDANCE_FIELDS = frozenset(('pm_session_id', 'recorded_at', 'sha256'))
+# #5112: the one repair of a project's Task after a failed declared local check,
+# recorded before its Developer starts. One entry, never a list, so a second
+# repair of this kind has no place to be written.
+PROJECT_CHECK_REPAIR_INVALID = 'PROJECT_CHECK_REPAIR_INVALID'
+PROJECT_CHECK_REPAIR_TRANSITION_INVALID = 'PROJECT_CHECK_REPAIR_TRANSITION_INVALID'
+_PROJECT_CHECK_REPAIR_FIELDS = frozenset((
+    'executor_task', 'head_sha', 'check', 'trust_digest', 'repair_task_id',
+    'packet_sha256', 'state', 'claimed_at'))
+# What a repeated start may write again while no Developer was started: the
+# user's trust file, and with it the failed check, can change in between.
+_PROJECT_CHECK_REPAIR_REFRESHED = frozenset(('check', 'trust_digest', 'packet_sha256'))
+_PROJECT_CHECK_NAME_MAX = 1024
 # #2367: the claims one repair family may store, numbered 1..N by 'attempt':
 # the policy repair bound (run_budget.MAX_REPAIR_ATTEMPTS, from policy.json)
 # plus one replaced (FAILED) retry claim. The floor keeps every record written
@@ -4223,6 +4236,53 @@ def _validate_abandonment(item, pm_session_id):
         _fail('TASK_ABANDONMENT_INVALID')
 
 
+def project_check_repair(record):
+    """The recorded check repair of this Task, or None when it has none (#5112).
+
+    Every reader goes through here. An entry that is not exactly one well-formed
+    entry is refused, so damage never reads as "no repair".
+    """
+    if type(record) is not dict:
+        _fail(PROJECT_CHECK_REPAIR_INVALID)
+    if 'project_check_repair' not in record:
+        return None
+    entry = record['project_check_repair']
+    if (type(entry) is not dict or set(entry) != _PROJECT_CHECK_REPAIR_FIELDS or
+            type(record.get('project_id')) is not str or
+            type(entry['executor_task']) is not str or
+            re.fullmatch(r'[a-z0-9][a-z0-9-]{0,95}', entry['executor_task']) is None or
+            type(entry['head_sha']) is not str or
+            re.fullmatch(r'[0-9a-f]{40}', entry['head_sha']) is None or
+            type(entry['check']) is not str or not entry['check'].strip() or
+            len(entry['check']) > _PROJECT_CHECK_NAME_MAX or
+            not entry['check'].isprintable() or
+            not _hex64(entry['trust_digest']) or not _hex64(entry['packet_sha256']) or
+            not _hex32(entry['repair_task_id']) or
+            entry['repair_task_id'] == record.get('task_id') or
+            entry['state'] not in ('CLAIMED', 'DISPATCHED') or
+            not _valid_utc_seconds(entry['claimed_at'])):
+        _fail(PROJECT_CHECK_REPAIR_INVALID)
+    return entry
+
+
+def _check_project_check_repair_write(current, changes):
+    """Admit only the first entry, its refresh before the start, and the start."""
+    if 'project_check_repair' not in changes:
+        return
+    old = project_check_repair(current)
+    new = project_check_repair(dict(current, **changes))
+    if old is None:
+        allowed = (new['state'] == 'CLAIMED' and 'published_pr' not in current and
+                   not current.get('review_repair_claims') and
+                   current.get('abandonment') is None)
+    else:
+        changed = {key for key in _PROJECT_CHECK_REPAIR_FIELDS if old[key] != new[key]}
+        allowed = (not changed or old['state'] == 'CLAIMED' and (
+            changed == {'state'} or changed <= _PROJECT_CHECK_REPAIR_REFRESHED))
+    if not allowed:
+        _fail(PROJECT_CHECK_REPAIR_TRANSITION_INVALID)
+
+
 def _validate_review_repair_claims(record):
     if 'review_repair_claims' in record:
         claims = record['review_repair_claims']
@@ -4349,6 +4409,10 @@ def _validate(record, *, strict=True, repository_pattern=None):
         keys.discard('merged_into')
         if not valid_merged_into(record['merged_into'], task_id=record.get('task_id')):
             _fail('TASK_MERGED_INTO_INVALID')
+    if 'project_check_repair' in keys:
+        # #5112: optional; a record without it stays valid and reads as before.
+        keys.discard('project_check_repair')
+        project_check_repair(record)
     if 'file_ops' in keys:
         keys.discard('file_ops')
         _validate_file_ops(record)
@@ -6618,6 +6682,9 @@ class TaskStore:
         if type(record) is dict and 'start_failures' in record:
             # #2188: appended to an existing Task by its START_RETRY write only.
             _fail('START_RETRY_INVALID')
+        if type(record) is dict and 'project_check_repair' in record:
+            # #5112: written to an existing Task only, before its Developer starts.
+            _fail(PROJECT_CHECK_REPAIR_TRANSITION_INVALID)
         if type(record) is dict and 'repair_packet' in record:
             # #2188: written once, in the update that sets developer from None.
             _fail('REPAIR_PACKET_IMMUTABLE')
@@ -6784,6 +6851,9 @@ class TaskStore:
                 _validate_review_repair_claims(record)
                 if any(item.get('repair_task_id') == task_id
                        for item in record.get('review_repair_claims', ())):
+                    return self._validated_read(record, raw)['task_id']
+                entry = project_check_repair(record)
+                if entry is not None and entry['repair_task_id'] == task_id:
                     return self._validated_read(record, raw)['task_id']
             return None
         finally:
@@ -10054,6 +10124,7 @@ class TaskStore:
                 elif (type(new_entries) is not list or len(new_entries) != len(old_entries) + 1 or
                         new_entries[:-1] != old_entries):
                     _fail('HIGH_DEBUG_IMMUTABLE')
+            _check_project_check_repair_write(current, changes)
             # #2188 design section 4: never changed or removed once written.
             _check_repair_packet_write(current, changes)
             from . import worker_dispatch

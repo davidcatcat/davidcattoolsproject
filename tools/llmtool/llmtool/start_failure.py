@@ -226,7 +226,7 @@ _NO_PROCESS_FIELDS = ('native_session_id', 'process_exit_code', 'stdout_sha256')
 # completion event, so it counts as an event (fail closed).
 _NO_PROGRESS_RECORD_FIELDS = (
     'completion_events', 'completion_event_tombstones', 'review_repair_claims',
-    'merge_attempt', 'abandonment', 'published_pr',
+    'merge_attempt', 'abandonment', 'published_pr', 'project_check_repair',
 )
 
 # Section 4: the repair packet rules of task_submission_cli._validate_repair_packet.
@@ -1454,3 +1454,15 @@ def repair_packet_matches(packet, claim, root, store=None, profile=_PROFILE_UNSE
         return _matches(packet, claim, root, store, profile) is True
     except Exception:
         return False
+
+
+def check_repair_packet_matches(packet, entry, root, store=None):
+    """True only when packet P is bound to the check repair entry of root R (#5112).
+
+    The entry has no pull request, review version or verdict comment, so the packet
+    must name none; the rules are those of a test-failure claim.
+    """
+    return type(entry) is dict and repair_packet_matches(
+        packet, {'pr': 0, 'executor_task': entry.get('executor_task'),
+                 'head_sha': entry.get('head_sha'), 'comment_id': None,
+                 'packet_sha256': entry.get('packet_sha256')}, root, store)

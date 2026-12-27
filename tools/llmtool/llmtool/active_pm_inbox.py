@@ -62,7 +62,7 @@ from .store_fingerprint import fingerprint_directory
 from .task_index import TaskStatusIndex, record_key
 from .task_store import (SSH_REMOTE_TEST, completion_source,
                          PM_NATIVE_SESSION_ID, PM_SESSION_ADOPTIONS_MAX, SESSION_ID, TASK_ID,
-                         TaskStoreConflict, scans_in_one_pass)
+                         TaskStoreConflict, scans_in_one_pass, valid_merged_into)
 
 DEFAULT_WAIT_SECONDS = 540
 MAX_WAIT_SECONDS = 3600
@@ -462,6 +462,12 @@ def _closed(record):
             (type(line) is dict and line.get('state') == 'CLOSED'))
 
 
+def _closed_repair(record):
+    """True for a repair Task closed because its work went into a merged PR (#5112)."""
+    return ('repair_packet' in record and
+            valid_merged_into(record.get('merged_into'), task_id=record.get('task_id')))
+
+
 def _higher_formal_claim(record, claim):
     """True when a formal claim with a higher version exists on this PR and head.
 
@@ -503,7 +509,7 @@ def _terminal_event_answered(record, event, answered):
     ``answered`` holds the IDs of Tasks continued by one successor or whose
     repair claim has a later retry claim.
     """
-    if _closed(record):
+    if _closed(record) or _closed_repair(record):
         return True
     if _terminal_kind(event) == 'developer':
         if record['task_id'] in answered:
@@ -524,7 +530,7 @@ def _terminal_bindings(record, answered):
     """The event bindings of this Task's unanswered terminal states."""
     from .task_submission_cli import _active_pm_handoff
 
-    if _closed(record):
+    if _closed(record) or _closed_repair(record):
         return []
     bindings = []
     developer = record.get('developer')
@@ -599,7 +605,8 @@ def _terminal_summary(record):
              any(claim.get('state') == 'UNKNOWN' for claim in _review_claims(record)))
     unacked = any(event.get('state') != 'ACKED' and _terminal_kind(event) is not None
                   for event in record.get('completion_events', []))
-    candidate = ((unacked or (ended and not _closed(record))) and
+    candidate = ((unacked or (ended and not _closed(record) and
+                              not _closed_repair(record))) and
                  record.get('schema_version') == 2 and _active_pm_runtime(record))
     continued = record.get('continues') if record.get('abandonment') is None else None
     claims = record.get('review_repair_claims', [])
@@ -786,6 +793,9 @@ def _inbox(store, session_key, *, reconcile):
         records = [changed.pop(record['task_id'], record) for record in records]
         records.extend(changed.values())
     for record in records:
+        if _closed_repair(record):
+            # Finished together with its Task; no open work of its own.
+            continue
         handoff = _active_pm_handoff(record)
         if handoff is not None:
             if not reconcile:
