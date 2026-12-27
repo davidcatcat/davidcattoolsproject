@@ -11,7 +11,7 @@ Facts use Python names; the command line uses TreeGuard's hyphenated spelling:
     create          name, path, branch, base (40-character commit id)
     retire-plan     name, optional generation, integrated_into, regenerable, expected_head
     retire-execute  retire-plan facts plus digest, backup_to, optional remove_seconds
-    rebind          name
+    rebind          name, optional moved_computer
     verify          name
     status          name
     repair          name
@@ -74,6 +74,10 @@ def _positive_integer(value: Any) -> bool:
     return type(value) is int and value >= 1
 
 
+def _boolean(value: Any) -> bool:
+    return type(value) is bool
+
+
 def _paths(value: Any) -> bool:
     return isinstance(value, (list, tuple)) and all(_text(path) for path in value)
 
@@ -98,7 +102,7 @@ _SPECS = {
     ),
     "rebind": (
         (("name", _text),),
-        (),
+        (("moved_computer", _boolean),),
     ),
     "verify": (
         (("name", _text),),
@@ -169,6 +173,8 @@ def build_arguments(operation: Any, facts: Any) -> Union[List[str], Refusal]:
         arguments.extend(("--digest", facts["digest"],
                           "--backup-to", facts["backup_to"]))
         return arguments
+    if operation == "rebind" and facts.get("moved_computer", False):
+        return ["rebind", facts["name"], "--moved-computer"]
     if operation in ("rebind", "verify", "status", "repair"):
         return [operation, facts["name"]]
     return ["reconcile"]

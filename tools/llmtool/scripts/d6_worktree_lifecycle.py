@@ -3117,9 +3117,10 @@ def _mark_retain_blocked(record_path, record, reasons, note="", action="Retire")
 REBIND_STATES = frozenset(("ACTIVE", "REPAIR", "RETIRE_READY", "INTEGRATED"))
 
 
-def _treeguard_rebind(canonical_root, task_id, result):
+def _treeguard_rebind(canonical_root, task_id, result, moved_computer=False):
     step, = _llmtool_modules(("treeguard_rebound",), "D6_TREEGUARD_REBIND_UNAVAILABLE")
-    reply = _treeguard_command(canonical_root, "rebind", {"name": task_id})
+    reply = _treeguard_command(canonical_root, "rebind", dict(
+        {"name": task_id}, **({"moved_computer": True} if moved_computer else {})))
     decision = step.decide(reply.verdict, reply.code, reply.fields)
     if decision.outcome == step.REBOUNDED:
         return
@@ -3132,13 +3133,18 @@ def _treeguard_rebind(canonical_root, task_id, result):
 
 
 def rebind_device_tasks(*, canonical_root, task_ids, execute=False,
-                        workspace_root=None):
+                        workspace_root=None, moved_computer=False):
     """Audit and optionally repair only a D6 record's changed device number.
 
     Only a record with the TreeGuard mark is rebound, and TreeGuard rebinds
     its own record before the D6 record is replaced. A record without the
     mark predates TreeGuard and is refused with ``TREEGUARD_PREDATES``
     before any other check; nothing is changed.
+
+    ``moved_computer`` also accepts a changed inode, for worktrees whose files
+    were copied to another computer. The device must still differ, so a
+    directory replaced on the same disk stays refused, and every other check
+    is the same.
     """
     trust = _load_trust()
     if (not task_ids or len(task_ids) != len(set(task_ids)) or
@@ -3220,7 +3226,7 @@ def rebind_device_tasks(*, canonical_root, task_ids, execute=False,
         if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
             return "D6_REBIND_PATH_MISMATCH", None
         identity = record["physical_identity"]
-        if info.st_ino != identity["inode"]:
+        if info.st_ino != identity["inode"] and not moved_computer:
             return "D6_REBIND_INODE_MISMATCH", None
         if info.st_uid != identity["uid"] or info.st_uid != os.getuid():
             return "D6_REBIND_UID_MISMATCH", None
@@ -3269,24 +3275,33 @@ def rebind_device_tasks(*, canonical_root, task_ids, execute=False,
                 new_device = current[1].st_dev
                 result.update(root=str(current[0]), old_device=old_device,
                               new_device=new_device)
+                old_inode = record["physical_identity"]["inode"]
+                new_inode = current[1].st_ino
+                if moved_computer:
+                    result.update(old_inode=old_inode, new_inode=new_inode)
                 if execute:
                     updated = dict(record)
                     identity = dict(record["physical_identity"])
                     identity["device"] = new_device
+                    identity["inode"] = new_inode
                     updated["physical_identity"] = identity
                     evidence = "device rebind %s->%s at %s" % (
                         old_device, new_device, _now())
+                    if moved_computer:
+                        evidence += " (moved computer, inode %s->%s)" % (old_inode, new_inode)
                     if current[2] != record["head_sha"]:
                         evidence += " (worktree HEAD %s ahead of record)" % current[2]
                     updated["evidence_refs"] = list(record["evidence_refs"]) + [
                         evidence]
                     _replace_record(record_path, updated, before_replace=lambda:
-                                    _treeguard_rebind(canonical_root, task_id, result))
+                                    _treeguard_rebind(canonical_root, task_id, result,
+                                                      moved_computer))
                     confirmed = _read_registry_record(record_path)
                     verify_reason, _ = assess(task_id, confirmed,
                                               require_device_mismatch=False)
                     if (verify_reason or
                             confirmed.get("physical_identity", {}).get("device") != new_device or
+                            confirmed["physical_identity"].get("inode") != new_inode or
                             confirmed.get("evidence_refs", [])[-1:] !=
                             updated["evidence_refs"][-1:]):
                         _stop("D6_REBIND_CONFIRMATION_FAILED")
@@ -4255,6 +4270,9 @@ def _main(argv=None):
                         help="audit this task's device-only identity change (repeatable); dry run by default")
     parser.add_argument("--execute-approved-rebind", action="store_true",
                         help="write audited device-only D6 record rebinds")
+    parser.add_argument("--moved-computer", action="store_true",
+                        help="with --rebind-device-task-id: also accept a new inode, "
+                             "for worktrees copied to another computer")
     parser.add_argument("--squash-evidence", action="append",
                         metavar="TASK_ID=PR_HEAD_SHA:SQUASH_SHA",
                         help="merged squash PR: final PR head and its commit on origin/main")
@@ -4309,6 +4327,8 @@ def _main(argv=None):
     if args.owner_approved_discard and args.retire_task_id is None:
         _stop("D6_TASK_INPUT_INVALID")
     try:
+        if args.moved_computer and args.rebind_device_task_id is None:
+            _stop("D6_TASK_INPUT_INVALID")
         trust = _load_trust() if args.project is None else _own_trust_for_project()
         if args.trust_sha256 is not None and (
                 trust is None or args.trust_sha256 != trust["sha256"]):
@@ -4362,7 +4382,8 @@ def _main(argv=None):
             return 0 if rebind_device_tasks(
                 canonical_root=args.repo_root,
                 task_ids=args.rebind_device_task_id,
-                execute=args.execute_approved_rebind) else 1
+                execute=args.execute_approved_rebind,
+                moved_computer=args.moved_computer) else 1
         if args.execute_approved_rebind:
             _stop("D6_TASK_INPUT_INVALID")
         if args.bind_native_session_task_id is not None:

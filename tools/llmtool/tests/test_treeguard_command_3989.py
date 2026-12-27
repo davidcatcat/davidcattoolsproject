@@ -94,6 +94,15 @@ class AcceptedOperationsTests(unittest.TestCase):
         parsed = self.parse(arguments)
         self.assertEqual((parsed.command, parsed.name), ("rebind", "task1"))
 
+    def test_rebind_of_a_moved_computer_is_accepted(self):
+        arguments = build("rebind", {"name": "task1", "moved_computer": True})
+        self.assertEqual(arguments, ["rebind", "task1", "--moved-computer"])
+        self.assertTrue(self.parse(arguments).moved_computer)
+        self.assertEqual(build("rebind", {"name": "task1", "moved_computer": False}),
+                         ["rebind", "task1"])
+        self.assertRefusal(build("rebind", {"name": "task1", "moved_computer": 1}),
+                           treeguard_command.MALFORMED_FACT, "moved_computer")
+
     def test_worktree_name_commands_are_accepted(self):
         for operation in ("verify", "status", "repair"):
             with self.subTest(operation=operation):

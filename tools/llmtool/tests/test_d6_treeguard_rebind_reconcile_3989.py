@@ -23,24 +23,27 @@ class TreeGuardMaintenanceTests(TreeGuardFixture, unittest.TestCase):
         self.local = self.registry / (self.task + ".json")
         self.guard = self.source / ".git" / "treeguard" / self.local.name
 
-    def change_device(self):
+    def change_device(self, *, inode=0):
         old = self.root.stat().st_dev + 1
         record = self._record(self.task)
         record["physical_identity"]["device"] = old
+        record["physical_identity"]["inode"] += inode
         self.local.write_text(json.dumps(record))
         if self.guard.exists():
             # Model a valid pre-reboot record, including TreeGuard's content digest.
             guard = json.loads(self.guard.read_text())
             guard["device"] = old
+            guard["inode"] += inode
             del guard["digest"]
             guard["digest"] = hashlib.sha256(json.dumps(guard, sort_keys=True).encode()).hexdigest()
             self.guard.write_text(json.dumps(guard))
 
-    def rebind(self, execute=True):
+    def rebind(self, execute=True, **options):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             ok = lifecycle.rebind_device_tasks(
-                canonical_root=self.source, task_ids=[self.task], execute=execute)
+                canonical_root=self.source, task_ids=[self.task], execute=execute,
+                **options)
         result = json.loads(output.getvalue())
         self.assertEqual(ok, result["result"] in ("READY", "REBOUND"))
         return result
@@ -68,6 +71,42 @@ class TreeGuardMaintenanceTests(TreeGuardFixture, unittest.TestCase):
         device = self.root.stat().st_dev
         self.assertEqual(self._record(self.task)["physical_identity"]["device"], device)
         self.assertEqual(json.loads(self.guard.read_text())["device"], device)
+
+    def test_real_rebind_of_a_moved_computer_needs_the_option(self):
+        self.prepare()
+        self.change_device(inode=1)
+        before = self.local.read_bytes(), self.guard.read_bytes()
+        self.assertEqual(self.rebind()["reasons"], ["D6_REBIND_INODE_MISMATCH"])
+        info = self.root.stat()
+        ready = self.rebind(False, moved_computer=True)
+        self.assertEqual((ready["result"], ready["old_inode"], ready["new_inode"]),
+                         ("READY", info.st_ino + 1, info.st_ino))
+        self.assertEqual((self.local.read_bytes(), self.guard.read_bytes()), before)
+        result = self.rebind(moved_computer=True)
+        self.assertEqual(result["result"], "REBOUND", result)
+        record = self._record(self.task)
+        guard = json.loads(self.guard.read_text())
+        self.assertEqual((record["physical_identity"]["device"],
+                          record["physical_identity"]["inode"]), (info.st_dev, info.st_ino))
+        self.assertEqual((guard["device"], guard["inode"]), (info.st_dev, info.st_ino))
+        self.assertIn("(moved computer, inode", record["evidence_refs"][-1])
+
+    def test_a_directory_replaced_on_the_same_disk_stays_refused(self):
+        self.prepare()
+        record = self._record(self.task)
+        record["physical_identity"]["inode"] += 1
+        self.local.write_text(json.dumps(record))
+        with patch.object(lifecycle, "_treeguard_run") as run:
+            self.assertEqual(self.rebind(moved_computer=True)["reasons"],
+                             ["D6_REBIND_DEVICE_UNCHANGED"])
+            run.assert_not_called()
+        self.assertEqual(self._record(self.task), record)
+
+    def test_moved_computer_without_rebind_is_refused(self):
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors), contextlib.redirect_stdout(errors):
+            self.assertNotEqual(lifecycle._main(["--moved-computer"]), 0)
+        self.assertIn("D6_TASK_INPUT_INVALID", errors.getvalue())
 
     def test_rebind_failure_keeps_local_record(self):
         self.prepare()
