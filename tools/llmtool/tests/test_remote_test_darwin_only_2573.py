@@ -5,6 +5,7 @@ so the remote script counts it as FAIL although nothing failed. These tests
 drive the real module selection, receipt coverage and advance status code.
 """
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,6 +19,46 @@ try:
 except ImportError:
     import test_remote_test as remote_fixtures
     from test_task_advance import base_record, d6, remote_receipt
+
+
+_temp_home_dir = None
+_temp_home_env = None
+
+
+def setUpModule():
+    global _temp_home_dir, _temp_home_env
+    _temp_home_dir = tempfile.TemporaryDirectory()
+    try:
+        home = Path(_temp_home_dir.name).resolve()
+        state_home = home / 'state'
+        config_home = home / 'config'
+        state_home.mkdir(mode=0o700)
+        config_home.mkdir(mode=0o700)
+        _temp_home_env = patch.dict(
+            os.environ,
+            {
+                'HOME': str(home),
+                'XDG_STATE_HOME': str(state_home),
+                'XDG_CONFIG_HOME': str(config_home),
+            },
+        )
+        _temp_home_env.start()
+    except BaseException:
+        _temp_home_dir.cleanup()
+        _temp_home_dir = None
+        raise
+
+
+def tearDownModule():
+    global _temp_home_dir, _temp_home_env
+    try:
+        if _temp_home_env is not None:
+            _temp_home_env.stop()
+            _temp_home_env = None
+    finally:
+        if _temp_home_dir is not None:
+            _temp_home_dir.cleanup()
+            _temp_home_dir = None
 
 
 NATIVE = 'test_review_authority_native'

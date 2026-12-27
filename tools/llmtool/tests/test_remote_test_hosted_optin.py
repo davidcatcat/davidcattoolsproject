@@ -3,6 +3,7 @@
 import argparse
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -18,14 +19,55 @@ except ImportError:
     review_trust_fixture = None
 
 
+_temp_home_dir = None
+_temp_home_env = None
+
+
 def setUpModule():
-    if review_trust_fixture is not None:
-        review_trust_fixture.start_module()
+    global _temp_home_dir, _temp_home_env
+    _temp_home_dir = tempfile.TemporaryDirectory()
+    try:
+        home = Path(_temp_home_dir.name).resolve()
+        state_home = home / 'state'
+        config_home = home / 'config'
+        state_home.mkdir(mode=0o700)
+        config_home.mkdir(mode=0o700)
+        _temp_home_env = patch.dict(
+            os.environ,
+            {
+                'HOME': str(home),
+                'XDG_STATE_HOME': str(state_home),
+                'XDG_CONFIG_HOME': str(config_home),
+            },
+        )
+        _temp_home_env.start()
+        try:
+            if review_trust_fixture is not None:
+                review_trust_fixture.start_module()
+        except BaseException:
+            _temp_home_env.stop()
+            _temp_home_env = None
+            raise
+    except BaseException:
+        _temp_home_dir.cleanup()
+        _temp_home_dir = None
+        raise
 
 
 def tearDownModule():
-    if review_trust_fixture is not None:
-        review_trust_fixture.stop_module()
+    global _temp_home_dir, _temp_home_env
+    try:
+        if review_trust_fixture is not None:
+            review_trust_fixture.stop_module()
+    finally:
+        try:
+            if _temp_home_env is not None:
+                _temp_home_env.stop()
+                _temp_home_env = None
+        finally:
+            if _temp_home_dir is not None:
+                _temp_home_dir.cleanup()
+                _temp_home_dir = None
 
 
 SHA = 'a' * 40

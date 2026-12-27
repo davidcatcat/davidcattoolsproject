@@ -129,16 +129,63 @@ import review_trust_fixture
 import worker_policy_fixture
 
 
+_temp_home_dir = None
+_temp_home_env = None
+
+
 def setUpModule():
-    review_trust_fixture.start_module()
-    # #1692: every class in this module sees the shared all-ALLOWED test
-    # policy, never the live worker-dispatch.json.
-    worker_policy_fixture.start_module()
+    global _temp_home_dir, _temp_home_env
+    _temp_home_dir = tempfile.TemporaryDirectory()
+    try:
+        home = Path(_temp_home_dir.name).resolve()
+        state_home = home / 'state'
+        config_home = home / 'config'
+        state_home.mkdir(mode=0o700)
+        config_home.mkdir(mode=0o700)
+        _temp_home_env = patch.dict(
+            os.environ,
+            {
+                'HOME': str(home),
+                'XDG_STATE_HOME': str(state_home),
+                'XDG_CONFIG_HOME': str(config_home),
+            },
+        )
+        _temp_home_env.start()
+        try:
+            review_trust_fixture.start_module()
+            try:
+                # #1692: every class in this module sees the shared all-ALLOWED test
+                # policy, never the live worker-dispatch.json.
+                worker_policy_fixture.start_module()
+            except BaseException:
+                review_trust_fixture.stop_module()
+                raise
+        except BaseException:
+            _temp_home_env.stop()
+            _temp_home_env = None
+            raise
+    except BaseException:
+        _temp_home_dir.cleanup()
+        _temp_home_dir = None
+        raise
 
 
 def tearDownModule():
-    worker_policy_fixture.stop_module()
-    review_trust_fixture.stop_module()
+    global _temp_home_dir, _temp_home_env
+    try:
+        worker_policy_fixture.stop_module()
+    finally:
+        try:
+            review_trust_fixture.stop_module()
+        finally:
+            try:
+                if _temp_home_env is not None:
+                    _temp_home_env.stop()
+                    _temp_home_env = None
+            finally:
+                if _temp_home_dir is not None:
+                    _temp_home_dir.cleanup()
+                    _temp_home_dir = None
 
 
 class FakeClient:
