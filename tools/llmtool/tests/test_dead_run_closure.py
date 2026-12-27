@@ -7,6 +7,7 @@ pure: the module reads the records it is given and writes nothing.
 
 import copy
 import unittest
+from datetime import datetime, timezone
 from unittest import mock
 
 from llmtool import dead_run_closure as closure
@@ -75,6 +76,32 @@ class DeadRunClosureTests(unittest.TestCase):
             execution={'cleanup_status': 'CONFIRMED'}))
         result = closure.dead_run_closure([record], PM)
         self.assertEqual(result['safe_to_end'], [task_id])
+
+    def test_an_old_local_run_is_over_only_without_any_sign_of_a_remote_place(self):
+        task_id = _task_id('d')
+
+        def decide(changes, **record_changes):
+            developer = _developer(
+                state='DEVELOPER_OUTCOME_UNKNOWN', timeout_seconds=600,
+                created_at='2026-01-01T00:00:00Z', **changes)
+            return closure.dead_run_closure(
+                [_record(task_id, developer=developer, **record_changes)], PM,
+                removed_worktrees={task_id},
+                now=datetime(2026, 1, 2, tzinfo=timezone.utc))
+
+        for changes in ({}, {'run_place': {'where': 'MAC'}}):
+            with self.subTest(changes=changes):
+                self.assertEqual(decide(changes)['safe_to_end'], [task_id])
+        for changes in ({'run_place': None}, {'stopped_run': {}},
+                        {'error_code': 'REMOTE_PROCESS_CLEANUP_UNCONFIRMED'},
+                        {'error_code': 'OPENCODE_INTERRUPTED'},
+                        {'stderr_excerpt': 'llmtool run host: host-one'}):
+            with self.subTest(changes=changes):
+                self.assertEqual(_reason(decide(changes), task_id),
+                                 closure.RUN_OUTCOME_UNKNOWN)
+        # The other conditions still apply to such a run.
+        self.assertEqual(_reason(decide({}, published_pr={'pr': 12}), task_id),
+                         closure.PUBLISHED_PR)
 
     def test_a_finished_run_that_stored_a_result_is_left_out(self):
         task_id = _task_id('e')

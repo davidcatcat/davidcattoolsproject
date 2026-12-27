@@ -9,7 +9,8 @@ A Task is named only when all of these hold:
 
 * its Developer run has finished and stored no result. A pending or dispatching
   run is still running. A DEVELOPER_OUTCOME_UNKNOWN run is over only when its
-  recorded cleanup is CONFIRMED; otherwise its outcome is unknown. A
+  recorded cleanup is CONFIRMED, or when it is an old run on this machine
+  whose worktree is gone (below); otherwise its outcome is unknown. A
   DEVELOPER_RESPONDED run, or any finished run holding an artifact (or an
   artifact digest), stored a result;
 * it has no ``published_pr``, no ``merge_attempt`` and neither a review claim
@@ -25,12 +26,21 @@ A Task is named only when all of these hold:
 * it is not already ended (abandoned, merged, or a valid ``merged_into``);
 * it belongs to the given PM session.
 
+An outcome-unknown run without a confirmed cleanup also counts as over when the
+caller lists its Task in ``removed_worktrees`` and gives the time ``now``, its
+record names no remote place, and it is older than the stale-run limit of
+``idle_route_reminder``. The caller lists a Task there only when it was named on
+the command line, its PM session is another one that is shown gone, and its
+worktree is recorded as removed and is absent. A fact that is missing or cannot
+be read leaves the run out as RUN_OUTCOME_UNKNOWN.
+
 The answer is independent of input order and no input record is changed. A
 record that cannot be judged is left out, counted in ``doubt``, and does not
 stop the other records from being judged.
 
-``dead_run_closure(records, pm_session)`` accepts a list of Task record dicts or
-a ``{task_id: record}`` mapping and returns::
+``dead_run_closure(records, pm_session, removed_worktrees=(), now=None)``
+accepts a list of Task record dicts or a ``{task_id: record}`` mapping and
+returns::
 
     {'pm_session_id', 'safe_to_end', 'end', 'left_out', 'doubt', 'scanned'}
 
@@ -48,6 +58,13 @@ _FINISHED_STATES = frozenset((
     'DEVELOPER_OUTPUT_REJECTED', 'BLOCKED'))
 _OUTCOME_UNKNOWN = 'DEVELOPER_OUTCOME_UNKNOWN'
 _RESPONDED = 'DEVELOPER_RESPONDED'
+# Fields that only a run on a remote host has.
+_REMOTE_ONLY_FIELDS = ('stopped_run', 'sandbox_evidence', 'practice_repository')
+# The OpenCode ends that record no place when a remote call was cut short, so
+# without a recorded place they do not show a run on this machine.
+_PLACE_UNSURE_CODES = frozenset((
+    'OPENCODE_INTERRUPTED', 'OPENCODE_HOST_TERMINATED', 'OPENCODE_ADAPTER_UNKNOWN'))
+_HOST_LINE = 'llmtool run host: '
 _HEX32 = re.compile(r'[0-9a-f]{32}')
 
 RUN_NOT_FINISHED = 'RUN_NOT_FINISHED'
@@ -124,7 +141,38 @@ def _links(records):
     return continued, repaired, replaced
 
 
-def _developer_reason(developer):
+def _ran_on_this_machine(developer):
+    """True when the run's record names no remote place.
+
+    A recorded place decides alone. A record without one (written before the
+    field existed, or by an end that could not tell) must carry no other sign
+    of a remote run.
+    """
+    from . import developer_run_place
+    if developer_run_place.FIELD in developer:
+        return developer[developer_run_place.FIELD] == developer_run_place.mac()
+    if any(name in developer for name in _REMOTE_ONLY_FIELDS):
+        return False
+    code = developer.get('error_code')
+    if type(code) is str and (code.startswith('REMOTE_') or code in _PLACE_UNSURE_CODES):
+        return False
+    excerpt = developer.get('stderr_excerpt')
+    return not (type(excerpt) is str and excerpt.startswith(_HOST_LINE) and
+                not excerpt.startswith(_HOST_LINE + 'the Mac'))
+
+
+def _old_local_run(developer, now):
+    """True when the run was on this machine and is past the stale-run limit."""
+    try:
+        from .idle_route_reminder import _age_limit
+        age = _age_limit(developer)
+        return (bool(age) and now - age[0] > age[1] and
+                _ran_on_this_machine(developer))
+    except Exception:
+        return False
+
+
+def _developer_reason(developer, worktree_removed=False, now=None):
     """The reason the Developer side is not a dead finished run, or None."""
     if developer is None:
         return NO_DEVELOPER
@@ -135,8 +183,9 @@ def _developer_reason(developer):
         return RUN_NOT_FINISHED
     if state == _OUTCOME_UNKNOWN:
         execution = developer.get('execution')
-        if (type(execution) is not dict or
-                execution.get('cleanup_status') != 'CONFIRMED'):
+        if ((type(execution) is not dict or
+                execution.get('cleanup_status') != 'CONFIRMED') and
+                not (worktree_removed and _old_local_run(developer, now))):
             return RUN_OUTCOME_UNKNOWN
     elif state not in _FINISHED_STATES:
         return DOUBT
@@ -211,7 +260,8 @@ def _refusal_evidence(record):
         return False
 
 
-def _reason(record, pm_session, continued, repaired, replaced, records_by_id=None):
+def _reason(record, pm_session, continued, repaired, replaced, records_by_id=None,
+            removed_worktrees=(), now=None):
     """(task_id or None, reason or None) for one given record."""
     records_by_id = records_by_id or {}
     if type(record) is not dict:
@@ -226,7 +276,8 @@ def _reason(record, pm_session, continued, repaired, replaced, records_by_id=Non
             return task_id, ALREADY_ENDED
         if _refusal_evidence(record):
             return task_id, REFUSAL_EVIDENCE
-        developer_reason = _developer_reason(record.get('developer'))
+        developer_reason = _developer_reason(
+            record.get('developer'), task_id in removed_worktrees, now)
         if developer_reason is not None:
             return task_id, developer_reason
         if record.get('published_pr') is not None:
@@ -255,8 +306,12 @@ def _reason(record, pm_session, continued, repaired, replaced, records_by_id=Non
         return task_id, DOUBT
 
 
-def dead_run_closure(records, pm_session):
-    """Name the Tasks of ``pm_session`` that are safe to end as a group."""
+def dead_run_closure(records, pm_session, removed_worktrees=(), now=None):
+    """Name the Tasks of ``pm_session`` that are safe to end as a group.
+
+    ``removed_worktrees`` and ``now`` are the caller's facts for an old
+    outcome-unknown run on this machine (see the module text).
+    """
     if type(pm_session) is not str or not pm_session:
         raise ValueError('invalid PM session')
     given = _as_records(records)
@@ -270,7 +325,7 @@ def dead_run_closure(records, pm_session):
     safe_to_end, left_out = [], []
     for record in given:
         task_id, reason = _reason(record, pm_session, continued, repaired,
-                                  replaced, records_by_id)
+                                  replaced, records_by_id, removed_worktrees, now)
         if reason is None:
             safe_to_end.append(task_id)
         else:

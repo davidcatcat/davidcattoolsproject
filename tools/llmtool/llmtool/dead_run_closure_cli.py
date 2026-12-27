@@ -7,17 +7,26 @@ nothing. With ``--execute`` it ends each named Task through the same
 abandonment and worktree handling as ``task abandon``, one Task at a time. A
 Task that changed after it was named, or that fails to end, is reported with
 its code and never stops the others; the command then exits 1.
+
+For another PM session that is shown gone, a Task named by the caller whose run
+has an unknown outcome can be ended too: this module then reads whether the
+Task's worktree is recorded as removed and is absent, and ``dead_run_closure``
+decides with that fact, the run's place and its age.
 """
 
 import io
 import json
+import os
+from pathlib import Path
 import re
 from types import SimpleNamespace
 
 from .errors import LLMToolError
 from . import active_pm_inbox
 from . import dead_run_closure
+from . import idle_route_reminder
 from . import pm_caller, pm_session_liveness
+from . import task_end_worktrees
 from . import task_submission_cli
 from .task_store import TaskStore
 
@@ -95,6 +104,33 @@ def _read_records(store):
         if type(record) is dict:
             records[task_id] = record
     return records, unreadable
+
+
+def _worktree_removed(record):
+    """True when the lifecycle record of every Developer worktree the Task names
+    says removed and its folder is absent; any doubt is False."""
+    try:
+        developer = record['developer']
+        holders = (record.get('completion'), developer,
+                   developer.get('direct_result_callback'))
+        names = [holder['executor_task_id'] for holder in holders
+                 if holder is not None and 'executor_task_id' in holder]
+        common_dir = task_submission_cli._task_worktree_evidence(record)['common_dir']
+        if (not names or not os.path.isabs(common_dir) or
+                os.path.basename(common_dir) != '.git'):
+            return False
+        for name in names:
+            if not task_end_worktrees._safe_name(name):
+                return False
+            stored = task_end_worktrees._read_registry_record(
+                Path(common_dir) / task_end_worktrees.REGISTRY_DIR_NAME / (name + '.json'))
+            if (not task_end_worktrees._valid_registration(stored, name) or
+                    stored.get('project_id') != record.get('project_id') or
+                    not task_end_worktrees._already_gone(stored)):
+                return False
+        return True
+    except Exception:
+        return False
 
 
 def _session_report(report, records, pm_session, unreadable):
@@ -220,18 +256,23 @@ def run_task_dead_run_closure(args, *, store=None, stdout=None):
         task_submission_cli._print({'code': refusal}, stdout=stdout)
         return 1
     records, unreadable = _read_records(store)
+    requested = _requested_tasks(args)
+    removed_worktrees = frozenset()
     if caller != pm_session:
         targets = [record for record in records.values()
                    if record.get('pm_session_id') == pm_session]
         if not pm_session_liveness.session_shown_gone(pm_session, targets):
             task_submission_cli._print({'code': SESSION_NOT_GONE}, stdout=stdout)
             return 1
-    requested = _requested_tasks(args)
+        removed_worktrees = frozenset(
+            task_id for task_id in requested or ()
+            if task_id in records and _worktree_removed(records[task_id]))
     if execute and not requested:
         task_submission_cli._print({'code': 'DEAD_RUN_CLOSURE_TASKS_REQUIRED'}, stdout=stdout)
         return 1
     decision = dead_run_closure.dead_run_closure(
-        list(records.values()), pm_session)
+        list(records.values()), pm_session,
+        removed_worktrees=removed_worktrees, now=idle_route_reminder._now())
     report = _session_report(decision, records, pm_session, unreadable)
     result = _report(report, pm_session, execute, requested,
                      decision_left_out=decision['left_out'])
