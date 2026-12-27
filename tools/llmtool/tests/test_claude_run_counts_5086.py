@@ -98,16 +98,29 @@ class RunCountsTests(_Case):
                     self.counts(_stream(_call('Read', file_path='src.py'), num_turns=turns)),
                     {'read_calls': 1, 'files_read': 1, 'search_calls': 0})
 
-    def test_a_stream_without_read_calls_counts_zero(self):
-        self.assertEqual(self.counts(_stream(_call('Edit', file_path='src.py'))),
-                         {'turns': 3, 'read_calls': 0, 'files_read': 0, 'search_calls': 0})
+    def test_a_stream_with_a_search_and_no_read_counts_zero_reads(self):
+        self.assertEqual(self.counts(_stream(_call('Glob', pattern='*.py'))),
+                         {'turns': 3, 'read_calls': 0, 'files_read': 0, 'search_calls': 1})
+
+    def test_a_stream_with_only_other_calls_leaves_the_read_counts_out(self):
+        # The collector drops the Edit event, so only the result object is left.
+        stdout = _stream(_call('Edit', file_path='src.py'))
+        route = claude_module.ClaudeRoute({})
+        collector = route.stdout_collector()
+        collector.feed(stdout)
+        kept = collector.finish()
+        self.assertEqual([json.loads(line)['type'] for line in kept.splitlines()], ['result'])
+        route.parse_output(kept, b'', '')
+        self.assertEqual(route.run_counts(), {'turns': 3})
+        self.assertEqual(self.counts(stdout), {'turns': 3})
 
     def test_no_event_stream_leaves_the_read_counts_out(self):
-        collect = claude_module._collect_run_counts
-        self.assertEqual(collect([], {'num_turns': 3}, '/d6'), {'turns': 3})
-        self.assertEqual(collect([], {}, '/d6'), {})
-        with patch.object(claude_module.ClaudeRoute, 'run_counts', return_value={}):
-            self.assertIsNone(self.counts(_stream()))
+        self.assertEqual(self.counts(wiring._cli()), {'turns': 3})
+        self.assertIsNone(self.counts(wiring._cli(num_turns=wiring._DROP)))
+        # An init event alone, not filtered, is no event with a tool call.
+        route = claude_module.ClaudeRoute({})
+        route.parse_output(_stream(), b'', '')
+        self.assertEqual(route.run_counts(), {'turns': 3})
 
     def test_a_count_above_the_limit_is_left_out(self):
         with patch.object(claude_module, 'MAX_RUN_COUNT', 1):

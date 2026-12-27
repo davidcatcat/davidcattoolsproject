@@ -209,36 +209,40 @@ def _collect_run_counts(events, fields, root):
 
     ``turns`` comes from ``fields`` (cli_run_fields). ``read_calls``,
     ``files_read`` (different files) and ``search_calls`` (Glob and Grep
-    together) come from the parsed event stream: the stream's filters keep
-    every such call, so none in it is a true zero. No events at all give no
-    read count. A host path outside the run directory arrives as one fixed
-    placeholder, so with two or more such reads the number of different files
-    is not known and is left out. So is a count above MAX_RUN_COUNT.
+    together) are given only when at least one assistant event with a tool
+    call arrived. Without one they are not known, and not zero: the stream's
+    filters drop an assistant event that has only other calls (such as Edit),
+    so that run looks the same as a result object with no event stream. A host
+    path outside the run directory arrives as one fixed placeholder, so with
+    two or more such reads the number of different files is not known and is
+    left out. So is a count above MAX_RUN_COUNT.
     """
     counts = {}
     if 'num_turns' in fields:
         counts['turns'] = fields['num_turns']
-    if events:
+    calls = []
+    for event in events:
+        message = event.get('message') if event.get('type') == 'assistant' else None
+        content = message.get('content') if type(message) is dict else None
+        if type(content) is list:
+            calls += [block for block in content
+                      if type(block) is dict and block.get('type') == 'tool_use']
+    if calls:
         root_resolved = None if root is None else Path(root).resolve(strict=False)
         read_calls = search_calls = unnamed_outside = 0
         files = set()
-        for event in events:
-            message = event.get('message') if event.get('type') == 'assistant' else None
-            content = message.get('content') if type(message) is dict else None
-            for block in content if type(content) is list else ():
-                if type(block) is not dict or block.get('type') != 'tool_use':
+        for block in calls:
+            name = block.get('name')
+            if name in ('Glob', 'Grep'):
+                search_calls += 1
+            elif name == 'Read':
+                read_calls += 1
+                if root_resolved is None:
                     continue
-                name = block.get('name')
-                if name in ('Glob', 'Grep'):
-                    search_calls += 1
-                elif name == 'Read':
-                    read_calls += 1
-                    if root_resolved is None:
-                        continue
-                    key = _read_file_key(block.get('input'), root_resolved)
-                    if key is not None:
-                        files.add(key)
-                        unnamed_outside += key == OUTSIDE_REPO_PLACEHOLDER
+                key = _read_file_key(block.get('input'), root_resolved)
+                if key is not None:
+                    files.add(key)
+                    unnamed_outside += key == OUTSIDE_REPO_PLACEHOLDER
         counts['read_calls'] = read_calls
         counts['search_calls'] = search_calls
         if root_resolved is not None and unnamed_outside < 2:
