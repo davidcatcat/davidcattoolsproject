@@ -6,6 +6,7 @@ elsewhere those tests are skipped with the reason. All folders are made up and
 lie in a temporary place; nothing uses the internet.
 """
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -140,6 +141,52 @@ class WordsTests(_Folders):
                 error = self.refused(copy=copy, tool_folders=[tool])
                 self.assertEqual(error.code, boundary.BOUNDARY_FOLDER_REFUSED)
                 self.assertIn('overlaps', str(error))
+
+    def assert_unfit(self, expected):
+        error = self.refused(tool_folders=[self.tools])
+        self.assertEqual(error.code, boundary.BOUNDARY_FOLDER_REFUSED)
+        self.assertIn(expected, str(error))
+        self.assertNotIn(str(self.base), str(error))
+        answer = self.verify()
+        self.assertFalse(answer)
+        self.assertEqual(answer.reason, str(error))
+
+    def test_a_socket_or_a_pipe_deep_in_a_tool_folder_is_refused(self):
+        deep = Path(self.tools) / 'a' / 'b'
+        deep.mkdir(parents=True)
+        entry = str(deep / 's')
+        with socket.socket(socket.AF_UNIX) as local:
+            local.bind(entry)
+            local.listen(1)
+            with self.subTest(entry='socket'):
+                self.assert_unfit('holds something other')
+        os.unlink(entry)
+        self.words([self.tools])
+        os.mkfifo(entry)
+        with self.subTest(entry='pipe'):
+            self.assert_unfit('holds something other')
+
+    def test_a_link_to_a_socket_outside_is_no_reason_to_refuse(self):
+        with socket.socket(socket.AF_UNIX) as local:
+            local.bind(self.outside + '/s')
+            (Path(self.tools) / 'socket').symlink_to(self.outside + '/s')
+            (Path(self.tools) / 'folder').symlink_to(self.outside)
+            self.assertIn(self.tools, self.words([self.tools]))
+
+    @unittest.skipIf(os.geteuid() == 0, 'root may list every folder')
+    def test_a_folder_that_cannot_be_listed(self):
+        closed = Path(self.tools) / 'closed'
+        closed.mkdir()
+        self.addCleanup(closed.chmod, 0o700)
+        closed.chmod(0o000)
+        self.assertIn(self.tools, self.words([self.tools]))
+        closed.chmod(0o100)
+        self.assert_unfit('cannot be looked through')
+
+    def test_another_error_while_looking_is_a_refusal(self):
+        with mock.patch.object(boundary.os, 'scandir',
+                               side_effect=OSError(errno.EIO, 'made up')):
+            self.assert_unfit('cannot be looked through')
 
     def test_internet_must_be_true_or_false(self):
         self.assertEqual(self.refused(internet='no').code, boundary.BOUNDARY_INPUT_INVALID)
@@ -333,6 +380,21 @@ class RealPlaceTests(_Folders):
                 answer = self.verify(internet=internet)
                 self.assertTrue(answer, answer.reason)
         self.assertEqual(os.listdir(place) + os.listdir(self.copy), [])
+
+    def test_the_check_of_itself_looks_again_after_its_programs(self):
+        real = boundary._try_out
+        answers = []
+
+        def then_a_pipe(*values):
+            answers.append(real(*values))
+            os.mkfifo(self.tools + '/pipe')
+            return answers[0]
+
+        with mock.patch.object(boundary, '_try_out', side_effect=then_a_pipe):
+            answer = self.verify()
+        self.assertTrue(answers[0], answers[0].reason)
+        self.assertFalse(answer)
+        self.assertIn('holds something other', answer.reason)
 
     def test_the_check_of_itself_says_no_for_a_place_with_a_hole(self):
         def without(words, *left_out):

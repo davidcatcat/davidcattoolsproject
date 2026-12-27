@@ -21,8 +21,10 @@ Limits:
 
 - with internet allowed, services that listen on the loopback of the computer,
   and local sockets that have a name without a path, stay reachable;
-- a local socket that lies in a named tool folder stays reachable, because
-  "can only be read" does not stop a connection.
+- "can only be read" does not stop a connection to a local socket. So a tool
+  folder that holds anything other than files, folders and links is refused.
+  A socket or pipe that a program outside makes there after the look is not
+  noticed. The check itself cannot make one, because it can only read there.
 
 ``/run/systemd/resolve`` holds sockets of the name service beside the files
 that ``/etc/resolv.conf`` points to, so only those files are shown.
@@ -32,6 +34,7 @@ llmtool changes no setting of the system.
 """
 
 from dataclasses import dataclass
+import errno
 import json
 import os
 import pwd
@@ -183,12 +186,40 @@ def _checked_folder(folder, label, homes, system_places):
     return path
 
 
+def _unfit_content(top):
+    """Say why what lies in a tool folder makes it unfit, or None.
+
+    Looks to the end and follows no link. It goes on into other file systems,
+    because the mount shows what is mounted below too.
+    """
+    waiting = [top]
+    while waiting:
+        folder = waiting.pop()
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    mode = entry.stat(follow_symlinks=False).st_mode
+                    if stat.S_ISDIR(mode):
+                        waiting.append(entry.path)
+                    elif not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+                        return ('holds something other than files, folders and links, '
+                                'such as a local socket, a named pipe or a device')
+        except OSError as error:
+            # Where the user may not enter, the check may not enter either.
+            if (folder != top and error.errno == errno.EACCES and
+                    not os.access(folder, os.X_OK)):
+                continue
+            return 'cannot be looked through to its end'
+    return None
+
+
 def boundary_words(copy, home, temporary, tool_folders=(), *, internet):
     """Return the words to put before the command of a check, as a list.
 
     ``copy``, ``home`` and ``temporary`` are the three private folders of the
     check; it starts in ``copy``. ``tool_folders`` is a list or tuple of
-    folders that can only be read. ``internet`` is True or False. Raises
+    folders that can only be read; each is looked through to its end, and one
+    that holds a local socket, a pipe or a device is refused. ``internet`` is True or False. Raises
     ``LocalCheckBoundaryError`` when the place is not available or a folder is
     refused; then there are no words.
     """
@@ -222,6 +253,12 @@ def boundary_words(copy, home, temporary, tool_folders=(), *, internet):
                 BOUNDARY_FOLDER_REFUSED,
                 'The ' + label + ' is refused: it overlaps a folder of the check.')
         tools.append(path)
+    for number, path in enumerate(tools, 1):
+        why = _unfit_content(path)
+        if why is not None:
+            raise LocalCheckBoundaryError(
+                BOUNDARY_FOLDER_REFUSED,
+                'The tool folder number ' + str(number) + ' is refused: it ' + why + '.')
 
     words = [_BWRAP, *_FLAGS]
     if not internet:
@@ -484,7 +521,8 @@ def verify_boundary(copy, home, temporary, tool_folders=(), *, internet):
 
     Takes the same values as ``boundary_words`` and runs small programs under
     the same words. The answer is yes only when a write in the copy works and
-    everything that must be refused is refused, although it works outside.
+    everything that must be refused is refused, although it works outside, and
+    when the folders are still fit after the programs have run.
     Whatever goes wrong is a no, never an exception.
     """
     outside = None
@@ -504,8 +542,11 @@ def verify_boundary(copy, home, temporary, tool_folders=(), *, internet):
                 'temporary folder outside to try.'))
         environment = {'PATH': '/usr/bin:/bin', 'HOME': os.fspath(home),
                        'TMPDIR': os.fspath(temporary)}
-        return _try_out(words, python, outside, os.path.realpath(copy),
-                        environment, internet)
+        answer = _try_out(words, python, outside, os.path.realpath(copy),
+                          environment, internet)
+        # Look at every folder once more; a refusal now is a no.
+        boundary_words(copy, home, temporary, tool_folders, internet=internet)
+        return answer
     except LocalCheckBoundaryError as refusal:
         return BoundaryCheck(False, str(refusal))
     except Exception:
