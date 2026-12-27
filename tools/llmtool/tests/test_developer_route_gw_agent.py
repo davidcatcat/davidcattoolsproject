@@ -421,6 +421,8 @@ class GwAgentRouteTests(unittest.TestCase):
         package = home / '.local' / 'lib' / 'api-agent-gateway'
         gateway = package / 'api_agent_gateway'
         gateway.mkdir(parents=True)
+        for directory in (package, gateway):
+            directory.chmod(0o755)
         config = dict(self.route.config, package_path='~/.local/lib/api-agent-gateway')
         with mock.patch.dict('os.environ', {'HOME': str(home)}):
             os.environ.pop('XDG_CONFIG_HOME', None)
