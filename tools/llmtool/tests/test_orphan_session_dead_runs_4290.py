@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from llmtool import dead_run_closure_cli as command
-from llmtool import idle_route_reminder, pm_session_liveness, task_submission_cli
+from llmtool import idle_route_reminder, pm_session_liveness, task_store, task_submission_cli
 import test_dead_run_closure_cli_4026 as closure
 import test_pm_session_liveness as sessions
 
@@ -213,6 +213,17 @@ class OldLocalRunTests(ForeignClosureTests):
     def test_a_run_within_its_age_limit_is_left_out(self):
         self._created(2 * TIMEOUT)
         self._left_out()
+
+    def test_a_record_without_timeout_and_place_is_ended_after_the_longest_wait(self):
+        self.developer['provider_profile'] = 'codex'
+        del self.developer['timeout_seconds'], self.developer['run_place']
+        longest = 2 * task_store._developer_timeout_max_seconds()
+        self._created(longest)
+        self._left_out()
+        self._created(longest + 1)
+        code, result = self._invoke('--execute', '--task', self.first_task)
+        self.assertEqual((code, result['ended_count']), (0, 1))
+        self.assertEqual(self.store.abandoned, [self.first_task])
 
     def test_an_unreadable_time_is_left_out(self):
         self.developer['created_at'] = 'not a time'
