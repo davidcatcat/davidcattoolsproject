@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -61,6 +62,14 @@ def reply(*calls: dict, content=None, usage=(10, 5), model='fake-served-model',
     return body
 
 
+class _LocalHTTPServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer.server_bind also looks up the host name, which can use the
+        # network.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 class FakeServer:
     """Scripted chat/completions endpoint on loopback; records every request."""
 
@@ -110,7 +119,7 @@ class FakeServer:
                 self.end_headers()
                 self.wfile.write(out)
 
-        self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.httpd = _LocalHTTPServer(('127.0.0.1', 0), Handler)
         self.port = self.httpd.server_address[1]
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()

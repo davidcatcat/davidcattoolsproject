@@ -25,6 +25,8 @@ from llmtool.run_budget import (RunBudget, UsageLedger, CallUsage, CallPhase,
                                 MAX_WALL_CLOCK_MS)
 from llmtool.task_lifecycle import AgentBinding, Role
 
+from local_http_server import LocalHTTPServer
+
 
 _LIBC_WAITID = None
 _WEXITED = getattr(os, 'WEXITED', 4)
@@ -534,7 +536,7 @@ class OpenCodeWorkerTests(unittest.TestCase):
                 self.assertEqual(w.run_worker(job,Host()).code,'OPENCODE_ATTEMPT_ALREADY_USED')
 
     def test_server_json_enforces_absolute_deadline_during_slow_drip(self):
-        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        from http.server import BaseHTTPRequestHandler
         body=json.dumps({'data':{'value':'x'*1000}}).encode()
         clock=SimpleNamespace(now=0.0);deadline=10.0
         class DripHandler(BaseHTTPRequestHandler):
@@ -552,7 +554,7 @@ class OpenCodeWorkerTests(unittest.TestCase):
                     type(self).released=True
                 except (BrokenPipeError,ConnectionResetError):
                     pass
-        server=ThreadingHTTPServer(('127.0.0.1',0),DripHandler)
+        server=LocalHTTPServer(('127.0.0.1',0),DripHandler)
         server.daemon_threads=True
         thread=threading.Thread(target=server.serve_forever,kwargs={'poll_interval':.005},daemon=True)
         thread.start()
@@ -573,14 +575,14 @@ class OpenCodeWorkerTests(unittest.TestCase):
             server.shutdown();server.server_close();thread.join(timeout=.2)
 
     def test_server_json_checks_deadline_after_response_close(self):
-        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        from http.server import BaseHTTPRequestHandler
         body=b'{"data":{"ok":true}}'
         class Handler(BaseHTTPRequestHandler):
             def log_message(self,*args): pass
             def do_GET(self):
                 self.send_response(200);self.send_header('Content-Length',str(len(body)))
                 self.end_headers();self.wfile.write(body)
-        server=ThreadingHTTPServer(('127.0.0.1',0),Handler);server.daemon_threads=True
+        server=LocalHTTPServer(('127.0.0.1',0),Handler);server.daemon_threads=True
         thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
         create_connection=w.socket.create_connection
         class SlowClose:
@@ -599,7 +601,7 @@ class OpenCodeWorkerTests(unittest.TestCase):
         self.assertEqual(caught.exception.worker_code,'OPENCODE_TIMEOUT')
 
     def test_server_json_decodes_keepalive_and_chunked_http11_responses(self):
-        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        from http.server import BaseHTTPRequestHandler
         body=json.dumps({'data':{'ok':True}}).encode()
         class FramingHandler(BaseHTTPRequestHandler):
             protocol_version='HTTP/1.1'
@@ -615,7 +617,7 @@ class OpenCodeWorkerTests(unittest.TestCase):
                 self.send_header('Content-Length',str(len(body)))
                 self.send_header('Connection','keep-alive');self.end_headers()
                 self.wfile.write(body);self.wfile.flush()
-        server=ThreadingHTTPServer(('127.0.0.1',0),FramingHandler)
+        server=LocalHTTPServer(('127.0.0.1',0),FramingHandler)
         server.daemon_threads=True
         thread=threading.Thread(target=server.serve_forever,kwargs={'poll_interval':.005},daemon=True)
         thread.start()
@@ -629,7 +631,7 @@ class OpenCodeWorkerTests(unittest.TestCase):
             server.shutdown();server.server_close();thread.join(timeout=.2)
 
     def test_server_json_rejects_truncated_content_length(self):
-        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        from http.server import BaseHTTPRequestHandler
         body=json.dumps({'data':{'ok':True}}).encode()
         class TruncatedHandler(BaseHTTPRequestHandler):
             protocol_version='HTTP/1.1'
@@ -641,7 +643,7 @@ class OpenCodeWorkerTests(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(body);self.wfile.flush()
                 self.close_connection=True
-        server=ThreadingHTTPServer(('127.0.0.1',0),TruncatedHandler)
+        server=LocalHTTPServer(('127.0.0.1',0),TruncatedHandler)
         server.daemon_threads=True
         thread=threading.Thread(target=server.serve_forever,kwargs={'poll_interval':.005},daemon=True)
         thread.start()
@@ -654,7 +656,7 @@ class OpenCodeWorkerTests(unittest.TestCase):
             server.shutdown();server.server_close();thread.join(timeout=.2)
 
     def test_server_json_enforces_deadline_on_persistent_unframed_response(self):
-        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        from http.server import BaseHTTPRequestHandler
         body=json.dumps({'data':{'ok':True}}).encode()
         clock=SimpleNamespace(now=0.0);deadline=10.0
         class PersistentHandler(BaseHTTPRequestHandler):
@@ -667,7 +669,7 @@ class OpenCodeWorkerTests(unittest.TestCase):
                 self.wfile.write(body);self.wfile.flush()
                 type(self).release.wait(timeout=5)
                 type(self).released=True
-        server=ThreadingHTTPServer(('127.0.0.1',0),PersistentHandler)
+        server=LocalHTTPServer(('127.0.0.1',0),PersistentHandler)
         server.daemon_threads=True
         thread=threading.Thread(target=server.serve_forever,kwargs={'poll_interval':.005},daemon=True)
         thread.start()
@@ -688,7 +690,7 @@ class OpenCodeWorkerTests(unittest.TestCase):
             server.shutdown();server.server_close();thread.join(timeout=.2)
 
     def test_server_json_deadline_interrupts_slow_chunk_size_line(self):
-        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        from http.server import BaseHTTPRequestHandler
         slow_line=b'0000000000000000000000000000001\r\n'
         clock=SimpleNamespace(now=0.0);deadline=10.0
         class SlowChunkHandler(BaseHTTPRequestHandler):
@@ -703,7 +705,7 @@ class OpenCodeWorkerTests(unittest.TestCase):
                     type(self).release.wait(timeout=5)
                     type(self).released=True
                 except (BrokenPipeError,ConnectionResetError): pass
-        server=ThreadingHTTPServer(('127.0.0.1',0),SlowChunkHandler);server.daemon_threads=True
+        server=LocalHTTPServer(('127.0.0.1',0),SlowChunkHandler);server.daemon_threads=True
         thread=threading.Thread(target=server.serve_forever,kwargs={'poll_interval':.005},daemon=True)
         thread.start()
         create_connection=w.socket.create_connection
@@ -723,7 +725,7 @@ class OpenCodeWorkerTests(unittest.TestCase):
             server.shutdown();server.server_close();thread.join(timeout=.2)
 
     def test_server_json_rejects_conflicting_duplicate_content_lengths(self):
-        from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+        from http.server import BaseHTTPRequestHandler
         body=json.dumps({'data':{'ok':True}}).encode()
         class DuplicateLengthHandler(BaseHTTPRequestHandler):
             def log_message(self,*args): pass
@@ -732,7 +734,7 @@ class OpenCodeWorkerTests(unittest.TestCase):
                 self.send_header('Content-Length',str(len(body)))
                 self.send_header('Content-Length',str(len(body)+100))
                 self.end_headers();self.wfile.write(body)
-        server=ThreadingHTTPServer(('127.0.0.1',0),DuplicateLengthHandler);server.daemon_threads=True
+        server=LocalHTTPServer(('127.0.0.1',0),DuplicateLengthHandler);server.daemon_threads=True
         thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
         try:
             with self.assertRaises(w.WorkerError) as caught:

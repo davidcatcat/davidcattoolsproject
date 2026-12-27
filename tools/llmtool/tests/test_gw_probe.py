@@ -13,6 +13,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from local_http_server import LocalHTTPServer
+
 PROBE_PATH = Path(__file__).parents[1] / "eval" / "gw_probe" / "probe.py"
 spec = importlib.util.spec_from_file_location("gw_probe", PROBE_PATH)
 probe = importlib.util.module_from_spec(spec)
@@ -71,7 +73,7 @@ class FakeHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-class FakeThreadingHTTPServer(http.server.ThreadingHTTPServer):
+class FakeThreadingHTTPServer(LocalHTTPServer):
     request_queue_size = 128
     daemon_threads = True
 
