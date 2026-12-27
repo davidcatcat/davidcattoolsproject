@@ -33,8 +33,44 @@ sys.path.insert(0, str(TOOLS / "scripts"))
 import worktree_env as we  # noqa: E402
 
 
+_STEP_PYTHON = None
+_STEP_USES_DEFAULT_PYTHON = None
+
+
+def _step_python():
+    """Interpreter for environment steps that do not test Python selection.
+
+    Keep the step's own default while it has pip so a host whose system Python
+    has pip tests the same default path as before; otherwise use the Python
+    running these tests. If neither has pip, the environment step still fails
+    closed with PIP_UNAVAILABLE.
+    """
+
+    global _STEP_PYTHON, _STEP_USES_DEFAULT_PYTHON
+    if _STEP_USES_DEFAULT_PYTHON is None:
+        default = we.default_python_executable()
+        try:
+            we.pip_version_string(default)
+        except we.EnvError:
+            _STEP_PYTHON = sys.executable
+            _STEP_USES_DEFAULT_PYTHON = False
+        else:
+            _STEP_PYTHON = default
+            _STEP_USES_DEFAULT_PYTHON = True
+    return _STEP_PYTHON
+
+
+def _python_args():
+    """Explicit --python arguments only when the default interpreter lacks pip."""
+
+    python = _step_python()
+    if _STEP_USES_DEFAULT_PYTHON:
+        return ()
+    return ("--python", python)
+
+
 def _bundled_pip_supports_editable():
-    """True when a fresh venv of the default interpreter gets pip >= 21.3.
+    """True when a fresh venv of the selected interpreter gets pip >= 21.3.
 
     The synthetic wheel source cannot contain a real pip wheel, so tests that
     perform the editable (PEP 660) project install need the interpreter's own
@@ -44,7 +80,7 @@ def _bundled_pip_supports_editable():
     """
 
     try:
-        python = we.default_python_executable()
+        python = _step_python()
         proc = subprocess.run(
             [python, "-I", "-c", "import ensurepip; print(ensurepip.version())"],
             capture_output=True, text=True, timeout=120, check=False,
@@ -254,6 +290,7 @@ class EnvironmentTempCase(unittest.TestCase):
                         "--cache-root", str(template_cache_a),
                         "--wheel-source", str(wheel_template),
                         "--json",
+                        *_python_args(),
                     ])
                 if code != 0:
                     raise AssertionError("template bootstrap failed: " + stderr.getvalue())
@@ -347,6 +384,8 @@ class EnvironmentTempCase(unittest.TestCase):
         return code, stdout.getvalue(), stderr.getvalue()
 
     def bootstrap(self, worktree, *extra):
+        if "--python" not in extra:
+            extra = _python_args() + extra
         return self.run_cli(
             "bootstrap",
             "--worktree",
@@ -365,13 +404,14 @@ class EnvironmentTempCase(unittest.TestCase):
     def seed_cache(self, worktree):
         """Populate the cache entry directly (no venv) for cache-only tests."""
         lock = Path(worktree) / "tools" / "llmtool" / "worktree-env.lock"
-        python = we.default_python_executable()
+        python = _step_python()
         interp = we.interpreter_info(python)
         inputs = we.fingerprint_inputs(
             lock, [], interp, we.installer_identity(python), we.index_identity(interp)
         )
         fingerprint = we.fingerprint_id(inputs)
         requirements = we.selected_requirements(we.parse_lock(lock), [])
+        self.cache.mkdir(mode=0o700, exist_ok=True)
         we.ensure_wheelhouse(
             self.cache, fingerprint, inputs, requirements, python, wheel_source=self.wheels
         )
@@ -793,6 +833,7 @@ class CacheTest(EnvironmentTempCase):
             self.cache,
             "--offline",
             "--json",
+            *_python_args(),
         )
         self.assertEqual(code, 2)
         self.assertIn("CACHE_MISS", err)
@@ -830,7 +871,7 @@ class CacheTest(EnvironmentTempCase):
         self.assertEqual(second["operations"]["dependency_install_command_count"], 0)
         self.assertEqual(second["operations"]["project_install_command_count"], 0)
 
-        base = os.path.realpath(we.default_python_executable())
+        base = os.path.realpath(_step_python())
         mode_before = stat.S_IMODE(os.stat(base).st_mode)
         code, out, err = self.bootstrap(worktree, "--recreate")
         self.assertEqual(code, 0, err)
@@ -864,14 +905,17 @@ class CacheTest(EnvironmentTempCase):
         self.assertFalse(first["project"])
 
         code, out, err = self.run_cli(
-            "fingerprint", "--worktree", worktree, "--no-project", "--json"
+            "fingerprint", "--worktree", worktree, "--no-project", "--json",
+            *_python_args(),
         )
         self.assertEqual(code, 0, err)
         dependencies_only = json.loads(out)
         self.assertFalse(dependencies_only["inputs"]["install"]["project_install"])
         self.assertEqual(dependencies_only["fingerprint"], first["cache_fingerprint"])
 
-        code, out, err = self.run_cli("fingerprint", "--worktree", worktree, "--json")
+        code, out, err = self.run_cli(
+            "fingerprint", "--worktree", worktree, "--json", *_python_args()
+        )
         self.assertEqual(code, 0, err)
         project_mode = json.loads(out)
         self.assertTrue(project_mode["inputs"]["install"]["project_install"])
@@ -944,7 +988,8 @@ class CacheTest(EnvironmentTempCase):
 
         with mock.patch.object(we.subprocess, "run", side_effect=run_with_pip_failure):
             code, out, err = self.run_cli(
-                "bootstrap", "--worktree", worktree, "--cache-root", self.cache, "--json"
+                "bootstrap", "--worktree", worktree, "--cache-root", self.cache, "--json",
+                *_python_args(),
             )
 
         self.assertEqual(code, 5)
@@ -1122,7 +1167,7 @@ class CacheTest(EnvironmentTempCase):
         empty.mkdir()
         code, out, err = self.run_cli(
             "bootstrap", "--worktree", worktree, "--cache-root", self.cache,
-            "--wheel-source", empty, "--json",
+            "--wheel-source", empty, "--json", *_python_args(),
         )
         self.assertEqual(code, 3)
         self.assertIn("WHEELS_INCOMPLETE", err)
@@ -1131,7 +1176,7 @@ class CacheTest(EnvironmentTempCase):
         make_wheel(wrong, "tiny-dep", "2.0.0")
         code, out, err = self.run_cli(
             "bootstrap", "--worktree", worktree, "--cache-root", self.cache,
-            "--wheel-source", wrong, "--json",
+            "--wheel-source", wrong, "--json", *_python_args(),
         )
         self.assertEqual(code, 3)
         self.assertIn("WHEEL_VERSION_MISMATCH", err)
@@ -1148,7 +1193,8 @@ class CacheTest(EnvironmentTempCase):
 
         # The cache entry for A must not satisfy B (different dependency set).
         code, out, err = self.run_cli(
-            "bootstrap", "--worktree", second, "--cache-root", self.cache, "--offline", "--json"
+            "bootstrap", "--worktree", second, "--cache-root", self.cache, "--offline", "--json",
+            *_python_args(),
         )
         self.assertEqual(code, 2)
         self.assertIn("CACHE_MISS", err)
@@ -1171,6 +1217,7 @@ class CacheTest(EnvironmentTempCase):
             "--wheel-source",
             self.wheels,
             "--json",
+            *_python_args(),
         )
         self.assertEqual(code, 4)
         self.assertIn("CACHE_INSIDE_WORKTREE", err)
@@ -1219,7 +1266,8 @@ class CacheTest(EnvironmentTempCase):
         cache_link.symlink_to(target, target_is_directory=True)
         with mock.patch.object(we, "ensure_wheelhouse") as ensure:
             code, _, err = self.run_cli(
-                "bootstrap", "--worktree", worktree, "--cache-root", cache_link, "--json"
+                "bootstrap", "--worktree", worktree, "--cache-root", cache_link, "--json",
+                *_python_args(),
             )
         self.assertEqual(code, 3)
         self.assertIn("UNSAFE_CACHE_ROOT", err)
@@ -1258,7 +1306,7 @@ class CacheTest(EnvironmentTempCase):
         worktree = self.make_worktree(self.tmp / "wt", "A", hashes={"tiny-dep": [sha256_of(unclosed)]})
         code, out, err = self.run_cli(
             "bootstrap", "--worktree", worktree, "--cache-root", self.cache,
-            "--wheel-source", wheels, "--json",
+            "--wheel-source", wheels, "--json", *_python_args(),
         )
         self.assertEqual(code, 3)
         self.assertIn("LOCK_NOT_CLOSED", err)
@@ -1271,7 +1319,8 @@ class CacheTest(EnvironmentTempCase):
         _chmod_writable(entry)
         (entry / "payload.sh").write_text("#!/bin/sh\n", encoding="utf-8")
         code, out, err = self.run_cli(
-            "bootstrap", "--worktree", worktree, "--cache-root", self.cache, "--json"
+            "bootstrap", "--worktree", worktree, "--cache-root", self.cache, "--json",
+            *_python_args(),
         )
         self.assertEqual(code, 3)
         self.assertIn("CACHE_CORRUPT", err)
@@ -1328,7 +1377,7 @@ class CacheTest(EnvironmentTempCase):
         worktree = self.make_worktree(self.tmp / "wt", "A")
         code, out, err = self.run_cli(
             "bootstrap", "--worktree", worktree, "--cache-root", self.cache,
-            "--wheel-source", self.wheels, "--no-project",
+            "--wheel-source", self.wheels, "--no-project", *_python_args(),
         )
         self.assertEqual(code, 0, err)
         self.assertTrue(out.startswith("env_created "), out)
@@ -1370,7 +1419,8 @@ class CacheTest(EnvironmentTempCase):
         evil = make_wheel(self.tmp / "evil", "tiny-dep", "1.0.0", marker="evil")
         self._retamper_entry(self.cache / "wheels" / fingerprint, evil)
         code, out, err = self.run_cli(
-            "bootstrap", "--worktree", worktree, "--cache-root", self.cache, "--offline", "--json"
+            "bootstrap", "--worktree", worktree, "--cache-root", self.cache, "--offline", "--json",
+            *_python_args(),
         )
         self.assertEqual(code, 3)
         self.assertIn("WHEEL_HASH_UNTRUSTED", err)
@@ -1385,7 +1435,7 @@ class CacheTest(EnvironmentTempCase):
         self._retamper_entry(entry, evil)
         code, out, err = self.run_cli(
             "bootstrap", "--worktree", worktree, "--cache-root", self.cache, "--recreate",
-            "--no-project", "--json",
+            "--no-project", "--json", *_python_args(),
         )
         self.assertEqual(code, 3)
         self.assertIn("WHEEL_HASH_UNTRUSTED", err)
@@ -1397,7 +1447,7 @@ class CacheTest(EnvironmentTempCase):
         make_wheel(local, "tiny-dep", "1.0.0", marker="locally-built")
         code, out, err = self.run_cli(
             "bootstrap", "--worktree", worktree, "--cache-root", self.cache,
-            "--wheel-source", local, "--json",
+            "--wheel-source", local, "--json", *_python_args(),
         )
         self.assertEqual(code, 3)
         self.assertIn("WHEEL_HASH_UNTRUSTED", err)
@@ -1450,7 +1500,9 @@ class CacheTest(EnvironmentTempCase):
             return identity
 
         with mock.patch.object(we, "installer_identity", side_effect=other_installer):
-            code, out, err = self.run_cli("fingerprint", "--worktree", worktree, "--json")
+            code, out, err = self.run_cli(
+                "fingerprint", "--worktree", worktree, "--json", *_python_args()
+            )
             self.assertEqual(code, 0, err)
             self.assertNotEqual(json.loads(out)["fingerprint"], original["cache_fingerprint"])
             code, out, err = self.run_cli("verify", "--worktree", worktree, "--no-project", "--json")
@@ -1474,7 +1526,9 @@ class CacheTest(EnvironmentTempCase):
             ("PIP_CONFIG_FILE", str(config)),
         ):
             with self.subTest(key), mock.patch.dict(os.environ, {key: value}):
-                code, out, err = self.run_cli("fingerprint", "--worktree", worktree, "--json")
+                code, out, err = self.run_cli(
+                    "fingerprint", "--worktree", worktree, "--json", *_python_args()
+                )
                 self.assertEqual(code, 0, err)
                 self.assertNotEqual(json.loads(out)["fingerprint"], original)
                 code, out, err = self.run_cli("verify", "--worktree", worktree, "--no-project", "--json")
@@ -1498,7 +1552,9 @@ class CacheTest(EnvironmentTempCase):
         }):
             code, boot_out, err = self.bootstrap(worktree, "--no-project")
             self.assertEqual(code, 0, err)
-            code, fp_out, fp_err = self.run_cli("fingerprint", "--worktree", worktree, "--json")
+            code, fp_out, fp_err = self.run_cli(
+                "fingerprint", "--worktree", worktree, "--json", *_python_args()
+            )
             self.assertEqual(code, 0, fp_err)
             code, verify_out, verify_err = self.run_cli(
                 "verify", "--worktree", worktree, "--no-project", "--json"
@@ -1540,7 +1596,9 @@ class CacheTest(EnvironmentTempCase):
             we.main(["bootstrap", "--not-a-flag"])
         self.assertEqual(caught.exception.code, 4)
 
-        code, out, err = self.run_cli("--json", "fingerprint", "--worktree", worktree)
+        code, out, err = self.run_cli(
+            "--json", "fingerprint", "--worktree", worktree, *_python_args()
+        )
         self.assertEqual(code, 0, err)
         self.assertIn("fingerprint", json.loads(out))
 
@@ -1643,7 +1701,9 @@ class IsolationTest(EnvironmentTempCase):
     def test_worktree_without_lock_is_rejected(self):
         worktree = self.make_worktree(self.tmp / "wt", "A")
         (worktree / "tools" / "llmtool" / "worktree-env.lock").unlink()
-        code, out, err = self.run_cli("fingerprint", "--worktree", worktree, "--json")
+        code, out, err = self.run_cli(
+            "fingerprint", "--worktree", worktree, "--json", *_python_args()
+        )
         self.assertEqual(code, 4)
         self.assertIn("MISSING_LOCK", err)
 
@@ -1654,7 +1714,9 @@ class IsolationTest(EnvironmentTempCase):
         shutil.move(str(worktree / "tools" / "llmtool"), str(outside))
         os.symlink(str(outside), str(worktree / "tools" / "llmtool"))
 
-        code, out, err = self.run_cli("fingerprint", "--worktree", worktree, "--json")
+        code, out, err = self.run_cli(
+            "fingerprint", "--worktree", worktree, "--json", *_python_args()
+        )
         self.assertEqual(code, 3)
         self.assertIn("UNSAFE_PATH", err)
 
