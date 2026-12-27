@@ -52,7 +52,7 @@ uninstall was not tried).
 No real run has shown an interrupted npm update between two different versions,
 an interrupted uninstall, AGY or Codex or the home LLM as
 Developer, AGY or OpenCode or the home LLM as Reviewer, a loop from an Issue to
-a merge with one AI only, a remote Developer host (not part of version 1),
+a merge with Codex as the only AI, a remote Developer host (not part of version 1),
 macOS on ARM, or Linux `x86_64`. Native Windows is not supported in version 1.
 
 ## What version 1 does not include

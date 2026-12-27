@@ -12,7 +12,7 @@ For fixed refusal codes, see [Project refusal codes](./a13-project-refusals.md).
   - [Run R2](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649) (2026-12-24, macOS on Intel, not a clean run) had OpenCode alongside Claude as Developer, Codex and Claude as formal Reviewer, a private repository, a GitHub check by a `push` run, and two projects at once.
   - [Run R3](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8039142769) (2026-12-24, macOS on Intel, not one uninterrupted run) took one real Issue to a merge by `llmtool`, with Claude as Developer, Codex as formal Reviewer, and one declared remote check that passed on one SSH host.
   - The [chat-only run](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8031729355) had Claude Code as the PM: the user only wrote in the chat, and one Issue, one Task and one pull request came to the merge, on one Mac.
-- **Not shown by a real run yet:** Linux for a Task, macOS on ARM, AGY, Codex, or the home LLM as Developer, AGY, OpenCode, or the home LLM as Reviewer, and a loop from an Issue to a merge with one AI only.
+- **Not shown by a real run yet:** Linux for a Task, macOS on ARM, AGY, Codex, or the home LLM as Developer, AGY, OpenCode, or the home LLM as Reviewer, and a loop from an Issue to a merge with Codex as the only AI.
 - **Platform limit:** Claude as Developer on your own machine needs macOS (`write_boundary.py` `for_platform`).
 
 ---

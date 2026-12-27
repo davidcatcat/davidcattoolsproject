@@ -173,7 +173,7 @@ def add_options(parser):
 
 def parser_for_cli():
     parser = SafeParser(description="Run software Tasks with AI programs on your own machine.")
-    parser.add_argument("--version", action="version", version="llmtool 0.1.0")
+    parser.add_argument("--version", action="version", version="llmtool 0.1.1")
     sub = parser.add_subparsers(dest="command", required=True)
     descriptions = {
         "ask": "Ask an evidence-aware question",

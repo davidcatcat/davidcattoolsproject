@@ -1,6 +1,6 @@
 {
   "name": "@davidcatcat/llmtool",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "npm launcher for the llmtool Python core.",
   "license": "MIT",
   "repository": {
