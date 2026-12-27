@@ -29,7 +29,10 @@ A Task is named only when all of these hold:
 An outcome-unknown run without a confirmed cleanup also counts as over when the
 caller lists its Task in ``removed_worktrees`` and gives the time ``now``, its
 record names no remote place, and it is older than the stale-run limit of
-``idle_route_reminder``. The caller lists a Task there only when it was named on
+``idle_route_reminder``. A record without a ``timeout_seconds`` field (written
+before the field existed) is judged by the same limit with the largest timeout a
+Developer run may have, so it waits the longest; a stored timeout that is not
+valid never proves the age. The caller lists a Task there only when it was named on
 the command line, its PM session is another one that is shown gone, and its
 worktree is recorded as removed and is absent. A fact that is missing or cannot
 be read leaves the run out as RUN_OUTCOME_UNKNOWN.
@@ -165,6 +168,9 @@ def _old_local_run(developer, now):
     """True when the run was on this machine and is past the stale-run limit."""
     try:
         from .idle_route_reminder import _age_limit
+        if 'timeout_seconds' not in developer:
+            from .task_store import _developer_timeout_max_seconds
+            developer = dict(developer, timeout_seconds=_developer_timeout_max_seconds())
         age = _age_limit(developer)
         return (bool(age) and now - age[0] > age[1] and
                 _ran_on_this_machine(developer))
