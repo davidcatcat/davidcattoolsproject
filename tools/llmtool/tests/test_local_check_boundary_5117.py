@@ -312,7 +312,9 @@ class RealMacTests(_Folders):
         super().setUp()
         self.python = os.path.realpath(sys.executable)
         # The Python of this run may live in a home folder: name it as a tool.
-        self.python_home = os.path.realpath(sys.base_prefix)
+        # In a venv it also reads the folder of the venv; else both are the same.
+        self.python_homes = list(dict.fromkeys(
+            os.path.realpath(path) for path in (sys.base_prefix, sys.prefix)))
 
     def run_python(self, made, *words):
         return subprocess.run(
@@ -324,7 +326,7 @@ class RealMacTests(_Folders):
 
     def test_small_python_test_run_works(self):
         (self.copy / 'test_small.py').write_text(SMALL_TEST_RUN, encoding='utf-8')
-        done = self.run_python(self.prepare([self.python_home]), '-m', 'unittest', 'test_small')
+        done = self.run_python(self.prepare(self.python_homes), '-m', 'unittest', 'test_small')
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn('Ran 3 tests', done.stderr)
 
@@ -346,7 +348,7 @@ class RealMacTests(_Folders):
                 with self.subTest(internet=internet):
                     wanted = expected + [('connect', lookup, 'ok' if internet else 'EPERM')]
                     done = self.run_python(
-                        self.prepare([self.python_home, self.tool], internet), '-c', ATTEMPTS,
+                        self.prepare([*self.python_homes, self.tool], internet), '-c', ATTEMPTS,
                         json.dumps([[kind, str(path)] for kind, path, _ in wanted]))
                     self.assertEqual(done.returncode, 0, done.stderr)
                     self.assertEqual(json.loads(done.stdout), [result for *_, result in wanted])
