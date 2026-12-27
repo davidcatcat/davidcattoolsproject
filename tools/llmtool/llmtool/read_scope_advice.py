@@ -843,13 +843,12 @@ def route_has_shell(provider):
 def _commands_on_at_all_listed_places(provider):
     """True when deployment.json turns commands on at every listed place for provider's role."""
     try:
-        import importlib
+        from . import deployment_setting
         from .worker_dispatch import worker_key_for
         role = worker_key_for(provider)
         if not role:
             return False
-        reader = importlib.import_module('.deployment_' + 'setting', __package__ or 'llmtool')
-        result = reader.read_deployment_setting()
+        result = deployment_setting.read_deployment_setting()
         if (not isinstance(result, dict) or not result.get('ok') or
                 result.get('code') != 'DEPLOYMENT_OK'):
             return False
