@@ -166,6 +166,17 @@ Follow the [quota and Reviewer continuation rules](pm-continuation-reference.md#
 4. Before retiring a parked D6, record its Debug escalation disposition under [BLOCKED](#blocked-diagnose-then-retry-reassign-or-isolate).
 5. A handoff note or memory never replaces these documents. High Debug means a recorded `task high-debug` run, not a PM comment; follow [High Debug](pm-continuation-reference.md#high-debug).
 
+## Long PM conversations
+
+These working points (not an Owner rule) keep a long PM conversation small:
+
+- **(a) Large outputs:** Write output that may be long to a file and bring only the needed lines or a count into the conversation; read a whole diff once, when judging it.
+- **(b) Rule files:** Do not reread a rule file already in the conversation (for example, [AGENTS.md](../../../AGENTS.md) through `CLAUDE.md`) unless it changed on `main` or the conversation was shortened since; a later look at one rule reads only its section.
+- **(c) Handoff note:** At the end of each finished step, update one short handoff note outside the repository with in-flight Task IDs, the next step of each, active holds, and open Owner words with their links. Never include sign-in data or personal data.
+- **(d) Shortening and takeover:** After automatic shortening or when a new PM conversation takes over, read that note, verify it against the Task store and GitHub (which win when they differ), and read the rule sections needed for the next step.
+
+The required reading in [PM takeover](#pm-takeover) and [Scheduled sweep](#scheduled-sweep) stays required.
+
 ## Queue and IDLE
 
 Authorized PM work scope covers open Issues already authorized, Roadmap work, in-flight Tasks, and unfinished PRs, reviews and CI (Owner 2026-11-02, #763). The single work source is the #763 backlog inventory (plus GitHub deltas) within this authorized scope. The PM may split work and choose Developers under current gates, but never expand product scope, permissions, data egress or paid use.

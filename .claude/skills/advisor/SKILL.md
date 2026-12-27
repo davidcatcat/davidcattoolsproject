@@ -62,6 +62,7 @@ The Advisor is the [independent development line](../independent-line/SKILL.md) 
 6. **Defects.**
    - Blocking defects are fixed through PM routes, or on the independent line if they are a deadlock.
    - Non-blocking ones go to the existing Issue for after closure.
+7. **Keep the conversation small.** Points (a) to (c) in [Long PM conversations](../ai-team-delivery/pm-continuation.md#long-pm-conversations) also apply to the Advisor's conversation.
 
 ## Done when
 
