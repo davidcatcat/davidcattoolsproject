@@ -4,10 +4,12 @@
 import http.client
 import importlib.util
 import io
+import ipaddress
 import os
 import sys
 import threading
 import unittest
+from unittest import mock
 
 # Load the monitor module dynamically like other monitor tests.
 MONITOR_PATH = os.path.join(os.path.dirname(__file__), "llmtool_monitor.py")
@@ -15,6 +17,12 @@ spec = importlib.util.spec_from_file_location("llmtool_monitor", MONITOR_PATH)
 monitor = importlib.util.module_from_spec(spec)
 sys.modules["llmtool_monitor"] = monitor
 spec.loader.exec_module(monitor)
+
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+if SCRIPTS not in sys.path:
+    sys.path.insert(0, SCRIPTS)
+
+import llmtool_board as board  # noqa: E402  (its phone page is a StateServer)
 
 
 class TestLlmtoolMonitorServe(unittest.TestCase):
@@ -231,6 +239,39 @@ class TestLlmtoolMonitorServe(unittest.TestCase):
         expected_url = f"http://127.0.0.1:{port}/{self.server.token}/"
         self.assertEqual(self.url, expected_url)
         self.assertTrue(len(self.server.token) >= 22)
+
+
+class TestBindWithoutHostNameLookup(unittest.TestCase):
+    """Binding never looks up the host name of the address."""
+
+    def setUp(self) -> None:
+        for name in ("getfqdn", "gethostbyaddr"):
+            patcher = mock.patch(
+                f"socket.{name}",
+                side_effect=AssertionError(f"socket.{name} was called"),
+            )
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _check_bound_address(self, server, url: str) -> None:
+        host, port = server.socket.getsockname()
+        self.assertEqual(host, "127.0.0.1")
+        self.assertNotEqual(port, 0)
+        self.assertEqual((server.server_name, server.server_port), (host, port))
+        self.assertEqual(url, f"http://{host}:{port}/{server.token}/")
+
+    def test_state_server(self) -> None:
+        server, url = monitor.make_state_server(lambda: b"{}", port=0)
+        self.addCleanup(server.server_close)
+        self._check_bound_address(server, url)
+
+    def test_phone_server(self) -> None:
+        # The test binds loopback, which the address rule refuses by default.
+        nets = board.PHONE_NETWORKS + (ipaddress.ip_network("127.0.0.0/8"),)
+        with mock.patch.object(board, "PHONE_NETWORKS", nets):
+            server, url = board.make_phone_server(lambda: b"{}", "127.0.0.1", 0)
+        self.addCleanup(server.server_close)
+        self._check_bound_address(server, url)
 
 
 if __name__ == "__main__":
