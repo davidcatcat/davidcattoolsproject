@@ -86,7 +86,10 @@ class Harness:
         self.venv=self.author/'tools/llmtool/.venv';self.auth=self.root/'fake-auth'
         self.hostdir=self.root/'host';self.reviewer=self.root/'reviewer'
         for d in (self.author,self.common,self.venv,self.auth,self.hostdir,self.reviewer):
-            d.mkdir(parents=True,exist_ok=True);d.chmod(0o700)
+            d.mkdir(parents=True,exist_ok=True)
+            for p_dir in (d,*d.parents):
+                if p_dir==self.root:break
+                p_dir.chmod(0o700)
         self.ready,self.final,expect,events=fixture()
         dev=replace(expect.agents[0],root=str(self.author),common_dir=str(self.common),branch='feat/writer-a')
         rev=replace(expect.agents[1],root=str(self.reviewer),common_dir=str(self.common),branch='review/host-a')
@@ -410,6 +413,19 @@ class AuthorityTests(unittest.TestCase):
         self.assertEqual(result['provider_calls'],1);self.assertEqual(result['status'],'BLOCKED')
         receipt=next(iter(self.h.authority.receipts.values()))
         self.assertEqual(self.h.ledger.status(receipt.nonce),'EFFECT_UNKNOWN')
+
+    def test_harness_closes_all_created_folders_under_permissive_umask(self):
+        old_umask=os.umask(0o002)
+        try:
+            h=Harness()
+        finally:
+            os.umask(old_umask)
+        self.addCleanup(h.close)
+        folders=[folder for folder in h.root.rglob('*') if folder.is_dir()]
+        self.assertTrue(folders)
+        for folder in folders:
+            with self.subTest(folder=str(folder.relative_to(h.root))):
+                self.assertEqual(folder.lstat().st_mode & 0o022,0)
 
 
 
