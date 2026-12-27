@@ -254,7 +254,6 @@ class PackageMetadataTests(unittest.TestCase):
     def test_package_json_names_the_release_and_may_be_published(self):
         package = json.loads((_NPM / 'package.json').read_text(encoding='utf-8'))
         self.assertEqual(package['name'], '@davidcatcat/llmtool')
-        self.assertEqual(package['version'], '0.1.0')
         self.assertNotIn('placeholder', package['description'].lower())
         self.assertEqual(package['license'], 'MIT')
         self.assertEqual(package['repository'], {

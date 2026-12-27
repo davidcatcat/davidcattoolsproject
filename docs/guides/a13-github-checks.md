@@ -7,8 +7,8 @@ the entries in `checks` whose `mode` is `"github"`. Put both parts in the
 project config file described in the [install guide](./install-guide.md)
 (Step 6, "Register a project").
 
-Version 0.1.0 does not have these three changes yet: the newest `push` run
-deciding, check names with any printable character, and one workflow file
+Three things on this page are there since version 0.1.1, and version 0.1.0 does
+not have them: the newest `push` run deciding, check names with any printable character, and one workflow file
 standing in more than one entry of `ci_trust.workflows`.
 
 **Shown in run R2.** In [run R2](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8020892649),

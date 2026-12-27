@@ -11,6 +11,31 @@ The npm package is `@davidcatcat/llmtool`, and its first version is 0.1.0.
 Every AI Worker starts paused until you allow it, and external writes such as
 pushing a branch need your separate consent.
 
+## What is new in 0.1.1
+
+- **One automatic repair after a failed local check.** When a declared local
+  check of your project fails at the first publish, nothing is pushed yet: the
+  same Developer gets the failed check back once, and the checks run again on
+  the repaired commit. The end of the check's output is kept privately on your
+  machine, shown to you, and sent to the AI provider of that Developer. Output
+  that looks sensitive is held back, but this screening does not find
+  everything, so a check should print nothing private.
+- **GitHub checks.** The newest `push` run decides, also when a `pull_request`
+  run of the same name is newer; one workflow file can hold more than two
+  checks; and a check name may have any printable character.
+- **Remote checks.** An answer of a remote host is read only up to its size
+  limit, and the connection ends when it is longer.
+- **Clearer states.** The Task list of the chat screen shows a merged Task as
+  done, and when the PM session is not found, llmtool says why that usually
+  happens and what to do. When Claude's limit message names a clock time and a
+  time zone, the Reviewer is held until that time.
+- **The board starts at once** on machines where the lookup of their own host
+  name is slow.
+
+A local check still runs with the full rights of your user account, on code
+that an AI has just written; the section "What local and remote checks run
+with" of `llmtool guide install-guide` says what you can do about it.
+
 ## What you need
 
 - Python 3.9 or newer on `PATH` (`python3` or `python`), or `LLMTOOL_PYTHON`
@@ -229,7 +254,7 @@ top of the package. The vendored PyYAML licence is at
 The linked records of these runs are in the development repository
 `davidcatcat/davidcattoolsproject`.
 
-Real runs to 2026-12-25 have shown:
+Real runs to 2026-12-26 have shown:
 
 - **Run 5 (2026-12-19, fresh Linux ARM64, Python 3.9):** install from a locally
   packed package for one user, guided and non-interactive `setup`, `doctor`,
@@ -296,6 +321,12 @@ Real runs to 2026-12-25 have shown:
   was used, no Task was running, there was no loss of power, an interruption
   between two different versions stays open, and an interrupted uninstall was
   not tried.
+- **One AI only (2026-12-26, macOS on Intel, separate account, the released
+  package `0.1.0`)**
+  ([issue 2793, comment 8089823171](https://github.com/davidcatcat/davidcattoolsproject/issues/2793#issuecomment-8089823171)):
+  one Issue came to the merge with Claude as Developer and as formal Reviewer,
+  in the single AI mode. Limits: a prepared script gave the llmtool commands,
+  the Reviewer ran no tests, and there was no repair.
 
 **Not shown by a real run yet:** an interrupted npm update between two
 different versions; an interrupted uninstall; a Task with an installation from
@@ -303,8 +334,8 @@ the public npm registry;
 Linux x86_64 and macOS on ARM;
 AGY, Codex, or the home LLM as Developer; AGY as Reviewer; OpenCode or the home
 LLM as Reviewer; a remote Developer host for a user's project (not in version
-1); a loop from an Issue to a merge with one AI only. Windows, Android, and iOS
-are not verified and are not part of version 1.
+1); a loop from an Issue to a merge with Codex as the only AI. Windows, Android,
+and iOS are not verified and are not part of version 1.
 
 **Covered by automatic tests only, not by a real run:** setup interrupted and
 run again, running the guided form of setup again to change settings, and the
