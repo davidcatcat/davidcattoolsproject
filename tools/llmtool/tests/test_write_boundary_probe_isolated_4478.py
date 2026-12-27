@@ -66,8 +66,9 @@ class WriteBoundaryProbeIsolatedTests(unittest.TestCase):
             for argv in calls:
                 self.assertEqual(argv[4:7], ['-I', '-B', '-c'])
 
-            # Control: main's argument list (without -I/-B) loads root/pathlib.py.
-            control_argv = [calls[0][3], '-c', calls[0][7]]
+            # Control: without -I/-B (and -S so site/editable hooks do not
+            # preload pathlib), the probe loads root/pathlib.py.
+            control_argv = [calls[0][3], '-S', '-c', calls[0][7]]
             subprocess.run(
                 control_argv,
                 cwd=str(root),
