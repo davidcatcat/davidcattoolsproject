@@ -15,6 +15,7 @@
     "tools/llmtool/scripts/ci_mac_modules.py",
     "tools/llmtool/scripts/ci_changed_paths.py",
     "tools/llmtool/llmtool/developer_routes/write_boundary.py",
+    "tools/llmtool/llmtool/local_check_boundary.py",
     "tools/llmtool/llmtool/developer_routes/base.py",
     "tools/llmtool/llmtool/worker_dispatch.py",
     "tools/llmtool/llmtool/dispatch_check.py",
