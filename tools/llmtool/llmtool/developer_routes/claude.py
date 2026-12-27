@@ -45,6 +45,9 @@ OUTSIDE_REPO_PLACEHOLDER = '[outside-repo]'
 MAX_OUTSIDE_READ_TARGETS = 64
 MAX_OUTSIDE_READ_TARGET_CHARS = 256
 _OBSERVED_READ_TOOLS = frozenset(('Read', 'Glob', 'Grep'))
+# #5086: the largest count of one run kept; a larger one is left out. The Task
+# record check has the same limit (task_store.MAX_RUN_COUNT).
+MAX_RUN_COUNT = 1_000_000
 # #3840: a CLI error result whose structured API error status is an
 # authentication or authorization error (an expired or invalid login). Only the
 # parsed result field decides; result text and stderr are never evidence.
@@ -186,6 +189,65 @@ def _collect_outside_reads(events, root, read_scope):
                 if len(targets) < MAX_OUTSIDE_READ_TARGETS:
                     targets.append(bounded)
     return {'count': count, 'targets': tuple(targets)}
+
+
+def _read_file_key(tool_input, root_resolved):
+    """One key per different file of a Read call; None when it names no file."""
+    raw = tool_input.get('file_path') if type(tool_input) is dict else None
+    if type(raw) is not str or not raw.strip():
+        return None
+    if raw == OUTSIDE_REPO_PLACEHOLDER:
+        return raw
+    try:
+        return str((root_resolved / raw).resolve(strict=False))
+    except (OSError, RuntimeError, ValueError):
+        return raw
+
+
+def _collect_run_counts(events, fields, root):
+    """#5086: the whole-number counts of one parsed run, never a path or a text.
+
+    ``turns`` comes from ``fields`` (cli_run_fields). ``read_calls``,
+    ``files_read`` (different files) and ``search_calls`` (Glob and Grep
+    together) are given only when at least one assistant event with a tool
+    call arrived. Without one they are not known, and not zero: the stream's
+    filters drop an assistant event that has only other calls (such as Edit),
+    so that run looks the same as a result object with no event stream. A host
+    path outside the run directory arrives as one fixed placeholder, so with
+    two or more such reads the number of different files is not known and is
+    left out. So is a count above MAX_RUN_COUNT.
+    """
+    counts = {}
+    if 'num_turns' in fields:
+        counts['turns'] = fields['num_turns']
+    calls = []
+    for event in events:
+        message = event.get('message') if event.get('type') == 'assistant' else None
+        content = message.get('content') if type(message) is dict else None
+        if type(content) is list:
+            calls += [block for block in content
+                      if type(block) is dict and block.get('type') == 'tool_use']
+    if calls:
+        root_resolved = None if root is None else Path(root).resolve(strict=False)
+        read_calls = search_calls = unnamed_outside = 0
+        files = set()
+        for block in calls:
+            name = block.get('name')
+            if name in ('Glob', 'Grep'):
+                search_calls += 1
+            elif name == 'Read':
+                read_calls += 1
+                if root_resolved is None:
+                    continue
+                key = _read_file_key(block.get('input'), root_resolved)
+                if key is not None:
+                    files.add(key)
+                    unnamed_outside += key == OUTSIDE_REPO_PLACEHOLDER
+        counts['read_calls'] = read_calls
+        counts['search_calls'] = search_calls
+        if root_resolved is not None and unnamed_outside < 2:
+            counts['files_read'] = len(files)
+    return {key: value for key, value in counts.items() if value <= MAX_RUN_COUNT}
 
 
 _DISCARDABLE_LINE_PREFIX = re.compile(rb'^\s*\{\s*"type"\s*:\s*"(?:user|system)"\s*[,}]')
@@ -375,6 +437,8 @@ class ClaudeRoute(DeveloperRoute):
     # #4950: how many commands the same stream started beyond that list
     # (parse_output), else None: not known.
     _commands_not_listed = None
+    # #5086: the counts of the last parsed result (parse_output), else None.
+    _run_counts = None
     # #4950: True when the last run had a practice repository on its host. Set
     # off for each new run (validate_request, and run_remote_claude before it
     # asks a host). Only run_remote_claude sets it on, after the attempt and
@@ -435,6 +499,7 @@ class ClaudeRoute(DeveloperRoute):
         self._command_tool = False
         self._run_commands = None
         self._commands_not_listed = None
+        self._run_counts = None
         self.practice_repository = False
         value = super().validate_request(request)
         # #3236: Claude Code protects its own .claude directory, so a headless
@@ -472,6 +537,7 @@ class ClaudeRoute(DeveloperRoute):
         self._outside_reads = None
         self._run_commands = None
         self._commands_not_listed = None
+        self._run_counts = None
         try:
             text = stdout.decode('utf-8')
             events = []
@@ -513,6 +579,12 @@ class ClaudeRoute(DeveloperRoute):
         if self._read_scope_root is not None and self._read_scope is not None:
             self._outside_reads = _collect_outside_reads(
                 events, self._read_scope_root, self._read_scope)
+        try:
+            self._run_counts = _collect_run_counts(
+                events, self.cli_fields, self._read_scope_root)
+        except Exception:
+            # #5086: counts are only an observation; the run's result stays.
+            self._run_counts = None
         model_usage = obj.get('modelUsage')
         self._model_usage = model_usage if type(model_usage) is dict else None
         usage = self._normalized_usage(obj.get('usage'))
@@ -544,6 +616,11 @@ class ClaudeRoute(DeveloperRoute):
         and where the list came from a run stopped by its time limit.
         """
         return self._commands_not_listed
+
+    def run_counts(self):
+        """#5086: the counts of the last parsed run (_collect_run_counts), else None."""
+        value = self._run_counts
+        return dict(value) if type(value) is dict else None
 
     def stdout_collector(self):
         """#3484: Incremental collector that discards verbose tool_result volume."""

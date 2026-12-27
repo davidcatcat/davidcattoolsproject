@@ -41,7 +41,8 @@ from .task_store import (TaskStore, TaskStoreConflict, new_id, _json_bytes,
                          DEVELOPER_STDERR_EXCERPT_MAX_BYTES, valid_quota_basis,
                          QUOTA_BASIS_OBSERVATION_KEYS, QUOTA_BASIS_UNKNOWN_REASON,
                          valid_outside_reads, valid_sandbox_evidence,
-                         SANDBOX_EVIDENCE_FIELD, valid_gw_agent_commands)
+                         SANDBOX_EVIDENCE_FIELD, valid_gw_agent_commands,
+                         RUN_COUNTS_FIELD, valid_run_counts)
 from . import active_pm_inbox
 from . import ci_profile
 from . import remote_test
@@ -1013,6 +1014,23 @@ def _attach_run_commands(developer, route):
                     len(value) == claude_run_commands.MAX_COMMANDS and
                     _fitting_not_listed(number)):
                 developer[claude_run_commands.NOT_LISTED_FIELD] = number
+    except Exception:
+        pass
+
+
+def _attach_run_counts(developer, route):
+    """#5086: set developer.run_counts from the Claude route's own counts.
+
+    Only for a run that ended with a result. No count, or a value the store
+    would refuse, leaves the field out, and this never raises. Nothing decides
+    anything from it, and no PM packet or prompt carries it.
+    """
+    try:
+        developer.pop(RUN_COUNTS_FIELD, None)
+        hook = getattr(route, 'run_counts', None)
+        value = hook() if callable(hook) else None
+        if valid_run_counts(value):
+            developer[RUN_COUNTS_FIELD] = value
     except Exception:
         pass
 
@@ -12759,6 +12777,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
             _attach_stderr_excerpt(carry[0], getattr(result, 'stderr_excerpt', None))
             _attach_claude_run_place(carry[0], run_place)
             _record_run_place(carry[0], place_record, route)
+            _attach_run_counts(carry[0], route)
             try:
                 store.compare_and_update(task['task_id'],
                                          expected={'developer': expected_developer},
@@ -12801,6 +12820,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         _attach_stderr_excerpt(developer, getattr(result, 'stderr_excerpt', None))
         _attach_claude_run_place(developer, run_place)
         _record_run_place(developer, place_record, route)
+        _attach_run_counts(developer, route)
     except _ClaudeCommittedCarry:
         return run_task_direct_result_event(task['task_id'], registration.task_id, store=store)
     except RouteError as exc:
@@ -12883,6 +12903,8 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
         saved = store.update(task['task_id'], developer=developer, completion=completion)
     except Exception as exc:
         _write_store_invalid_refusal(exc)
+        # #5086: only a stored result keeps the counts.
+        developer.pop(RUN_COUNTS_FIELD, None)
         saved = None
         sensitive_refused = False
         if (getattr(exc, 'task_store_error_code', None) == 'TASK_STORE_ARTIFACT_SENSITIVE' and
