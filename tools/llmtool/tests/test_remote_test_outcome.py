@@ -13,6 +13,46 @@ from unittest import mock
 from llmtool import remote_test
 
 
+_temp_home_dir = None
+_temp_home_env = None
+
+
+def setUpModule():
+    global _temp_home_dir, _temp_home_env
+    _temp_home_dir = tempfile.TemporaryDirectory()
+    try:
+        home = Path(_temp_home_dir.name).resolve()
+        state_home = home / 'state'
+        config_home = home / 'config'
+        state_home.mkdir(mode=0o700)
+        config_home.mkdir(mode=0o700)
+        _temp_home_env = mock.patch.dict(
+            os.environ,
+            {
+                'HOME': str(home),
+                'XDG_STATE_HOME': str(state_home),
+                'XDG_CONFIG_HOME': str(config_home),
+            },
+        )
+        _temp_home_env.start()
+    except BaseException:
+        _temp_home_dir.cleanup()
+        _temp_home_dir = None
+        raise
+
+
+def tearDownModule():
+    global _temp_home_dir, _temp_home_env
+    try:
+        if _temp_home_env is not None:
+            _temp_home_env.stop()
+            _temp_home_env = None
+    finally:
+        if _temp_home_dir is not None:
+            _temp_home_dir.cleanup()
+            _temp_home_dir = None
+
+
 _SHA = '0123456789abcdef0123456789abcdef01234567'
 _TREE = 'abcdef0123456789abcdef0123456789abcdef01'
 _REF = 'main'
