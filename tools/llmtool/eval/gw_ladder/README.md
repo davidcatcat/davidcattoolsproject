@@ -10,7 +10,7 @@ The PM creates a D6 task for one level and invokes llmtool with route `company-g
 python3 tools/llmtool/scripts/gw_ladder.py L1 --root .
 ```
 
-The scorer prints one JSON object containing `level`, `result` (`PASS`, `FAIL`, or `ERROR`), `ran`, and `failures`. It runs the hidden unittest with isolated Python (`-I -B`) and a 60-second limit. It does not import proposed output in the scorer process or make network requests.
+The scorer prints one JSON object containing `level`, `result` (`PASS`, `FAIL`, or `ERROR`), `ran`, and `failures`; an `ERROR` also has a `reason` with the short cause, such as the hidden test file being missing. It runs the hidden unittest with isolated Python (`-I -B`) and a 60-second limit. It does not import proposed output in the scorer process or make network requests.
 
 ## L7–L9 multi-file tasks
 
