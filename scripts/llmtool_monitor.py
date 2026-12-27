@@ -11793,6 +11793,7 @@ def _paint_screen(stdscr, mon, view, offset, expanded, colors, put, *, noise=Fal
 import hmac
 import http.server
 import secrets
+import socketserver
 
 STATE_SERVER_HTML = (
     b"<!DOCTYPE html>\n"
@@ -11975,7 +11976,12 @@ class StateServer(http.server.ThreadingHTTPServer):
         self.get_bytes = get_bytes or (lambda: b"{}")
         self.token = token or secrets.token_urlsafe(16)
         super().__init__(server_address, RequestHandlerClass)
-        self.server_port = int(self.server_address[1])
+
+    def server_bind(self) -> None:
+        # HTTPServer.server_bind also looks up the host name, which nothing
+        # uses and which can wait a long time.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 def _state_redact(text: typing.Any) -> str:
