@@ -146,10 +146,10 @@ def main(argv):
         plans = {shard: shard_steps(workflow, shard) for shard in (1, 2, 3)}
         python = subprocess.run([str(home / 'tools/bin/uv'), 'python', 'find', '3.13'], check=True,
                                 capture_output=True, text=True).stdout.strip()
-        # A folder of its own: python3 must be this 3.13 and nothing else changes.
-        (root / 'bin').mkdir()
-        (root / 'bin/python3').symlink_to(python)
-        path = f"{root / 'bin'}:{home / 'tools/bin'}:/usr/bin:/bin:/usr/sbin:/sbin"
+        # The real folder of this Python: a venv made through a link elsewhere
+        # does not find its own library.
+        bindir = Path(python).resolve().parent
+        path = f"{bindir}:{home / 'tools/bin'}:/usr/bin:/bin:/usr/sbin:/sbin"
         report = []
         threads = [threading.Thread(target=run_shard, args=(
             root / f'shard{shard}', sha, shard, plans[shard], path, report))
