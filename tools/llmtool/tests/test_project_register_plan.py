@@ -22,7 +22,8 @@ import types
 import unittest
 from unittest import mock
 
-from llmtool import cli, project_cli, project_files_read, project_observers, trust
+from llmtool import (cli, project_cli, project_files_read, project_observers,
+                     project_register_plan, trust)
 from llmtool.github_permission_summary import REQUIRED_PROBES
 from llmtool.project_github_permissions import PASS
 from llmtool.trust import TrustError
@@ -333,7 +334,10 @@ class PermissionProbeRemovalTests(RegisterPlanBase):
             "demo", "--plan", "--config", str(self.config_path))
         self.assertEqual(code, 1)
         self.assertEqual(out, "")
-        self.assertEqual(err, "llmtool: PLAN_CONFIG_INVALID\n")
+        self.assertEqual(
+            err,
+            "llmtool: PLAN_CONFIG_INVALID\n"
+            "llmtool: the config file is not strict JSON\n")
 
     def test_a_raising_or_invalid_probe_is_never_called(self):
         for name in ("issues", "checks", "actions"):
@@ -938,7 +942,10 @@ class KeyAndConfigTests(RegisterPlanBase):
             "demo", "--plan", "--config", str(self.config_path),
             permission_probes=ALL_PASS)
         self.assertEqual(code, 1)
-        self.assertEqual(err, "llmtool: PLAN_CONFIG_INVALID\n")
+        self.assertEqual(
+            err,
+            "llmtool: PLAN_CONFIG_INVALID\n"
+            "llmtool: the config file has an unknown field\n")
 
     def test_identity_fields_cannot_be_supplied(self):
         for name, value in (("project_id", "demo"),
@@ -954,7 +961,11 @@ class KeyAndConfigTests(RegisterPlanBase):
                     "demo", "--plan", "--config", str(self.config_path),
                     permission_probes=ALL_PASS)
                 self.assertEqual(code, 1)
-                self.assertEqual(err, "llmtool: PLAN_CONFIG_INVALID\n")
+                self.assertEqual(
+                    err,
+                    "llmtool: PLAN_CONFIG_INVALID\n"
+                    "llmtool: the field " + name +
+                    " is set by llmtool and cannot be supplied\n")
 
     def test_a_missing_config_value_is_input_required(self):
         self.write_config(self.config(target_branch=_OMIT))
@@ -1037,13 +1048,19 @@ class KeyAndConfigTests(RegisterPlanBase):
                     "demo", "--plan", "--config", str(self.config_path),
                     permission_probes=ALL_PASS)
                 self.assertEqual(code, 1)
-                self.assertEqual(err, "llmtool: PLAN_CONFIG_INVALID\n")
+                self.assertEqual(
+                    err,
+                    "llmtool: PLAN_CONFIG_INVALID\n"
+                    "llmtool: the config file is not strict JSON\n")
 
     def test_a_config_that_is_missing_or_a_link_is_refused(self):
         code, out, err = self.plan(
             "demo", "--plan", "--config", str(self.home / "cfg" / "absent"),
             permission_probes=ALL_PASS)
-        self.assertEqual((code, err), (1, "llmtool: PLAN_CONFIG_INVALID\n"))
+        self.assertEqual(
+            (code, err),
+            (1, "llmtool: PLAN_CONFIG_INVALID\n"
+                "llmtool: the config file does not exist\n"))
 
         target = self.write_config()
         link = self.home / "cfg" / "link.json"
@@ -1051,7 +1068,10 @@ class KeyAndConfigTests(RegisterPlanBase):
         code, out, err = self.plan(
             "demo", "--plan", "--config", str(link),
             permission_probes=ALL_PASS)
-        self.assertEqual((code, err), (1, "llmtool: PLAN_CONFIG_INVALID\n"))
+        self.assertEqual(
+            (code, err),
+            (1, "llmtool: PLAN_CONFIG_INVALID\n"
+                "llmtool: the config file is not a regular file\n"))
 
     def test_a_config_inside_the_repository_or_workspace_is_refused(self):
         for directory in (self.repo, self.work, self.tasks):
@@ -1061,7 +1081,11 @@ class KeyAndConfigTests(RegisterPlanBase):
                     "demo", "--plan", "--config", str(path),
                     permission_probes=ALL_PASS)
                 self.assertEqual(code, 1)
-                self.assertEqual(err, "llmtool: PLAN_CONFIG_INVALID\n")
+                self.assertEqual(
+                    err,
+                    "llmtool: PLAN_CONFIG_INVALID\n"
+                    "llmtool: the config file lies inside a folder of the "
+                    "project\n")
 
     def test_an_invalid_trust_value_is_refused_with_its_trust_code(self):
         self.write_config(self.config(target_branch="bad branch"))
@@ -1069,8 +1093,148 @@ class KeyAndConfigTests(RegisterPlanBase):
             "demo", "--plan", "--config", str(self.config_path),
             permission_probes=ALL_PASS)
         self.assertEqual(code, 1)
-        self.assertEqual(err, "llmtool: TRUST_SCHEMA_INVALID\n")
+        self.assertEqual(
+            err,
+            "llmtool: TRUST_SCHEMA_INVALID\n"
+            "llmtool: the value of field target_branch was refused\n")
         self.assertEqual(self.calls, [])
+
+
+class RefusalReasonTests(RegisterPlanBase):
+    """One further refusal line gives the reason without showing values."""
+
+    SAMPLE = "quiet meadow lantern"
+    UNKNOWN_NAME = "harbor viola quilt"
+
+    def assert_both_forms(self, expected_code, expected_reason, *,
+                          config_path=None, seams=None, hidden=()):
+        path = self.config_path if config_path is None else config_path
+        seams = {} if seams is None else seams
+        for form, argv in (
+                ("plan", ("demo", "--plan", "--config", str(path))),
+                ("apply", ("demo", "--apply", "--config", str(path),
+                           "--plan-digest", "0" * 64))):
+            with self.subTest(form=form):
+                code, out, err = self.plan(*argv, **seams)
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertEqual(
+                    err,
+                    "llmtool: " + expected_code + "\n"
+                    "llmtool: " + expected_reason + "\n")
+                for text in hidden:
+                    self.assertNotIn(text, err)
+
+    def test_config_file_faults_have_their_own_reason_in_both_forms(self):
+        absent = self.home / "cfg" / "absent.json"
+        self.assert_both_forms(
+            "PLAN_CONFIG_INVALID", "the config file does not exist",
+            config_path=absent)
+
+        directory = self.home / "cfg" / "folder.json"
+        directory.mkdir()
+        directory.chmod(0o700)
+        self.assert_both_forms(
+            "PLAN_CONFIG_INVALID", "the config file is not a regular file",
+            config_path=directory)
+
+        path = self.write_config()
+        with mock.patch.object(
+                project_register_plan.os, "geteuid",
+                return_value=os.geteuid() + 1):
+            self.assert_both_forms(
+                "PLAN_CONFIG_INVALID",
+                "the config file belongs to another user",
+                config_path=path)
+        for mode in (0o620, 0o602):
+            with self.subTest(mode=oct(mode)):
+                path.chmod(mode)
+                self.assert_both_forms(
+                    "PLAN_CONFIG_INVALID",
+                    "the config file may be written to by group or others",
+                    config_path=path)
+        path.chmod(0o600)
+
+        self.write_config(raw=b"")
+        self.assert_both_forms(
+            "PLAN_CONFIG_INVALID", "the config file is empty")
+        self.write_config(raw=b"{" + b" " * trust.MAX_TRUST_BYTES + b"}")
+        self.assert_both_forms(
+            "PLAN_CONFIG_INVALID", "the config file is too large")
+
+    def test_half_declaration_has_its_own_reason_in_both_forms(self):
+        for extra in ({"data_class": "PUBLIC"},
+                      {"allowed_providers": ["claude"]}):
+            with self.subTest(extra=extra):
+                self.write_config(self.config(**extra))
+                self.assert_both_forms(
+                    "PLAN_CONFIG_INVALID",
+                    "the config file must give both data_class and "
+                    "allowed_providers or neither")
+
+    def test_unknown_field_name_and_unsafe_value_stay_hidden(self):
+        document = self.config()
+        document[self.UNKNOWN_NAME] = self.SAMPLE
+        self.write_config(document)
+        self.assert_both_forms(
+            "PLAN_CONFIG_INVALID",
+            "the config file has an unknown field",
+            hidden=(self.UNKNOWN_NAME, self.SAMPLE))
+
+    def test_observed_field_is_named_and_its_value_stays_hidden(self):
+        for name in ("project_id", "schema_version",
+                     "repository_identity", "root_identity"):
+            with self.subTest(field=name):
+                document = self.config()
+                document[name] = self.SAMPLE
+                self.write_config(document)
+                self.assert_both_forms(
+                    "PLAN_CONFIG_INVALID",
+                    "the field " + name +
+                    " is set by llmtool and cannot be supplied",
+                    hidden=(self.SAMPLE,))
+
+    def test_trust_schema_reasons_name_fields_and_hide_values(self):
+        permissions = self.config()["permissions"]
+        permissions["merge"] = self.SAMPLE
+        cases = (
+            ("target_branch", self.config(target_branch=self.SAMPLE),
+             "the value of field target_branch was refused"),
+            ("permissions", self.config(permissions=permissions),
+             "the value of field permissions was refused"),
+            ("github_identity",
+             self.config(github_identity={"login": self.SAMPLE,
+                                          "user_id": 7}),
+             "the value of field github_identity was refused"),
+            ("data_class",
+             self.config(data_class=self.SAMPLE,
+                         allowed_providers=["claude"]),
+             "the value of field data_class was refused"),
+            ("allowed_providers",
+             self.config(data_class="PUBLIC",
+                         allowed_providers=[self.SAMPLE]),
+             "the value of field allowed_providers was refused"),
+            ("repository",
+             self.config(repository={"slug": SLUG,
+                                     "allowed_origins": [self.SAMPLE]}),
+             "the value of one of the fields canonical_root, "
+             "workspace_root, tasks_root, repository, ci_trust or tools "
+             "was refused"),
+        )
+        for label, document, reason in cases:
+            with self.subTest(field=label):
+                self.write_config(document)
+                self.assert_both_forms(
+                    "TRUST_SCHEMA_INVALID", reason, hidden=(self.SAMPLE,))
+
+    def test_git_refusal_of_target_branch_names_the_field_and_hides_it(self):
+        branch = "quiet..meadow..lantern"
+        self.write_config(self.config(target_branch=branch))
+        self.assert_both_forms(
+            "TRUST_SCHEMA_INVALID",
+            "the value of field target_branch was refused",
+            seams={"check_ref_format": lambda name, project: False},
+            hidden=(branch,))
 
 
 class RefFormatTests(RegisterPlanBase):
@@ -1104,7 +1268,10 @@ class RefFormatTests(RegisterPlanBase):
                     self.assertEqual(asked, [(branch, None)])
                 self.assertEqual(code, 1)
                 self.assertEqual(out, "")
-                self.assertEqual(err, "llmtool: TRUST_SCHEMA_INVALID\n")
+                self.assertEqual(
+                    err,
+                    "llmtool: TRUST_SCHEMA_INVALID\n"
+                    "llmtool: the value of field target_branch was refused\n")
                 # Refused before any Git, origin or GitHub observation.
                 self.assertEqual(self.calls, [])
 
@@ -1126,7 +1293,10 @@ class RefFormatTests(RegisterPlanBase):
                 (code, out, err), asked = self.run_branch(
                     "main", reader=reader)
                 self.assertEqual(code, 1)
-                self.assertEqual(err, "llmtool: TRUST_SCHEMA_INVALID\n")
+                self.assertEqual(
+                    err,
+                    "llmtool: TRUST_SCHEMA_INVALID\n"
+                    "llmtool: the value of field target_branch was refused\n")
                 self.assertEqual(self.calls, [])
 
     def test_the_default_reader_refuses_without_starting_a_process(self):
@@ -1396,7 +1566,10 @@ class RegisterCommandProcessTests(RegisterPlanBase):
             "--plan-digest", "0" * 64)
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, b"")
-        self.assertEqual(result.stderr, b"llmtool: PLAN_CONFIG_INVALID\n")
+        self.assertEqual(
+            result.stderr,
+            b"llmtool: PLAN_CONFIG_INVALID\n"
+            b"llmtool: the config file does not exist\n")
         self.assertEqual(_snapshot(self.home), before)
 
     def test_plan_and_apply_together_exit_2_through_the_entry_point(self):

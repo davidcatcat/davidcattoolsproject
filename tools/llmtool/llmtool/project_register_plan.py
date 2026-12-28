@@ -51,6 +51,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import errno
 import hashlib
 import json
 import os
@@ -148,10 +149,11 @@ REGISTER_PLAN_REFUSAL_CODES = frozenset({
 
 
 class RegisterPlanError(TrustError):
-    """Sanitized plan refusal: a fixed ``code``."""
+    """Sanitized plan refusal: a fixed ``code`` and optional fixed reason."""
 
-    def __init__(self, code):
+    def __init__(self, code, reason=None):
         super().__init__(code)
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -164,54 +166,89 @@ class RegisterPlan:
     text: str
 
 
-def _config_invalid():
-    return RegisterPlanError(PLAN_CONFIG_INVALID)
+def _config_invalid(reason):
+    return RegisterPlanError(PLAN_CONFIG_INVALID, reason)
+
+
+# Fields llmtool observes itself; naming one of these is safe, while any
+# other unknown field name is never shown.
+_OBSERVED_CONFIG_FIELDS = (
+    "project_id", "schema_version", "repository_identity", "root_identity")
 
 
 def _read_config_bytes(path):
     """Return the config file bytes, refusing anything but a plain own file."""
     if type(path) is not str or not path or "\x00" in path:
-        raise _config_invalid()
+        raise _config_invalid("the config file path is invalid")
     flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) |
              getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
     try:
         fd = os.open(path, flags)
-    except (OSError, ValueError):
-        raise _config_invalid() from None
+    except FileNotFoundError:
+        raise _config_invalid("the config file does not exist") from None
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.EISDIR):
+            raise _config_invalid(
+                "the config file is not a regular file") from None
+        raise _config_invalid("the config file cannot be opened") from None
+    except ValueError:
+        raise _config_invalid("the config file path is invalid") from None
     try:
         info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
-                stat.S_IMODE(info.st_mode) & 0o022 or
-                not 1 <= info.st_size <= trust.MAX_TRUST_BYTES):
-            raise _config_invalid()
+        if not stat.S_ISREG(info.st_mode):
+            raise _config_invalid("the config file is not a regular file")
+        if info.st_uid != os.geteuid():
+            raise _config_invalid("the config file belongs to another user")
+        if stat.S_IMODE(info.st_mode) & 0o022:
+            raise _config_invalid(
+                "the config file may be written to by group or others")
+        if info.st_size < 1:
+            raise _config_invalid("the config file is empty")
+        if info.st_size > trust.MAX_TRUST_BYTES:
+            raise _config_invalid("the config file is too large")
         raw = os.read(fd, trust.MAX_TRUST_BYTES + 1)
     except OSError:
-        raise _config_invalid() from None
+        raise _config_invalid("the config file cannot be read") from None
     finally:
         os.close(fd)
     if len(raw) != info.st_size:
-        raise _config_invalid()
+        raise _config_invalid("the config file changed while it was read")
     return raw
 
 
 def _parse_config(raw):
     """Parse strict JSON and require an object of known fields only."""
     if raw.startswith(b"\xef\xbb\xbf"):
-        raise _config_invalid()
+        raise _config_invalid("the config file is not strict JSON")
     try:
         text = raw.decode("utf-8")
         trust._check_json_nesting(text)
         value = json.loads(text, object_pairs_hook=trust._pairs,
                            parse_constant=trust._constant)
     except (UnicodeError, ValueError, RecursionError):
-        raise _config_invalid() from None
-    if type(value) is not dict or not set(value) <= CONFIG_FIELDS:
+        raise _config_invalid("the config file is not strict JSON") from None
+    if type(value) is not dict:
+        raise _config_invalid("the config file is not strict JSON")
+    unknown = set(value) - CONFIG_FIELDS
+    if unknown:
         # Unknown fields, including any that would carry a secret value or a
-        # consent, are refused here and never read.
-        raise _config_invalid()
+        # consent, are refused here and never read.  Only an observed field
+        # name may be shown; any other name stays hidden.
+        if unknown - set(_OBSERVED_CONFIG_FIELDS):
+            raise _config_invalid("the config file has an unknown field")
+        names = [name for name in _OBSERVED_CONFIG_FIELDS if name in unknown]
+        if len(names) == 1:
+            reason = ("the field " + names[0] +
+                      " is set by llmtool and cannot be supplied")
+        else:
+            reason = ("the fields " + ", ".join(names) +
+                      " are set by llmtool and cannot be supplied")
+        raise _config_invalid(reason)
     if len(DECLARATION_FIELDS & set(value)) == 1:
         # Half a declaration is neither declared nor undeclared.
-        raise _config_invalid()
+        raise _config_invalid(
+            "the config file must give both data_class and allowed_providers "
+            "or neither")
     return value
 
 
@@ -271,6 +308,12 @@ def _git_check_ref_format(branch, project):
         return False
 
 
+def _refuse_target_branch():
+    error = TrustError(_TRUST_SCHEMA_INVALID)
+    error.reason = "the value of field target_branch was refused"
+    raise error
+
+
 def _check_ref_format(reader, document, observed):
     """Refuse a ``target_branch`` that Git's ref-format rules do not accept.
 
@@ -282,9 +325,9 @@ def _check_ref_format(reader, document, observed):
     try:
         accepted = reader(branch, document)
     except Exception:
-        raise TrustError(_TRUST_SCHEMA_INVALID) from None
+        _refuse_target_branch()
     if accepted is not True:
-        raise TrustError(_TRUST_SCHEMA_INVALID)
+        _refuse_target_branch()
     observed["ref_format_accepted"] = branch
 
 
@@ -350,9 +393,11 @@ def _config_outside_roots(config_path, document):
         for name in ("canonical_root", "workspace_root"):
             root = document[name]
             if real == root or trust._strict_child(real, root):
-                raise _config_invalid()
+                raise _config_invalid(
+                    "the config file lies inside a folder of the project")
     except (OSError, ValueError, TypeError):
-        raise _config_invalid() from None
+        raise _config_invalid(
+            "the config file location could not be checked") from None
 
 
 def _observed_repository_identity(reader, slug):

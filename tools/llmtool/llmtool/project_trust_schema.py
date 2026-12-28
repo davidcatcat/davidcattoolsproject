@@ -76,60 +76,83 @@ _PLACEHOLDER_CI_TRUST = {
 }
 
 
-def _require_int(value, *, minimum):
+def _refused(field):
+    """Fixed refusal reason that names only a field, never its value."""
+    return "the value of field " + field + " was refused"
+
+
+def _schema_invalid(reason):
+    error = trust.TrustError("TRUST_SCHEMA_INVALID")
+    error.reason = reason
+    raise error
+
+
+def _exact(obj, keys, reason):
+    try:
+        trust._exact(obj, keys)
+    except trust.TrustError as error:
+        if getattr(error, "code", None) == "TRUST_SCHEMA_INVALID":
+            error.reason = reason
+        raise
+
+
+def _require_int(value, *, minimum, field):
     if type(value) is not int or value < minimum:
-        trust._fail("TRUST_SCHEMA_INVALID")
+        _schema_invalid(_refused(field))
 
 
 def _validate_project_id(project_id):
     # project_id is syntax-checked only for type and length here; the strict
     # project key rule (section 2.1) arrives separately.
     if type(project_id) is not str or not 1 <= len(project_id) <= 64:
-        trust._fail("TRUST_SCHEMA_INVALID")
+        _schema_invalid(_refused("project_id"))
 
 
 def _validate_repository_identity(repo_identity):
-    trust._exact(repo_identity, _REPOSITORY_IDENTITY_KEYS)
+    _exact(repo_identity, _REPOSITORY_IDENTITY_KEYS,
+           _refused("repository_identity"))
     if type(repo_identity["host"]) is not str or repo_identity["host"] != "github.com":
-        trust._fail("TRUST_SCHEMA_INVALID")
-    _require_int(repo_identity["repository_id"], minimum=1)
+        _schema_invalid(_refused("repository_identity"))
+    _require_int(repo_identity["repository_id"], minimum=1,
+                 field="repository_identity")
 
 
 def _validate_root_identity(root_identity):
-    trust._exact(root_identity, _ROOT_IDENTITY_KEYS)
+    _exact(root_identity, _ROOT_IDENTITY_KEYS, _refused("root_identity"))
     for key in ("canonical_root", "git_dir"):
         entry = root_identity[key]
-        trust._exact(entry, _DEVICE_INODE_KEYS)
-        _require_int(entry["device"], minimum=0)
-        _require_int(entry["inode"], minimum=0)
+        _exact(entry, _DEVICE_INODE_KEYS, _refused("root_identity"))
+        _require_int(entry["device"], minimum=0, field="root_identity")
+        _require_int(entry["inode"], minimum=0, field="root_identity")
 
 
 def _validate_github_identity(github_identity):
-    trust._exact(github_identity, _GITHUB_IDENTITY_KEYS)
+    _exact(github_identity, _GITHUB_IDENTITY_KEYS, _refused("github_identity"))
     login = github_identity["login"]
     if type(login) is not str or _GITHUB_LOGIN.fullmatch(login) is None:
-        trust._fail("TRUST_SCHEMA_INVALID")
-    _require_int(github_identity["user_id"], minimum=1)
+        _schema_invalid(_refused("github_identity"))
+    _require_int(github_identity["user_id"], minimum=1,
+                 field="github_identity")
 
 
 def _validate_permissions(permissions):
-    trust._exact(permissions, _PERMISSION_KEYS)
+    _exact(permissions, _PERMISSION_KEYS, _refused("permissions"))
     for key in _PERMISSION_KEYS:
         if type(permissions[key]) is not bool:
-            trust._fail("TRUST_SCHEMA_INVALID")
+            _schema_invalid(_refused("permissions"))
 
 
 def _validate_declaration(value):
     data_class = value["data_class"]
     providers = value["allowed_providers"]
     if type(data_class) is not str or data_class not in _DATA_CLASSES:
-        trust._fail("TRUST_SCHEMA_INVALID")
+        _schema_invalid(_refused("data_class"))
     if type(providers) is not list or not providers:
-        trust._fail("TRUST_SCHEMA_INVALID")
+        _schema_invalid(_refused("allowed_providers"))
     seen = set()
     for provider in providers:
         if type(provider) is not str or provider not in PROJECT_PROVIDERS or provider in seen:
-            trust._fail("TRUST_SCHEMA_INVALID")
+            _schema_invalid(_refused("allowed_providers"))
         seen.add(provider)
 
 
@@ -214,7 +237,7 @@ def _build_legacy_view(value):
         _REPOSITORY_BASE_KEYS,
         _REPOSITORY_WITH_REFS_KEYS,
     ):
-        trust._fail("TRUST_SCHEMA_INVALID")
+        _schema_invalid(_refused("repository"))
     if "approval_refs" in repository:
         repo_for_legacy = repository
     else:
@@ -240,6 +263,8 @@ def _validate_checks(checks, ci_trust):
     try:
         validate_project_checks(checks, ci_trust)
     except ProjectChecksError as error:
+        if error.code == "TRUST_SCHEMA_INVALID":
+            _schema_invalid(_refused("checks"))
         trust._fail(error.code)
 
 
@@ -263,10 +288,12 @@ def _resolve_uid_and_home(uid, home):
 def validate_project_trust(value, *, uid=None, home=None):
     """Validate in place without adding defaults to undeclared records."""
     if type(value) is dict and "data_class" in value:
-        trust._exact(value, _DECLARED_KEYS)
+        _exact(value, _DECLARED_KEYS,
+               "the fields of the project settings were refused")
         _validate_declaration(value)
     else:
-        trust._exact(value, _TOP_LEVEL_KEYS)
+        _exact(value, _TOP_LEVEL_KEYS,
+               "the fields of the project settings were refused")
     if type(value["schema_version"]) is not int or value["schema_version"] != 1:
         trust._fail("TRUST_SCHEMA_VERSION_UNSUPPORTED")
 
@@ -276,13 +303,21 @@ def validate_project_trust(value, *, uid=None, home=None):
 
     target_branch = value["target_branch"]
     if type(target_branch) is not str or _TARGET_BRANCH.fullmatch(target_branch) is None:
-        trust._fail("TRUST_SCHEMA_INVALID")
+        _schema_invalid(_refused("target_branch"))
 
     _validate_github_identity(value["github_identity"])
     _validate_permissions(value["permissions"])
 
     legacy_view = _build_legacy_view(value)
-    trust._validate_schema(legacy_view)
+    try:
+        trust._validate_schema(legacy_view)
+    except trust.TrustError as error:
+        if getattr(error, "code", None) == "TRUST_SCHEMA_INVALID":
+            error.reason = (
+                "the value of one of the fields canonical_root, "
+                "workspace_root, tasks_root, repository, ci_trust or tools "
+                "was refused")
+        raise
     _validate_checks(value["checks"], value["ci_trust"])
 
     resolved_uid, resolved_home = _resolve_uid_and_home(uid, home)
