@@ -151,7 +151,7 @@ class RulesTests(_StandInMac):
                 'com.apple.SystemConfiguration.configd',
                 'com.apple.SystemConfiguration.DNSConfiguration')])
         self.assertEqual([row for row in rows if 'ipc-posix-sem' in row],
-                         ['(allow ipc-posix-sem (regex "^/mp-"))'])
+                         ['(allow ipc-posix-sem (ipc-posix-name-prefix "/mp-"))'])
         self.assertNotIn('com.apple.trustd.agent', '\n'.join(rows))
 
     def test_internet_adds_trustd_addresses_and_the_name_lookup_only(self):
@@ -162,7 +162,7 @@ class RulesTests(_StandInMac):
             '(allow network-inbound (local ip "localhost:*"))',
             '(allow network-outbound (remote ip "localhost:*"))'])
         self.assertEqual([row for row in without if 'ipc-posix-sem' in row],
-                         ['(allow ipc-posix-sem (regex "^/mp-"))'])
+                         ['(allow ipc-posix-sem (ipc-posix-name-prefix "/mp-"))'])
         self.assertNotIn('com.apple.trustd.agent', '\n'.join(without))
         self.assertIn('(allow mach-lookup (global-name "com.apple.trustd.agent"))',
                       with_internet)

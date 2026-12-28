@@ -196,7 +196,7 @@ def _rules(writable, tools, hidden, internet):
     ]
     rows.extend('(allow mach-lookup (global-name "' + name + '"))'
                 for name in SYSTEM_SERVICES if name != _TRUSTD_AGENT)
-    rows.append('(allow ipc-posix-sem (regex "^/mp-"))')
+    rows.append('(allow ipc-posix-sem (ipc-posix-name-prefix "/mp-"))')
     if internet:
         rows.append('(allow mach-lookup (global-name "' + _TRUSTD_AGENT + '"))')
         rows.append('(allow network-outbound (remote ip "*:*"))')
