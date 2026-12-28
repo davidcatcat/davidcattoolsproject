@@ -91,6 +91,7 @@ class AnswerTests(base._Base):
         self.assertEqual((answer['head'], answer['check']),
                          (self.fx.registered_head(), 'unit'))
         self.assertEqual(answer['check_output']['state'], state)
+        self.assertIn('run contained', answer['check_containment'])
         if state != 'SHOWN':
             self.assertEqual(set(answer['check_output']), {'state', 'note'})
         self.assertEqual(self.runs, 1)
@@ -198,6 +199,7 @@ class AnswerTests(base._Base):
                 else:
                     self.assertEqual(answer['codes'], [code])
                 self.assertNotIn('check_output', answer)
+                self.assertEqual('check_containment' in answer, code is not None)
                 self.assertEqual(os.listdir(self.folder()),
                                  [store.PROJECT_CHECK_RECORD_FILENAME])
                 self.assertEqual(self.files_with_text(), [])

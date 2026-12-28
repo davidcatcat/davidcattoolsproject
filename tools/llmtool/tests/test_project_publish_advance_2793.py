@@ -11,8 +11,9 @@ each test that needs it shows plain Git on the same fixture does run one.
 Only these are replaced: advance's worktree registration read (a real
 ``D6Registration`` value), the selected project's registered values, the two
 trust file reads of the lifecycle script (they read the user's home) with its
-own-checkout location (the host's temporary folder may lie inside it), and the
-network leg's three operations. The result is recorded by the lifecycle
+own-checkout location (the host's temporary folder may lie inside it), the
+containment of a local check with the runner of its command (some test hosts
+cannot contain), and the network leg's three operations. The result is recorded by the lifecycle
 script's real ``record_result`` in project mode, with its own protected Git
 (spec correction 1). Stand-ins for every unprotected path (main's Git and
 GitHub runners, the status reader that judges no settings, the grafts read,
@@ -42,7 +43,8 @@ from unittest import mock
 from llmtool import ai_github_exec, guidance_refresh, project_context, source_freshness
 from llmtool import project_git_network as network
 from llmtool import project_git_runner as runner
-from llmtool import local_check_runner, project_check_store, task_advance, task_completion
+from llmtool import local_check_runner, project_check_containment, project_check_store
+from llmtool import task_advance, task_completion
 from llmtool.task_completion_part2 import D6Registration, PROJECT_NO_ENVIRONMENT
 from llmtool.trust import PROJECT_ENV
 
@@ -178,6 +180,17 @@ class Fixture:
         return sorted(os.listdir(self.markers))
 
 
+class StandInRunner:
+    """Stands in for ``ContainedCheckRunner`` and contains nothing."""
+
+    not_run = None
+
+    def __call__(self, argv, cwd, timeout_seconds, max_output_bytes, env):
+        # Looked up at the call: the runner of the command has its own stand-in.
+        return local_check_runner.run_local_check(
+            argv, cwd, timeout_seconds, max_output_bytes, env)
+
+
 class _Base(unittest.TestCase):
     def setUp(self):
         directory = tempfile.mkdtemp(prefix='project-advance-')
@@ -289,6 +302,9 @@ class _Base(unittest.TestCase):
         return local_check_runner.LocalCheckResult(
             local_check_runner.STATUS_EXITED, 0, 0.0, stream, stream)
 
+    def contained_runner(self, tool_folders=(), *, internet):
+        return StandInRunner()
+
     @contextlib.contextmanager
     def stand_ins(self, selected=KEY):
         def read_head(root, common_dir, slug, origins, branch):
@@ -297,12 +313,15 @@ class _Base(unittest.TestCase):
 
         with contextlib.ExitStack() as stack:
             # Exercise export and the decision store, replacing only the child
-            # command. Use a fixture-private lock directory and record root.
+            # command and its containment. Use a fixture-private lock directory and record root.
             stack.enter_context(mock.patch.object(tempfile, 'tempdir', str(self.fx.base)))
             stack.enter_context(mock.patch.object(
                 project_check_store, 'user_config_dir', return_value=self.fx.home / 'config'))
             stack.enter_context(mock.patch.object(
                 local_check_runner, 'run_local_check', side_effect=self.local_check))
+            stack.enter_context(mock.patch.object(
+                project_check_containment, 'ContainedCheckRunner',
+                side_effect=self.contained_runner))
             env = stack.enter_context(mock.patch.dict(os.environ))
             env.pop(PROJECT_ENV, None)
             if selected is not None:
