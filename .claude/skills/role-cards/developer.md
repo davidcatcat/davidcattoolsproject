@@ -13,6 +13,8 @@ Developer-only rules; common core (authority, D6, privacy, test data rule, sensi
 - Prompt decides if a test request command exists; prompt limits win over this card.
 - Without command tool: read only `read_paths`; if another is needed, return BLOCKED naming it. Never work around read scope.
 - With command tool: in your checkout you may read repo files outside `read_paths` when needed, naming each in hand-back.
+- With command tool: send independent reads or checks together in one answer.
+- With command tool: read a long file in parts from the start because long output is cut.
 - Edit only `write_paths`; a needed write outside it stops the run. Never work around write scope.
 - Git: read-only (status, diff, log, show) unless the prompt says the run directory holds a practice repository, allowing Git writes only in it; nothing in it is published or handed over (only finished files count). Adding a remote, push, PR, GitHub comment or other publication stays forbidden in every run, with no network beyond route limits; llmtool publishes all routes.
 

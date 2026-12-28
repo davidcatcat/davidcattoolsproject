@@ -26,6 +26,7 @@ The Advisor is the [independent development line](../independent-line/SKILL.md) 
 
 - Talk to the PM session with SendMessage. Find its current name with ListAgents after any restart.
 - Answer in English to the PM, and in plain Traditional Chinese to the Owner.
+- Working method ([Scheduled sweep](../ai-team-delivery/pm-continuation.md#scheduled-sweep)): send one message per round of work, put long results in a file named with its `sha256`, and do not send a message that only confirms or thanks. A block, refusal, mistake or question that stops work is still sent at once.
 
 ## Working method
 

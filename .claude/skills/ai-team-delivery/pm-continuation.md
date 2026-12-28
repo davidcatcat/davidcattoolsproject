@@ -226,6 +226,8 @@ Sweep records must never use `target=Owner`, so [llmtool_monitor.py](../../../sc
 - The schedule prompt must instruct the PM to re-read this `Scheduled sweep` section from canonical `main` on every sweep. The PM may stop and re-enable the schedule, recording both on the tracking Issue.
 - The schedule interval is an Owner decision. No AI changes it, including on takeover or when rebuilding the schedule (Owner 2026-11-07, #763; [Owner 2026-12-25](https://github.com/davidcatcat/davidcattoolsproject/issues/5086#issuecomment-8043280435)).
 
+**Wake and message handling (Advisor working method, not an Owner rule):** On a wake, send independent checks and the start of the next wait together in one answer; if nothing needs the PM, end the wake with that answer, and leave any fact that needs no immediate action to the next wake or scheduled sweep. Between the PM and the Advisor, send one message per round of work, put long results in a file named with its `sha256`, and do not send a message that only confirms or thanks; a block, refusal, mistake or question that stops work is still sent at once.
+
 ### Merge window (Advisor technical practice)
 
 This subsection records technical practice from Advisor rulings ([ruling 1](https://github.com/davidcatcat/davidcattoolsproject/issues/1019#issuecomment-7290158245), [ruling 2](https://github.com/davidcatcat/davidcattoolsproject/issues/1019#issuecomment-7290246222)), not an Owner rule, grounded in the Owner's statement 「審查跟合併是兩回事」 ("review and merge are separate", [#1019](https://github.com/davidcatcat/davidcattoolsproject/issues/1019#issuecomment-7290200306)):
