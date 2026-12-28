@@ -191,8 +191,8 @@ def make_origin_urls_reader(project, *, runner=None):
     return origin_urls_reader
 
 
-def _trusted_gh(project):
-    """Return ``(absolute gh path, trusted PATH list)``, or ``None``."""
+def _gh_search_path(project):
+    """Return the validated folder list searched for ``gh``, or ``None``."""
     try:
         tools = project["tools"]
         configured = tools["gh_path"] if isinstance(tools, Mapping) else False
@@ -205,10 +205,40 @@ def _trusted_gh(project):
     parts = configured.split(":")
     if not 1 <= len(parts) <= 6 or not all(_absolute_path(p) for p in parts):
         return None
+    return configured
+
+
+def _trusted_gh(project):
+    """Return ``(absolute gh path, trusted PATH list)``, or ``None``."""
+    configured = _gh_search_path(project)
+    if configured is None:
+        return None
     gh = shutil.which("gh", path=configured)
     if not _absolute_path(gh):
         return None
     return gh, configured
+
+
+def missing_gh_line(project):
+    """Return the hint line when no ``gh`` is in the searched folders.
+
+    The searched folders come from the same rule as ``_trusted_gh``: the
+    project's ``tools["gh_path"]`` list, or the package's fixed
+    ``task_completion._GH_PATH`` when that value is ``None``.  There is no
+    line for an unsafe value, when ``gh`` is found, or on any error.
+    """
+    try:
+        configured = _gh_search_path(project)
+        if configured is None:
+            return None
+        if _absolute_path(shutil.which("gh", path=configured)):
+            return None
+        return ("llmtool: gh was not found in the searched folders: " +
+                configured + "; set gh_path under tools in the project's "
+                "config file to a colon-separated list of folders that "
+                "contain gh")
+    except Exception:
+        return None
 
 
 def _own_verified_env(base_env, home, run, gh, search_path):
@@ -329,4 +359,5 @@ __all__ = [
     "make_github_user_reader",
     "make_origin_urls_reader",
     "make_repository_reader",
+    "missing_gh_line",
 ]
