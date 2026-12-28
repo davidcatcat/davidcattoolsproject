@@ -189,6 +189,12 @@ configured AI program or provider. A project declares `data_class` (`PUBLIC`,
   `llmtool guide optional-user-settings`.
 - Task and runtime state: `<home>/.local/state/llmtool` (chat history:
   `<home>/.local/state/llmtool/chat/history.json`).
+- Diagnostics data (created by `llmtool setup` when absent):
+  `<home>/Library/Application Support/llmtool` on macOS, and
+  `<home>/.local/state/llmtool` (or `$XDG_STATE_HOME/llmtool` when absolute) on
+  Linux (overridden by `$LLMTOOL_HOME` when set to a safe absolute path). Like
+  the other per-user configuration and state folders, it stays after an
+  `npm uninstall`.
 
 ## Updating and going back
 

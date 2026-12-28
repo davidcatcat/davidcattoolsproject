@@ -303,14 +303,27 @@ credential, or token.
 
 **`--plan` (read-only):** builds the setup plan for the current home through
 `setup_plan.py` `build_setup_plan` and writes nothing (no files, directories,
-locks, or processes). It prints the ordered steps (`user_config`,
-`project_register`), each with state `not_requested`, `planned` (with its step
-digest), or `refused` (with its refusal code), followed by `doctor` readiness
-(`overall`, `degraded`, `required_failures`), `appliable` (`yes` or `no`), and
-the combined `plan_digest` (SHA-256 over the compact, key-sorted JSON of the
-ordered step names and their digests or refusal codes, computed by
-`setup_plan.py` `_combined_digest`). Passing `--json` prints version-1 JSON
-instead of text. Exit status is `0` when `appliable` is true and `1` otherwise.
+locks, or processes). It prints the ordered steps (`data_directories`,
+`user_config`, `project_register`), each with state `not_requested`, `planned`
+(with its step digest), or `refused` (with its refusal code), followed by
+`roles_report` (an information-only report from `roles_cli.role_lines`, not a
+step and not part of `plan_digest`; it never makes a plan not appliable),
+`doctor` readiness (`overall`, `degraded`, `required_failures`), `appliable`
+(`yes` or `no`), and the combined `plan_digest` (SHA-256 over the compact,
+key-sorted JSON of the ordered step names and their digests or refusal codes,
+computed by `setup_plan.py` `_combined_digest`). The `data_directories` step
+plans the four standard per-user directories (`config`, `project_registry`,
+`task_store`, and `diagnostics`, creating missing ones with mode `0o700`), and
+refuses with `DATA_DIR_WRITABLE` if any of those folders or a folder below your
+home folder on the way to one may be written to by your group or by others (in
+text form, `--plan` also prints a line on standard error naming the folder and
+the `chmod go-w` command). Under `setup_plan.py` `SetupPlan.appliable`, a refused
+step always blocks the apply, while required `doctor` failures block the apply
+except that `developer_routes` and `dispatch_policy` do not block when
+`user_config` is `planned` and `diagnostics_store` does not block when
+`data_directories` is `planned` with `diagnostics` marked `create`. Passing
+`--json` prints version-1 JSON instead of text. Exit status is `0` when
+`appliable` is true and `1` otherwise.
 
 **`--apply --plan-digest <digest>`:** rebuilds the same plan via
 `setup_plan.py` `build_setup_plan`. If the rebuilt plan is not appliable, it
@@ -318,9 +331,9 @@ refuses with `SETUP_CLI_PLAN_NOT_APPLIABLE` and writes nothing; if `--plan-diges
 differs from the rebuilt `plan_digest`, it refuses with
 `SETUP_CLI_PLAN_DIGEST_MISMATCH` and writes nothing (`setup_cli.py`
 `run_setup`). Otherwise, `setup_cli.py` `_apply_plan` applies each requested
-step in order (`user_config` then `project_register`) using the rebuilt step
-plan and digest, and stops at the first refusal (marking any remaining
-requested steps `not_attempted`).
+step in order (`data_directories`, then `user_config`, then
+`project_register`) using the rebuilt step plan and digest, and stops at the
+first refusal (marking any remaining requested steps `not_attempted`).
 
 **Input options (`setup_cli.py` `add_setup_parser` and `run_setup`):**
 
@@ -543,7 +556,10 @@ and an existing `worker-dispatch.json` is kept unchanged.
 - `SETUP_CLI_INPUT_INVALID` — `--user-config` is missing, unreadable, or not a
   regular file (`setup_cli.py` `_read_user_config_file`).
 - `SETUP_CLI_PLAN_NOT_APPLIABLE` — `--apply` was requested when a step refused
-  or `doctor` readiness reported required failures (`setup_cli.py` `run_setup`).
+  or when `doctor` readiness reported required failures not covered by a planned
+  `user_config` step (`developer_routes`, `dispatch_policy`) or a planned
+  `data_directories` step creating `diagnostics` (`diagnostics_store`)
+  (`setup_cli.py` `run_setup`, `setup_plan.py` `SetupPlan.appliable`).
 - `SETUP_CLI_PLAN_DIGEST_MISMATCH` — `--plan-digest` does not match the rebuilt
   plan (`setup_cli.py` `run_setup`).
 - Step-level plan or apply refusals are reported on the failing step. For
@@ -598,7 +614,7 @@ Run `llmtool roles` to see what is already resolved and what is still open:
 llmtool roles
 ```
 
-After a minimal setup with only `agy` in `developer-routes.json`, `llmtool roles` exits `1` and prints `ERROR` lines for the roles whose route or registry entry is not configured yet (such as `claude-developer`, the Reviewer roles, and the Debug roles). After a setup whose `--user-config` input also includes `claude`, `opencode`, and all five `roles`, those routes and the five Reviewer and Debug roles are present in `developer-routes.json`.
+After a minimal setup with only `agy` in `developer-routes.json`, `llmtool roles` exits `1` and prints `ERROR` lines (`ROUTE_NOT_CONFIGURED` or `ROLE_MODEL_NOT_ALLOWED`) for the roles whose route or registry entry is not configured yet (such as `claude-developer`, `gw-agent-developer`, the Reviewer roles, and the Debug roles). Even after a setup whose `--user-config` input also includes `claude`, `opencode`, and all five `roles`, any route that is not configured and not used (such as `gw-agent`) keeps its `ERROR` line (`ROUTE_NOT_CONFIGURED`) and the exit status `1`, which is no fault when you do not use that route.
 
 ### The two configuration files and where they live
 
@@ -773,6 +789,7 @@ llmtool roles
 When a role cannot be resolved, it prints `role	ERROR	<CODE>` and exits `1`. The most frequent codes are:
 
 - `ROUTE_CONFIG_UNAVAILABLE` — `developer-routes.json` could not be found or resolved (for example, in an installed package before you create `developer-routes.json`, or when `XDG_CONFIG_HOME` is invalid). Create `developer-routes.json` in your user configuration folder or fix `XDG_CONFIG_HOME`.
+- `ROUTE_NOT_CONFIGURED` — `developer-routes.json` is valid, but has no entry for that route (`role_config.py` `_route_entry`). This is no fault when you do not use that route (for example `gw-agent`).
 - `ROUTE_CONFIG_INVALID` — `developer-routes.json` has invalid JSON, duplicate keys, missing required fields (such as `agy`), or an invalid route or limit value. Fix the syntax or fields in `developer-routes.json`.
 - `ROLE_MODEL_NOT_ALLOWED` — a role's model is missing, malformed, or from the wrong model family (for example, the `roles` section is missing from `developer-routes.json`, or a Reviewer/Debug role uses a model from another family). Add `roles` in `developer-routes.json` or fix the model ID.
 - `ROLE_CONFIG_INVALID` — `config.yaml` has invalid YAML, unsupported fields, an unknown `account` name, or a `provider` that does not match the account's `kind`. Fix `config.yaml`.
@@ -964,7 +981,7 @@ Required fields (10 base fields):
 - `permissions` — object with exact boolean keys `worktree_write`, `branch_push`, `pull_request_write`, `issue_write`, and `merge`. For llmtool to publish and merge, `worktree_write`, `branch_push`, `pull_request_write`, and `merge` must be `true`, as in the example. `llmtool project update` cannot change them later, and your consent in [Step 7](#step-7-grant-consent-interactively) is still needed.
 - `ci_trust` — either `null` or a CI trust object (`mode`, `github_actions_app_id`, `workflows`, `not_run_checks`).
 - `checks` — list of validation check objects (`name`, `mode`, `command` or `github_check`, optional `required: true`, and only with `mode` `"local"` the optional `tool_folders` and `internet`, described under "Local checks" below), or `[]` for `NOT_TESTED`.
-- `tools` — object with exact keys `git`, `gh_path`, and `lsof` (each `null` or an absolute normalized path / colon-separated directory list for `gh_path`).
+- `tools` — object with exact keys `git`, `gh_path`, and `lsof` (`git` and `lsof` are each `null` or an absolute normalized file path; `gh_path` is `null` or a colon-separated list of 1 to 6 folders in which `gh` lies, not the path of `gh` itself).
 
 **Local checks (`mode: "local"`):** `llmtool` runs the check in a fresh exported copy of the commit that holds only the commit's files, with no installed `node_modules` folder and no virtual environment from the checkout (`selfdev_local_check.py` `run_exported_local_check`, `project_check_step.py` `run_project_local_check`). No shell reads the `command` list (`local_check_runner.py` `run_local_check`), so a pattern such as `*.js`, a variable or `&&` is not worked out by a shell; name each file in the list or let the program do it itself. Programs are found on a `PATH` holding only `/usr/bin`, `/bin`, `/usr/sbin` and `/sbin`, and `HOME` and `TMPDIR` are empty private folders. A program in `/usr/local/bin`, `/opt/homebrew/bin` or a version manager's folder is therefore not found by its name; give its full path, which `command -v` shows. (`npm` does not work even with its full path, because it looks for `node` on `PATH`.)
 
@@ -1227,7 +1244,7 @@ llmtool lifecycle check <backup_dir>
 llmtool lifecycle restore <backup_dir>
 ```
 
-- **`llmtool lifecycle inventory`:** read-only. Prints one line for each per-user file with its name, path, state, and integer `schema_version` when versioned, followed by one line stating whether the two configuration directory resolvers agree (`config_dir_agreement: AGREE`, `DIFFER` with both resolved directories, or `XDG_INVALID`).
+- **`llmtool lifecycle inventory`:** read-only. Prints one line for each per-user file with its name, path, state, and integer `schema_version` when versioned, followed by one line stating whether the two configuration directory resolvers agree (`config_dir_agreement: AGREE`, or `DIFFER` with both resolved directories). If `XDG_CONFIG_HOME` is empty or relative, `lifecycle_inventory.inventory_per_user_files` refuses before printing any inventory or agreement line, prints `llmtool: xdg-config-home-not-absolute` to standard error, and exits `1` (matching [section 11 of the refusal codes guide](./a13-project-refusals.md#11-backup-check-and-restore)).
 - **`llmtool lifecycle backup`:** calls `lifecycle_backup.py` `create_backup_set` to create a complete, verified backup set of present per-user files in a new uniquely named folder under `lifecycle-backups` in the per-user configuration directory, and prints that backup folder's path.
 - **`llmtool lifecycle check <backup_dir>`:** read-only. Calls `lifecycle_backup.py` `check_backup_set` on `<backup_dir>`, prints `OK` (exit `0`) or a fixed failure code (`BACKUP_DIR_INVALID`, `MANIFEST_MISSING`, `MANIFEST_INVALID`, `FILE_MISSING`, `FILE_INVALID`, `FILE_SIZE_MISMATCH`, `FILE_DIGEST_MISMATCH`, or `EXTRA_FILE`, exit `1`).
 - **`llmtool lifecycle restore <backup_dir>`:** calls `lifecycle_restore.py` `restore_backup_set` with an explicit backup folder under `lifecycle-backups`. It first backs up the current per-user files (creating a new pre-restore backup set), then puts the backed-up files back atomically, and prints the new pre-restore backup folder's path.
@@ -1418,13 +1435,14 @@ environment variable or flag overrides this refusal.
 
 Read-only commands still run, so you can look at the state before acting:
 `doctor`, `roles`, `uninstall-report`, `setup --plan`, `user-config --plan`,
-`trust show`, `consent show`, `project list`, `config path`, and `help`.
-`board` only reads as well, but it takes its page from the verified package, so
-while the package is incomplete it ends with the `LLMTOOL_ARTIFACT_*` code and
-shows no board.
+`trust show`, `consent show`, `project list`, and `config path`, and `--help`
+works too. `llmtool guide` and `board` are refused then with the
+`LLMTOOL_ARTIFACT_*` code as well (`board` takes its page from the verified
+package and shows no board).
 
 The way forward is to reinstall the complete package (Step 2) and then run the
-command again. Per-user data is kept by the reinstall.
+command again; `tools/llmtool/npm/README.md` also has the repair steps.
+Per-user data is kept by the reinstall.
 
 While the package is incomplete, `llmtool doctor` and
 `llmtool setup --plan --user-config <file>` can give `WORKER_POLICY_INVALID`
