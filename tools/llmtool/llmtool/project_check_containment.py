@@ -12,16 +12,24 @@ so the caller then asks ``ContainedCheckRunner.not_run`` for the reason. A
 reason never holds a path or a value of the caller.
 
 The time limit, the output limit and the kept output are those of
-``run_local_check``. At the time limit it ends the process group of the check.
-On Linux every program of the check ends with it. On macOS a program that made
-a session of its own is no longer in that group and is not ended, as for a
-check that is not contained; the rules still hold for it.
+``run_local_check``. No program of the check outlives its run. On Linux they
+end with the contained place. On macOS a program can leave the process group
+that ``run_local_check`` ends, so after every run this module looks for the
+programs that are under the rules of this check and ends them. That this look
+finds a program is tried out before the command runs. When it cannot be shown
+that all have ended, there is no result, and ``not_run`` says so.
 """
 
+import ctypes
 from dataclasses import dataclass
+import errno
 import os
+import signal
+import stat
+import subprocess
 import sys
 import threading
+import time
 
 from . import local_check_boundary, local_check_boundary_linux, local_check_runner
 
@@ -32,11 +40,13 @@ __all__ = [
     'PROJECT_CHECK_CONTAINMENT_NOT_PROVEN',
     'PROJECT_CHECK_CONTAINMENT_UNAVAILABLE',
     'PROJECT_CHECK_NOT_STARTED',
+    'PROJECT_CHECK_PROGRAMS_NOT_ENDED',
     'PROJECT_CHECK_PROGRAM_HIDDEN',
     'PROJECT_CHECK_PROGRAM_NOT_FOUND',
     'PROJECT_CHECK_RUNNER_USED',
     'ContainedCheckRunner',
     'NotRunReason',
+    'ProjectCheckNotEndedError',
     'ProjectCheckNotRunError',
 ]
 
@@ -48,6 +58,7 @@ PROJECT_CHECK_CONTAINMENT_FAILED = 'PROJECT_CHECK_CONTAINMENT_FAILED'
 PROJECT_CHECK_PROGRAM_HIDDEN = 'PROJECT_CHECK_PROGRAM_HIDDEN'
 PROJECT_CHECK_PROGRAM_NOT_FOUND = 'PROJECT_CHECK_PROGRAM_NOT_FOUND'
 PROJECT_CHECK_NOT_STARTED = 'PROJECT_CHECK_NOT_STARTED'
+PROJECT_CHECK_PROGRAMS_NOT_ENDED = 'PROJECT_CHECK_PROGRAMS_NOT_ENDED'
 PROJECT_CHECK_RUNNER_USED = 'PROJECT_CHECK_RUNNER_USED'
 
 _OTHER_WAY = (' The check did not run. The other way is to give this check '
@@ -84,6 +95,10 @@ _NOT_PROVEN_LINUX = (
     'The containment of a local check was tried out here, and it could not be shown '
     'that it holds. It needs a Python of the system, and a system that lets a normal '
     'user make a contained place.')
+_NOT_ENDED = (
+    'Programs of the check may still run: it could not be shown that all of them have '
+    'ended. The check has no result. The other way is to give this check the mode '
+    'github or remote.')
 
 _MODULE_CODES = {
     local_check_boundary.LOCAL_CHECK_BOUNDARY_UNAVAILABLE:
@@ -103,7 +118,7 @@ _MODULE_CODES = {
 
 @dataclass(frozen=True)
 class NotRunReason:
-    """Why a command did not run: a fixed code and plain words for the user."""
+    """Why there is no result: a fixed code and plain words for the user."""
 
     code: str
     words: str
@@ -119,6 +134,15 @@ class ProjectCheckNotRunError(ValueError):
         self.reason = NotRunReason(code, words + _OTHER_WAY)
         self.code = code
         super().__init__(self.reason.words)
+
+
+class ProjectCheckNotEndedError(ValueError):
+    """The command was handed on, and programs of the check may still run."""
+
+    def __init__(self):
+        self.code = PROJECT_CHECK_PROGRAMS_NOT_ENDED
+        self.reason = NotRunReason(self.code, _NOT_ENDED)
+        super().__init__(_NOT_ENDED)
 
 
 def _module_refusal(refusal):
@@ -238,6 +262,139 @@ def _linux_hides(words):
     return lambda place: place not in shown and shown.isdisjoint(_above(place))
 
 
+_PROC_UID_ONLY = 4  # proc_listpids: the programs of one user.
+_PATH_NO_REPORT = 0x40000001  # sandbox_check: ask about a path, log nothing.
+_TRY_OUT_SECONDS = 5.0
+_END_SECONDS = 10.0
+
+
+def _system_library():
+    return ctypes.CDLL(None, use_errno=True)
+
+
+class _MacPrograms:
+    """Finds and ends the programs of one check on macOS.
+
+    A program is of the check only when its rules let it write to the copy and
+    not to the folder that holds the copy. No other program is ever signalled.
+    """
+
+    def __init__(self, copy):
+        self._copy = os.path.realpath(copy)
+        self._holder = os.path.dirname(self._copy)
+        library = _system_library()
+        self._list = library.proc_listpids
+        self._list.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
+        self._list.restype = ctypes.c_int
+        self._ask = library.sandbox_check
+        # Only the fixed arguments: the path is a variadic one.
+        self._ask.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+        self._ask.restype = ctypes.c_int
+
+    def _pids(self):
+        """The other programs of this user, in the order of the system."""
+        room = 4096
+        while True:
+            buffer = (ctypes.c_int * room)()
+            size = ctypes.sizeof(buffer)
+            used = self._list(_PROC_UID_ONLY, os.getuid(), buffer, size)
+            if used <= 0:
+                raise OSError('proc_listpids failed')
+            if used < size:  # A full buffer may have left some out.
+                count = used // ctypes.sizeof(ctypes.c_int)
+                return [pid for pid in buffer[:count] if pid > 1 and pid != os.getpid()]
+            room *= 2
+
+    def _of_check(self, pid):
+        """Whether ``pid`` is a program of the check; None when it is unclear."""
+        for path, wanted in ((self._copy, 0), (self._holder, 1)):
+            ctypes.set_errno(0)
+            answer = self._ask(pid, b'file-write-data', _PATH_NO_REPORT,
+                               ctypes.c_char_p(os.fsencode(path)))
+            if answer not in (0, 1):
+                # A program that has ended can do nothing more.
+                return False if ctypes.get_errno() == errno.ESRCH else None
+            if answer != wanted:
+                return False
+        return True
+
+    def _holder_state(self):
+        info = os.stat(self._holder)
+        return info.st_mtime_ns, info.st_ctime_ns
+
+    def _keep_copy(self):
+        """The questions need a real folder there; the check may have removed it."""
+        try:
+            if stat.S_ISDIR(os.lstat(self._copy).st_mode):
+                return
+            os.unlink(self._copy)
+        except FileNotFoundError:
+            pass
+        os.mkdir(self._copy, 0o700)
+
+    def _clear_look(self):
+        """End every program of the check that is seen; True when none can be left.
+
+        A program that keeps forking can slip through between the list and the
+        questions. It then changes the list. One that moves the copy away to
+        spoil the answers changes the folder that holds the copy.
+        """
+        state = self._holder_state()
+        try:
+            self._keep_copy()
+        except OSError:  # Changed at the same moment; the state shows it too.
+            state = None
+        before = self._pids()
+        clear = True
+        for pid in before:
+            found = self._of_check(pid)
+            if found:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            if found is not False:
+                clear = False
+        return (clear and set(self._pids()) == set(before) and
+                self._holder_state() == state)
+
+    def end_all(self):
+        """Return only when no program of the check is left; raise otherwise."""
+        deadline = time.monotonic() + _END_SECONDS
+        while not self._clear_look():
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+
+    def finds_a_program(self, words, cwd, env):
+        """Whether a harmless program under ``words`` is seen as one of the check."""
+        trial = subprocess.Popen([*words, '/bin/sleep', '30'], cwd=cwd, env=env,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + _TRY_OUT_SECONDS
+            while trial.poll() is None:
+                if trial.pid in self._pids() and self._of_check(trial.pid):
+                    return True
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.02)
+            return False
+        finally:
+            trial.kill()
+            trial.wait()
+
+
+def _tried_mac_programs(words, cwd, env):
+    try:
+        programs = _MacPrograms(cwd)
+        found = programs.finds_a_program(words, cwd, env)
+    except Exception:  # Also a call that this macOS does not have.
+        found = False
+    if not found:
+        raise ProjectCheckNotRunError(PROJECT_CHECK_CONTAINMENT_NOT_PROVEN)
+    return programs
+
+
 class ContainedCheckRunner:
     """Runs one check contained, or not at all.
 
@@ -257,7 +414,9 @@ class ContainedCheckRunner:
     def not_run(self):
         """The ``NotRunReason`` of the last call.
 
-        None when the command of that call started, and before any call.
+        None when the command of that call started, and before any call. One
+        code is for a command that may have started:
+        ``PROJECT_CHECK_PROGRAMS_NOT_ENDED``, when programs may still run.
         """
         return self._not_run
 
@@ -266,7 +425,7 @@ class ContainedCheckRunner:
             if not self._one_run.acquire(blocking=False):
                 raise ProjectCheckNotRunError(PROJECT_CHECK_RUNNER_USED)
             try:
-                command = self._contained_command(argv, cwd, env)
+                command, programs = self._contained_command(argv, cwd, env)
             except ProjectCheckNotRunError:
                 raise
             except Exception:
@@ -282,8 +441,20 @@ class ContainedCheckRunner:
             # It is raised only before the command has started.
             self._not_run = ProjectCheckNotRunError(PROJECT_CHECK_NOT_STARTED).reason
             raise
+        finally:
+            if programs is not None:
+                self._end(programs)
+
+    def _end(self, programs):
+        try:
+            programs.end_all()
+        except Exception:
+            error = ProjectCheckNotEndedError()
+            self._not_run = error.reason
+            raise error from None
 
     def _contained_command(self, argv, cwd, env):
+        """The whole command, and on macOS what ends its programs afterwards."""
         if sys.platform == 'darwin':
             make_words, make_hides = _mac_words, _mac_hides
         elif sys.platform.startswith('linux'):
@@ -303,4 +474,5 @@ class ContainedCheckRunner:
         command = [*words, *argv]
         for word in command:
             os.fsencode(word)  # A word that no program can get is an error here.
-        return command
+        programs = _tried_mac_programs(words, cwd, env) if make_words is _mac_words else None
+        return command, programs

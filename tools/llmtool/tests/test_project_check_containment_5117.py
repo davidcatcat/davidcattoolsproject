@@ -2,14 +2,19 @@
 
 Made-up boundary modules play macOS and Linux on every system; their words
 start a small shell script that marks the command as contained and then runs
-it. The last class runs real checks where this system can contain them. All
-folders are made up, in a temporary place; nothing uses the internet.
+it. The two system calls that find the programs of a check on macOS are made
+up there too. The last classes run real checks where this system can contain
+them. All folders are made up, in a temporary place; nothing uses the internet.
 """
 
+import ctypes
+import itertools
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -30,6 +35,29 @@ SYSTEMS = ('darwin', 'linux')
 # Drops the words of the boundary, marks the command as contained and runs it.
 STAND_IN = ('while [ "$1" != -- ]; do shift; done; shift; '
             'CONTAINED=yes; export CONTAINED; exec "$@"')
+
+
+# Leaves the process group of the check, tells the test so over a connection that
+# every fork of it keeps open, and ends by itself after 25 seconds.
+DETACHED = r"""
+use Socket; use POSIX ();
+my ($port, $forks, $stays) = @ARGV;
+my $end = time + 25;
+socket(my $test, PF_INET, SOCK_STREAM, 0) or die;
+connect($test, sockaddr_in($port, INADDR_LOOPBACK)) or die;
+pipe(my $ready, my $tell) or die;
+my $child = fork;
+die unless defined $child;
+if ($child) { close $tell; <$ready>; sleep 25 if $stays; exit 0; }
+POSIX::setsid();
+close STDOUT; close STDERR;
+syswrite $test, "detached";
+close $tell;
+while (time < $end) {
+    select undef, undef, undef, 0.02;
+    if ($forks) { exit 0 if fork; }
+}
+"""
 
 
 def _no_real_place():
@@ -123,6 +151,50 @@ class _MadeUpModules(_Checks):
                     boundary_words=self.boundary_words,
                     LocalCheckBoundaryError=(
                         local_check_boundary_linux.LocalCheckBoundaryError)))):
+            patch = mock.patch.object(containment, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.make_up_the_mac_calls()
+
+    def make_up_the_mac_calls(self):
+        """A made-up macOS that knows the program tried out and ``programs``."""
+        self.programs = {}  # A process of the test: can it write to the holder too?
+        self.lists = []  # The next answers of the list after the program tried out.
+        self.tried = []
+        self.found = True
+
+        def popen(*args, **kwargs):
+            self.tried.append(subprocess.Popen(*args, **kwargs))
+            return self.tried[-1]
+
+        def proc_listpids(kind, uid, buffer, size):
+            self.assertEqual((kind, uid), (4, os.getuid()))
+            pids = [one.pid for one in self.tried if one.returncode is None]
+            if not pids and self.lists:
+                pids = self.lists.pop(0)
+            elif not pids:
+                pids = [one.pid for one in self.programs if one.poll() is None]
+            pids = [os.getpid(), *pids]
+            self.assertLess(len(pids) * 4, size)
+            buffer[:len(pids)] = pids
+            return len(pids) * 4
+
+        def sandbox_check(pid, operation, kind, path):
+            self.assertEqual((operation, kind), (b'file-write-data', 0x40000001))
+            self.assertNotEqual(pid, os.getpid())
+            path = Path(os.fsdecode(path.value))
+            wide = {one.pid: wide for one, wide in self.programs.items()}
+            if path.parent == self.parent:
+                return 0 if wide.get(pid) else 1
+            self.assertEqual((path.name, path.parent.parent), ('tree', self.parent))
+            known = pid in wide or (self.found and pid in [one.pid for one in self.tried])
+            return 0 if known and path.is_dir() and not path.is_symlink() else 1
+
+        self.library = SimpleNamespace(proc_listpids=proc_listpids,
+                                       sandbox_check=sandbox_check)
+        for name, value in (
+                ('_system_library', lambda: self.library),
+                ('subprocess', SimpleNamespace(Popen=popen, DEVNULL=subprocess.DEVNULL))):
             patch = mock.patch.object(containment, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -331,6 +403,101 @@ class HiddenProgramTests(_MadeUpModules):
             self.assertEqual(runner.not_run.code, containment.PROJECT_CHECK_PROGRAM_HIDDEN)
 
 
+class MacProgramTests(_MadeUpModules):
+    """The programs that are left after a run, with made-up system calls."""
+
+    def setUp(self):
+        super().setUp()
+        self.system.platform = 'darwin'
+
+    def left_over(self, wide=False):
+        program = subprocess.Popen(['/bin/sleep', '30'])
+        self.addCleanup(program.wait)
+        self.addCleanup(program.kill)
+        self.programs[program] = wide
+        return program
+
+    def run_and_end(self, argv=('true',)):
+        runner = containment.ContainedCheckRunner(internet=False)
+        self.assertEqual(self.run_check(runner, list(argv)).exit_code, 0)
+        self.assertIsNone(runner.not_run)
+
+    def assert_ended(self, program):
+        self.assertEqual(program.wait(timeout=20), -signal.SIGKILL)
+
+    def fast_clock(self):
+        ticks = itertools.count()
+        patch = mock.patch.object(containment, 'time', SimpleNamespace(
+            monotonic=lambda: next(ticks), sleep=lambda _seconds: None))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def assert_no_result(self):
+        runner = containment.ContainedCheckRunner(internet=False)
+        with self.assertRaises(selfdev_local_check.SelfdevLocalCheckError) as caught:
+            self.run_check(runner, ['true'])
+        self.assertEqual(caught.exception.code,
+                         selfdev_local_check.SELFDEV_LOCAL_RUNNER_FAILED)
+        self.assertEqual(runner.not_run.code, containment.PROJECT_CHECK_PROGRAMS_NOT_ENDED)
+        self.assertIn('may still run', runner.not_run.words)
+        self.assertNotIn('did not run', runner.not_run.words)
+        self.assertNotIn('/', runner.not_run.words)
+
+    def test_only_a_program_of_the_check_is_ended(self):
+        of_check, other = self.left_over(), self.left_over(wide=True)
+        self.run_and_end()
+        self.assert_ended(of_check)
+        self.assertIsNone(other.poll())
+
+    def test_also_when_the_run_raises(self):
+        of_check = self.left_over()
+        runner = containment.ContainedCheckRunner(internet=False)
+        with mock.patch.object(local_check_runner, 'run_local_check', side_effect=OSError):
+            with self.assertRaises(selfdev_local_check.SelfdevLocalCheckError):
+                self.run_check(runner, ['true'])
+        self.assert_ended(of_check)
+
+    def test_a_list_that_changed_gives_another_look(self):
+        short_lived = 2 ** 30  # No system has a process with this number.
+        for lists in ([[short_lived], []], [[], [short_lived]]):
+            with self.subTest(first=len(lists[0])):
+                of_check = self.left_over()
+                self.lists = lists
+                self.run_and_end()
+                self.assert_ended(of_check)
+
+    def test_a_check_that_puts_a_link_in_place_of_its_copy(self):
+        of_check = self.left_over()
+        self.run_and_end(['/bin/sh', '-c', 'rm -r "$PWD" && ln -s /usr "$PWD"'])
+        self.assert_ended(of_check)
+
+    def test_no_clear_look_in_ten_seconds(self):
+        self.fast_clock()
+        self.lists = [[2 ** 30 + number] for number in range(100)]
+        self.assert_no_result()
+        self.assertGreater(len(self.lists), 50)
+
+    def test_a_call_that_fails_after_the_run(self):
+        works = self.library.proc_listpids
+
+        def proc_listpids(*args):
+            return works(*args) if self.tried[-1].returncode is None else 0
+        self.library.proc_listpids = proc_listpids
+        self.assert_no_result()
+
+    def test_a_missing_call_or_a_program_that_is_not_found(self):
+        for name in ('proc_listpids', 'sandbox_check'):
+            with self.subTest(missing=name):
+                call = getattr(self.library, name)
+                delattr(self.library, name)
+                self.assert_not_run(containment.PROJECT_CHECK_CONTAINMENT_NOT_PROVEN)
+                setattr(self.library, name, call)
+        self.fast_clock()
+        self.found = False
+        self.assert_not_run(containment.PROJECT_CHECK_CONTAINMENT_NOT_PROVEN)
+        self.assertIsNotNone(self.tried[-1].returncode)
+
+
 class SensitiveListTests(unittest.TestCase):
     def test_module_is_on_the_exact_list(self):
         exact = json.loads(SENSITIVE_PATHS.read_text(encoding='utf-8'))['exact']
@@ -364,6 +531,32 @@ class RealCheckTests(_Checks):
         self.assertEqual(runner.not_run.code, containment.PROJECT_CHECK_PROGRAM_HIDDEN)
         runner = containment.ContainedCheckRunner([str(program.parent)], internet=False)
         self.assertEqual(self.run_check(runner, [str(program)]).exit_code, 0)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'on Linux the contained place ends them')
+    def test_a_program_with_its_own_session_is_ended(self):
+        for forks, stays in itertools.product(('0', '1'), repeat=2):
+            with self.subTest(forks=forks, stays=stays), socket.socket() as listener:
+                listener.bind(('127.0.0.1', 0))
+                listener.listen(1)
+                listener.settimeout(5)
+                runner = containment.ContainedCheckRunner(internet=False)
+                outcome = self.run_check(
+                    runner, ['/usr/bin/perl', '-e', DETACHED,
+                             str(listener.getsockname()[1]), forks, stays],
+                    timeout_seconds=3 if stays == '1' else 15)
+                self.assertEqual(outcome.timed_out, stays == '1')
+                self.assertIsNone(runner.not_run)
+                connection = listener.accept()[0]
+                with connection:
+                    connection.settimeout(5)
+                    # The end comes only when no program holds the connection.
+                    received = b''
+                    while True:
+                        part = connection.recv(64)
+                        if not part:
+                            break
+                        received += part
+                self.assertEqual(received, b'detached')
 
 
 if __name__ == '__main__':
