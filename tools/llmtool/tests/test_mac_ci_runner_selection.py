@@ -10,11 +10,8 @@ WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "llmtool-mac-ci.yml"
 
 EXPECTED_JOB_NAME = "check (macOS 3.13)"
 EXPECTED_SELECT_JOB_NAME = "select"
-EXPECTED_RUNS_ON = (
-    "${{ github.event_name == 'pull_request' && "
-    "!contains(github.event.pull_request.labels.*.name, 'mac-ci-intel') && "
-    "'macos-15' || 'macos-15-intel' }}"
-)
+# The choice of tests needs no Mac (Owner 2026-12-28).
+EXPECTED_RUNS_ON = "ubuntu-24.04"
 EXPECTED_IF = (
     "vars.HOSTED_CI_ENABLED == 'true' && "
     "(github.event_name != 'pull_request' || "
@@ -26,7 +23,7 @@ EXPECTED_IF = (
 EXPECTED_CHECK_RUNS_ON = (
     "${{ github.event_name == 'pull_request' && "
     "!contains(github.event.pull_request.labels.*.name, 'mac-ci-intel') && "
-    "needs.select.outputs.mode != 'full' && "
+    "(needs.select.outputs.mode != 'full' || needs.select.outputs.run == 'false') && "
     "'macos-15' || 'macos-15-intel' }}"
 )
 EXPECTED_CHECK_IF = (
@@ -40,14 +37,12 @@ EXPECTED_CHECK_IF = (
 )
 
 
-def evaluate_runner(event_name: str, pr_labels: list[str] | set[str] | tuple[str, ...]) -> str:
-    """Evaluate runner choice matching the runs-on expression in llmtool-mac-ci.yml.
-
-    Expression:
-    ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'mac-ci-intel') && 'macos-15' || 'macos-15-intel' }}
-    """
+def evaluate_runner(event_name: str, pr_labels: list[str] | set[str] | tuple[str, ...],
+                    mode: str = "mac-subset", run: str = "") -> str:
+    """Evaluate the runner of the check job, as EXPECTED_CHECK_RUNS_ON says it."""
     labels = set(pr_labels)
-    if event_name == "pull_request" and "mac-ci-intel" not in labels:
+    if (event_name == "pull_request" and "mac-ci-intel" not in labels
+            and (mode != "full" or run == "false")):
         return "macos-15"
     return "macos-15-intel"
 
@@ -119,6 +114,10 @@ class MacCIRunnerSelectionTests(unittest.TestCase):
 
         # Case 3: workflow_dispatch gives macos-15-intel
         self.assertEqual(evaluate_runner("workflow_dispatch", []), "macos-15-intel")
+
+        # Case 4: a full run waits for its Intel shards; without them it needs no Intel Mac
+        self.assertEqual(evaluate_runner("pull_request", ["mac-ci"], "full"), "macos-15-intel")
+        self.assertEqual(evaluate_runner("pull_request", ["mac-ci"], "full", "false"), "macos-15")
 
     def test_evaluate_if_cases(self):
         # Case 1: labeled event for mac-ci-intel on a PR that has mac-ci runs
