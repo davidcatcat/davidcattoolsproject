@@ -13,7 +13,7 @@ from unittest import mock
 
 import yaml
 
-from llmtool import cli, developer_routes, role_config, roles_cli, task_submission_cli
+from llmtool import cli, config_override, developer_routes, role_config, roles_cli, task_submission_cli
 from llmtool.config import user_config_path
 from llmtool.config_override import ConfigOverrideError, DEFAULT_MISSING_CODE
 from llmtool.developer_routes import load_route_config
@@ -752,7 +752,7 @@ class DeveloperRouteConfigTests(ResolverBase):
 
     def test_absent_route_config_raises_route_config_unavailable(self):
         with mock.patch.object(
-            developer_routes,
+            config_override,
             'resolve_config_resource',
             side_effect=ConfigOverrideError(DEFAULT_MISSING_CODE),
         ):
