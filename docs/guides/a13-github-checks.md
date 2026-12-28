@@ -30,12 +30,21 @@ command can run on your own machine with no GitHub Actions workflow. Local
 checks need no `ci_trust` entry, run during the publish step, and are stored
 in the project's check record. A GitHub check is only worth the extra setup
 when the command already runs in CI on `push` or you specifically need GitHub's
-check result for the pushed head commit. Note that a local check runs AI-written
-code on your own machine with your own user rights and network (its temporary
-folders and small environment are not a sandbox), and a remote check is judged
-by the answer of your own SSH host. For code you would not run with your own
-rights, use a GitHub check or a separate host with nothing private, and leave
-`merge` permission off when a person should look before each merge; see
+check result for the pushed head commit.
+
+Note that a local check runs AI-written code on your own machine. It runs
+contained: your home folder, the temporary files of others and services behind
+a socket file, such as Docker, are closed to it, and it can read a tool folder
+only when you name it. Internet stays open unless the check has
+`"internet": false`, and servers on `127.0.0.1` of your computer stay open
+always on macOS and with internet on Linux. This narrows what a check can
+reach and does not make unread code safe. Version 0.1.1 and older have neither
+this containment nor the fields `tool_folders` and `internet`; there a local
+check runs with the full rights of your user account. A remote check is judged
+by the answer of your own SSH host. For code that should not reach what stays
+open, or a check that needs something closed, use a GitHub check or a separate
+host with nothing private, and leave `merge` permission off when a person
+should look before each merge; see
 [What local and remote checks run with](./install-guide.md#what-local-and-remote-checks-run-with)
 in the install guide.
 
@@ -143,9 +152,11 @@ Each entry in `checks` has:
 - `required` — optional, and only the literal `true` is accepted. Omit it or
   write `"required": true`; `"required": false` is refused.
 
-No other fields are accepted on a check entry. In particular, a `"mode":
-"github"` entry cannot have `"command"`, and `"mode": "local"` or `"remote"`
-cannot have `"github_check"`.
+No other fields are accepted on a GitHub check entry. In particular, a
+`"mode": "github"` entry cannot have `"command"`, and `"mode": "local"` or
+`"remote"` cannot have `"github_check"`. The fields `"tool_folders"` and
+`"internet"` belong to `"mode": "local"` only; the
+[install guide](./install-guide.md#step-6-register-a-project) describes them.
 
 ## How the two parts belong together
 
@@ -237,15 +248,17 @@ again.
 | Answer | What went wrong | What to do |
 |---|---|---|
 | `PROJECT_CHECKS_INVALID` | `checks` is not a list. | Make `checks` a JSON array, or `[]` for `NOT_TESTED`. |
-| `PROJECT_CHECK_INVALID` | A check entry is not an object, or it has a field other than `name`, `mode`, `command`, `github_check`, `required`. | Use an object with only the allowed fields for the mode. |
+| `PROJECT_CHECK_INVALID` | A check entry is not an object, or it has a field other than `name`, `mode`, `command`, `github_check`, `required`, `tool_folders`, `internet`. | Use an object with only the allowed fields for the mode. |
 | `PROJECT_CHECK_NAME_MISSING` | `name` is absent, `null`, empty or only whitespace. | Give the check a non-empty name. |
 | `PROJECT_CHECK_NAME_INVALID` | `name` is not a string or contains a control character. | Use printable text for `name`. |
 | `PROJECT_CHECK_NAME_DUPLICATE` | Two checks have the same `name`. | Give each check a unique `name`. |
 | `PROJECT_CHECK_REQUIRED_ONLY` | `required` is present with a value other than `true`. | Omit `required` or set it to `true`. |
 | `PROJECT_CHECK_TARGET_MISSING` | The entry has neither `command` nor `github_check`. | Add `github_check` for a GitHub check (or `command` for a local/remote check). |
 | `PROJECT_CHECK_CONFLICTING_TARGET` | The entry has both `command` and `github_check`. | Keep only `github_check` for a GitHub check, or only `command` for a local/remote check. |
-| `PROJECT_CHECK_FIELD_MODE_MISMATCH` | A `"github"` check has `command`, or a local/remote check has `github_check`. | Match the target field to the mode: `github_check` with `"github"`, `command` with `"local"` or `"remote"`. |
+| `PROJECT_CHECK_FIELD_MODE_MISMATCH` | A `"github"` check has `command`, a local/remote check has `github_check`, or a GitHub or remote check has `tool_folders` or `internet`. | Match the target field to the mode: `github_check` with `"github"`, `command` with `"local"` or `"remote"`; keep `tool_folders` and `internet` only with `"local"`. |
 | `PROJECT_CHECK_COMMAND_INVALID` | `command` is not a non-empty list of non-empty text strings. | For a local/remote check, give every argument as a non-empty string; for a GitHub check remove `command`. |
+| `PROJECT_CHECK_TOOL_FOLDERS_INVALID` | `tool_folders` of a local check is not a list, or an entry is not text that begins with `/` (for example `~/tools`), or it contains a control character. | Give a list of full paths, for example `["/home/example/tools"]`, or leave the field out. |
+| `PROJECT_CHECK_INTERNET_INVALID` | `internet` of a local check is not `true` or `false`, for example `"false"` in quotes. | Write `true` or `false` without quotes, or leave the field out (then the check has internet). |
 | `PROJECT_CHECK_GITHUB_CHECK_INVALID` | `github_check` is not non-empty text (for example empty, whitespace, a non-string, or contains a control character). | Put the exact GitHub check name as a non-empty string. |
 | `PROJECT_CHECK_GITHUB_UNTRUSTED` | `github_check` is not covered by any workflow in `ci_trust`, or `ci_trust` did not pass the coverage rules (for example wrong app id, wrong runner fields for the mode, or an invalid workflow). | Check the spelling against GitHub and the workflow's `code_check`/`docs_check`; make sure `github_actions_app_id` is `15368`, `mode` is `"github-hosted"` or `"self-hosted"`, and every workflow field and runner list follows the rules above. |
 | `EXECUTION_MODE_MISSING` | `mode` is absent. | Add `"mode": "github"` (or the mode your check uses). |

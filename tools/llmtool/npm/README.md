@@ -32,9 +32,15 @@ pushing a branch need your separate consent.
 - **The board starts at once** on machines where the lookup of their own host
   name is slow.
 
-A local check still runs with the full rights of your user account, on code
-that an AI has just written; the section "What local and remote checks run
-with" of `llmtool guide install-guide` says what you can do about it.
+In 0.1.1 a local check runs with the full rights of your user account, on code
+that an AI has just written. From the version after 0.1.1, local checks run
+contained: your home folder is closed to them, apart from tool folders that you
+name, while internet stays open unless you switch it off for a check, and some
+servers on your own machine can still be reached. On Linux this needs
+Bubblewrap (`bwrap`), which you install; a check that cannot be contained does
+not run. The section "What local and remote checks run with" of
+`llmtool guide install-guide` says what is closed, what stays open, and what
+you can do about it.
 
 ## What you need
 
