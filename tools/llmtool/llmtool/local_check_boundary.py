@@ -7,8 +7,11 @@ unless a rule here allows it. ``LocalCheckBoundary.check_itself`` runs small
 programs under exactly those words and says yes only when the rules hold.
 
 Nothing uses this module yet. These rules are separate from the ones for
-Developer runs in ``developer_routes/write_boundary.py``. Apple deprecates
-``sandbox-exec``; that is one more reason to call ``check_itself`` first.
+Developer runs in ``developer_routes/write_boundary.py``. Named semaphores
+are allowed only under names that start with ``/mp-``, and the system service
+``com.apple.trustd.agent`` is reached only when internet is allowed. Apple
+deprecates ``sandbox-exec``; that is one more reason to call ``check_itself``
+first.
 
 A refusal says in plain words what is wrong and never repeats a caller value.
 """
@@ -42,12 +45,15 @@ LOCAL_CHECK_BOUNDARY_INPUT_INVALID = 'LOCAL_CHECK_BOUNDARY_INPUT_INVALID'
 
 SANDBOX_EXECUTABLE = '/usr/bin/sandbox-exec'
 
-# The only system services a check can reach.
+_TRUSTD_AGENT = 'com.apple.trustd.agent'
+
+# System services a check can reach. com.apple.trustd.agent is reached only
+# when internet is allowed.
 SYSTEM_SERVICES = (
     'com.apple.system.opendirectoryd.libinfo',
     'com.apple.system.logger',
     'com.apple.system.notification_center',
-    'com.apple.trustd.agent',
+    _TRUSTD_AGENT,
     'com.apple.SystemConfiguration.configd',
     'com.apple.SystemConfiguration.DNSConfiguration',
 )
@@ -189,8 +195,10 @@ def _rules(writable, tools, hidden, internet):
         '(allow network-outbound (remote ip "localhost:*"))',
     ]
     rows.extend('(allow mach-lookup (global-name "' + name + '"))'
-                for name in SYSTEM_SERVICES)
+                for name in SYSTEM_SERVICES if name != _TRUSTD_AGENT)
+    rows.append('(allow ipc-posix-sem (regex "^/mp-"))')
     if internet:
+        rows.append('(allow mach-lookup (global-name "' + _TRUSTD_AGENT + '"))')
         rows.append('(allow network-outbound (remote ip "*:*"))')
         rows.append('(allow network-outbound (literal "' + _NAME_LOOKUP_SOCKET + '"))')
     return '\n'.join(rows)

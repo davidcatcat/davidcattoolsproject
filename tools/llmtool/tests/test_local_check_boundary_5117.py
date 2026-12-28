@@ -147,18 +147,27 @@ class RulesTests(_StandInMac):
         self.assertEqual([row for row in rows if 'mach' in row], [
             '(allow mach-lookup (global-name "' + name + '"))' for name in (
                 'com.apple.system.opendirectoryd.libinfo', 'com.apple.system.logger',
-                'com.apple.system.notification_center', 'com.apple.trustd.agent',
+                'com.apple.system.notification_center',
                 'com.apple.SystemConfiguration.configd',
                 'com.apple.SystemConfiguration.DNSConfiguration')])
+        self.assertEqual([row for row in rows if 'ipc-posix-sem' in row],
+                         ['(allow ipc-posix-sem (regex "^/mp-"))'])
+        self.assertNotIn('com.apple.trustd.agent', '\n'.join(rows))
 
-    def test_internet_adds_addresses_and_the_name_lookup_only(self):
+    def test_internet_adds_trustd_addresses_and_the_name_lookup_only(self):
         without, _ = self.parts(self.prepare())
         with_internet, _ = self.parts(self.prepare(internet=True))
         self.assertEqual([row for row in without if 'network' in row], [
             '(allow network-bind (local ip "localhost:*"))',
             '(allow network-inbound (local ip "localhost:*"))',
             '(allow network-outbound (remote ip "localhost:*"))'])
+        self.assertEqual([row for row in without if 'ipc-posix-sem' in row],
+                         ['(allow ipc-posix-sem (regex "^/mp-"))'])
+        self.assertNotIn('com.apple.trustd.agent', '\n'.join(without))
+        self.assertIn('(allow mach-lookup (global-name "com.apple.trustd.agent"))',
+                      with_internet)
         self.assertEqual(with_internet, without + [
+            '(allow mach-lookup (global-name "com.apple.trustd.agent"))',
             '(allow network-outbound (remote ip "*:*"))',
             '(allow network-outbound (literal "/private/var/run/mDNSResponder"))'])
 
@@ -305,6 +314,25 @@ def attempt(kind, path):
 print(json.dumps([attempt(*item) for item in json.loads(sys.argv[1])]))
 '''
 
+# Makes and uses one named semaphore, removing it afterwards. Prints "ok" or
+# the name of the error.
+SEMAPHORE_ATTEMPT = '''
+import _multiprocessing, errno, sys
+name, expect = sys.argv[1], sys.argv[2]
+try:
+    lock = _multiprocessing.SemLock(0, 1, 1, name, False)
+except OSError as error:
+    print(errno.errorcode.get(error.errno, 'unknown'))
+    sys.exit(0 if expect == 'refused' and error.errno == errno.EPERM else 1)
+try:
+    lock.acquire()
+    lock.release()
+finally:
+    _multiprocessing.sem_unlink(name)
+print('ok')
+sys.exit(0 if expect == 'ok' else 1)
+'''
+
 
 @unittest.skipUnless(sys.platform == 'darwin', 'requires real macOS sandbox-exec')
 class RealMacTests(_Folders):
@@ -316,9 +344,10 @@ class RealMacTests(_Folders):
         self.python_homes = list(dict.fromkeys(
             os.path.realpath(path) for path in (sys.base_prefix, sys.prefix)))
 
-    def run_python(self, made, *words):
+    def run_python(self, made, *words, contained=True):
         return subprocess.run(
-            [*made.prefix, self.python, '-B', *words], cwd=self.copy, timeout=120,
+            [*(made.prefix if contained else ()), self.python, '-B', *words],
+            cwd=self.copy, timeout=120,
             env={'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'HOME': str(self.home),
                  'TMPDIR': str(self.temp)},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -352,6 +381,37 @@ class RealMacTests(_Folders):
                         json.dumps([[kind, str(path)] for kind, path, _ in wanted]))
                     self.assertEqual(done.returncode, 0, done.stderr)
                     self.assertEqual(json.loads(done.stdout), [result for *_, result in wanted])
+
+    def test_multiprocessing_lock_works_with_and_without_internet(self):
+        program = '''
+import multiprocessing
+lock = multiprocessing.Lock()
+if not lock.acquire(timeout=30):
+    raise SystemExit('lock not acquired')
+lock.release()
+print('ok')
+'''
+        for internet in (False, True):
+            with self.subTest(internet=internet):
+                done = self.run_python(
+                    self.prepare(self.python_homes, internet=internet), '-c', program)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(done.stdout.strip(), 'ok')
+
+    def test_other_named_semaphore_is_refused(self):
+        name = '/llmtool-' + self.base.name
+        made = self.prepare(self.python_homes)
+        outside = self.run_python(made, '-c', SEMAPHORE_ATTEMPT, name, 'ok',
+                                  contained=False)
+        self.assertEqual(outside.returncode, 0, outside.stderr)
+        self.assertEqual(outside.stdout.strip(), 'ok')
+        for internet in (False, True):
+            with self.subTest(internet=internet):
+                inside = self.run_python(
+                    self.prepare(self.python_homes, internet=internet),
+                    '-c', SEMAPHORE_ATTEMPT, name, 'refused')
+                self.assertEqual(inside.returncode, 0, inside.stderr)
+                self.assertEqual(inside.stdout.strip(), 'EPERM')
 
     def test_check_of_itself_says_yes(self):
         # The start through the login session is refused as a part of this.
