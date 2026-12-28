@@ -242,6 +242,34 @@ class TaskIndexTuiTests(unittest.TestCase):
         self.assertEqual([r['task_id'] for r in found], [id_pending])
         self.assertEqual(store.gets, [id_none, id_pending])
 
+    def test_index_larger_than_4_mib_keeps_list_data_of_every_entry(self):
+        entries = {}
+        for number in range(100):
+            task_id = '%032x' % number
+            entries[task_id] = {
+                'stat': [1, 2, 3, 4, 5], 'readable': True,
+                'created_at': '2026-11-14T00:00:00Z', 'pm_session_id': None,
+                'tui': {
+                    'updated_at': '2026-11-14T01:00:00Z', 'stage': 'PM_INTAKE',
+                    'name': 'synthetic task %d ' % number + 'x' * 50000,
+                    'executor': None, 'prs': [], 'owner': False, 'terminal': False,
+                    'events': [], 'event_count': 0,
+                },
+                'inbox': task_index.INBOX_NONE,
+            }
+        index = task_index.TaskStatusIndex(self.store)
+        index.entries = entries
+        index.changed = True
+        index.flush()
+        self.assertGreater(self.path.stat().st_size, 4 * 1024 * 1024)
+        written = json.loads(self.path.read_text())
+        self.assertEqual(set(written['entries']), set(entries))
+        for task_id, entry in entries.items():
+            self.assertEqual(written['entries'][task_id]['tui'], entry['tui'])
+        loaded, reason = task_index.display_entries(self.store)
+        self.assertIsNone(reason)
+        self.assertEqual(loaded, entries)
+
 
 if __name__ == '__main__':
     unittest.main()
