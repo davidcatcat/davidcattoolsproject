@@ -115,6 +115,29 @@ class RealProgramShapeTests(unittest.TestCase):
             _success_result(type="result", **fields)
         )
 
+    def test_no_credential_error_with_null_or_absent_status(self):
+        for fields in ({"api_error_status": None}, {}):
+            with self.subTest(fields=fields):
+                self.assertEqual(
+                    self._read(is_error=True, api_error="no_credential", **fields),
+                    AccountSigninResult(is_error=True, auth_error=True),
+                )
+
+    def test_other_api_errors_with_null_status_remain_unreadable(self):
+        for value in ("other", ["no_credential"]):
+            with self.subTest(api_error=value):
+                self.assertEqual(
+                    self._read(is_error=True, api_error=value, api_error_status=None),
+                    AccountSigninResult(is_error=None, auth_error=False),
+                )
+
+    def test_success_ignores_no_credential(self):
+        self.assertEqual(
+            self._read(is_error=False, api_error="no_credential",
+                       api_error_status=None),
+            AccountSigninResult(is_error=False, auth_error=False),
+        )
+
     def test_error_with_success_subtype_reads_like_every_other_error(self):
         for status, auth_error in ((401, True), (403, True),
                                    (429, False), (500, False)):
