@@ -20,10 +20,14 @@ Pinned behaviour:
 """
 
 import io
+import json
+import os
+import tempfile
 import unittest
-from unittest.mock import MagicMock
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 
-from llmtool import roles_cli
+from llmtool import developer_routes, roles_cli
 from llmtool.errors import LLMToolError
 
 
@@ -285,6 +289,60 @@ class RunRolesTest(unittest.TestCase):
         self.assertEqual(stream.getvalue(),
                          'reviewer\tERROR\tROLE_UNKNOWN\n'
                          'writer\tERROR\tROLE_UNKNOWN\n')
+
+
+class RunRolesRouteConfigTest(unittest.TestCase):
+    def test_good_file_without_gw_agent_route_reports_route_not_configured(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / 'home'
+            home.mkdir()
+            sample_dir = root / 'plain sample folder'
+            sample_dir.mkdir()
+            routes_file = sample_dir / 'developer-routes.json'
+            routes_file.write_text(
+                json.dumps({
+                    'schema_version': 1,
+                    'routes': {
+                        'agy': {
+                            'executable': 'agy',
+                            'default_model': 'gemini-4-hydrogen-medium',
+                            'default_effort': 'medium',
+                            'denied_dirs': ['.gemini'],
+                            'state_dirs': {'policy': 'private-temp-only'},
+                        },
+                    },
+                    'roles': {
+                        'codex-reviewer': {'allowed_models': ['gpt-6.1-sol']},
+                        'claude-reviewer': {'allowed_models': ['claude-sonnet-5-5']},
+                        'agy-reviewer': {'allowed_models': ['claude-sonnet-5-5-medium']},
+                        'codex-debug': {'allowed_models': ['gpt-6.1-sol']},
+                        'claude-debug': {'allowed_models': ['claude-opus-5-6']},
+                    },
+                }),
+                encoding='utf-8',
+            )
+            stream = io.StringIO()
+            with patch.dict(os.environ, {}, clear=True), patch.object(
+                developer_routes, '_default_route_config_path', return_value=routes_file
+            ):
+                code = roles_cli.run_roles(
+                    object(), environ={}, home=home, stdout=stream
+                )
+        self.assertEqual(code, 1)
+        output = stream.getvalue()
+        rows = {line.split('\t')[0]: line.split('\t') for line in output.splitlines()}
+        self.assertEqual(
+            rows['gw-agent-developer'],
+            ['gw-agent-developer', 'ERROR', 'ROUTE_NOT_CONFIGURED'],
+        )
+        self.assertEqual(
+            rows['agy-developer'],
+            ['agy-developer', 'agy', '-', 'gemini-4-hydrogen-medium',
+             'medium', 'repo_default', 'repo_default'],
+        )
+        self.assertNotIn(str(root), output)
+        self.assertNotIn('plain sample folder', output)
 
 
 if __name__ == '__main__':
