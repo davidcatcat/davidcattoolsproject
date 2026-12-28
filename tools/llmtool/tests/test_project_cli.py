@@ -149,10 +149,11 @@ class ProjectListCLITests(unittest.TestCase):
         result = self.run_cli("project", "list")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, b"")
-        self.assertEqual(result.stderr, b"")
+        self.assertEqual(result.stderr, b"llmtool: no project is registered\n")
 
         result = self.run_cli("project", "list", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, b"")
         self.assertEqual(
             json.loads(result.stdout),
             {"schema_version": 1, "projects": []},

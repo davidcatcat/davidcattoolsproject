@@ -962,7 +962,71 @@ class KeyAndConfigTests(RegisterPlanBase):
             "demo", "--plan", "--config", str(self.config_path),
             permission_probes=ALL_PASS)
         self.assertEqual(code, 1)
-        self.assertEqual(err, "llmtool: PROJECT_INPUT_REQUIRED\n")
+        self.assertEqual(out, "")
+        self.assertEqual(
+            err,
+            "llmtool: PROJECT_INPUT_REQUIRED\n"
+            "llmtool: the config file is missing required fields: "
+            "target_branch\n")
+
+    def test_several_missing_config_fields_are_named(self):
+        self.write_config(self.config(
+            target_branch=_OMIT, checks=_OMIT, tools=_OMIT))
+        code, out, err = self.plan(
+            "demo", "--plan", "--config", str(self.config_path),
+            permission_probes=ALL_PASS)
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(
+            err,
+            "llmtool: PROJECT_INPUT_REQUIRED\n"
+            "llmtool: the config file is missing required fields: "
+            "checks, target_branch, tools\n")
+
+    def test_a_null_config_value_counts_as_missing(self):
+        self.write_config(self.config(target_branch=None))
+        code, out, err = self.plan(
+            "demo", "--plan", "--config", str(self.config_path),
+            permission_probes=ALL_PASS)
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(
+            err,
+            "llmtool: PROJECT_INPUT_REQUIRED\n"
+            "llmtool: the config file is missing required fields: "
+            "target_branch\n")
+
+    def test_null_ci_trust_is_not_missing(self):
+        self.write_config(self.config(ci_trust=None))
+        code, out, err = self.plan(
+            "demo", "--plan", "--config", str(self.config_path),
+            permission_probes=ALL_PASS)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+
+    def test_a_hidden_config_value_is_not_named(self):
+        sample = "quiet meadow lantern"
+        self.write_config(self.config(
+            target_branch=_OMIT,
+            tools={"git": sample, "gh_path": None, "lsof": None}))
+        code, out, err = self.plan(
+            "demo", "--plan", "--config", str(self.config_path),
+            permission_probes=ALL_PASS)
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        lines = err.splitlines()
+        self.assertEqual(lines[0], "llmtool: PROJECT_INPUT_REQUIRED")
+        self.assertEqual(len(lines), 2)
+        self.assertIn("target_branch", lines[1])
+        self.assertNotIn("tools", lines[1])
+        self.assertNotIn(sample, err)
+
+    def test_no_form_has_no_missing_fields_line(self):
+        self.write_config(self.config(target_branch=_OMIT))
+        code, out, err = self.plan("demo")
+        self.assertEqual(
+            (code, out, err),
+            (1, "", "llmtool: PROJECT_INPUT_REQUIRED\n"))
 
     def test_a_malformed_config_is_refused(self):
         for raw in (b"{", b"[]", b"\xef\xbb\xbf{}", b"\xff",
