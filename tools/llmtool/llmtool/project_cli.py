@@ -269,6 +269,9 @@ def _register_refusal(error, home, config_path, *,
                       include_missing_fields=True):
     """Print the refusal and, when the cause is one, one more hint line."""
     status = _refusal(error)
+    reason = getattr(error, "reason", None)
+    if type(reason) is str and reason:
+        folder_mode_hint.write_line("llmtool: " + reason, sys.stderr)
     if error.code == "TRUST_ANCESTOR_INVALID":
         folder_mode_hint.write_line(
             folder_mode_hint.registry_line(home), sys.stderr)
