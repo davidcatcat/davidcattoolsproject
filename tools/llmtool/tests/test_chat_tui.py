@@ -9400,7 +9400,9 @@ class TaskGroupListUiTests(Base):
         def opened(ui):
             ui.start_task.assert_called_once_with('show', 'b' * 32, None)
 
-        with patch.object(chat_tui_status, 'load_records', return_value=(records, 0)):
+        with patch('llmtool.task_store.TaskStore', return_value=object()), \
+                patch.object(chat_tui_status, 'load_list',
+                             return_value=(records, 0, None)):
             self.drive(['\x1bOR', initial, 'a', toggled_on, 'a', toggled_off,
                         refreshed, 'c', copied, '\r', opened])
 
