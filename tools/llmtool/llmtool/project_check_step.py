@@ -4,8 +4,13 @@ Runs the trusted argument list directly in an already-exported and verified
 copy supplied by an export callback, through
 ``selfdev_local_check.run_exported_local_check`` with an empty caller
 environment so only the fixed search path, private home and private temporary
-directory reach the child process.  Network access is allowed per the Owner
-decision on #2793.
+directory reach the child process.
+
+Every declared local check runs contained (#5117): through a
+``project_check_containment.ContainedCheckRunner`` of its own, which gets the
+tool folders and the choice about internet of that check.  There is no other
+way: when a check cannot be contained, it does not run, and the fixed code of
+the runner is stored as the refusal and reported with its plain words.
 
 When a check exited with a failure, the end of its output is kept in a private
 file beside the check record and reported to the caller (#5112).  That text is
@@ -16,7 +21,8 @@ from __future__ import annotations
 
 import shutil
 
-from . import local_check_runner, project_check_store as store, selfdev_local_check
+from . import local_check_runner, project_check_containment
+from . import project_check_store as store, selfdev_local_check
 from .project_local_checks_run import ProjectLocalChecksError, run_project_local_checks
 
 __all__ = [
@@ -24,15 +30,22 @@ __all__ = [
     'publish_checks',
 ]
 
+_CONTAINED = (
+    'Local checks run contained: files in the home folder are closed to them, and so are '
+    'services that are reached through a socket file, such as Docker. If this check needs '
+    'a tool or a file in the home folder, name its folder in the field tool_folders of the '
+    'check with llmtool project update. For anything else that is closed, give the check '
+    'the mode github or remote.')
+
 
 def run_project_local_check(
     commit,
     argv,
     export,
     *,
+    runner,
     timeout_seconds=local_check_runner.MAX_TIMEOUT_SECONDS,
     max_output_bytes=local_check_runner.MAX_OUTPUT_BYTES,
-    runner=None,
     temp_parent=None,
 ):
     """Run one declared local check in a fresh exported copy from ``export``.
@@ -41,11 +54,15 @@ def run_project_local_check(
     trusted command argument list.  ``export`` is a callable taking the empty
     target directory and populating it with the verified export.  Caller
     environment is always empty so only ``PATH``, ``HOME`` and ``TMPDIR``
-    reach the process.
+    reach the process.  ``runner`` has no default and None is refused, because
+    ``run_exported_local_check`` would then run the command without containment.
 
     Returns ``selfdev_local_check.SelfdevLocalCheckResult``.  Raises
     ``selfdev_local_check.SelfdevLocalCheckError`` on refusal.
     """
+    if runner is None:
+        raise selfdev_local_check.SelfdevLocalCheckError(
+            selfdev_local_check.SELFDEV_LOCAL_INPUT_INVALID)
     return selfdev_local_check.run_exported_local_check(
         commit,
         argv,
@@ -109,7 +126,18 @@ def publish_checks(project, task, head, digest, checks, export, *, report=None):
 
     ``report`` is an optional dict.  For a failed check it receives
     ``check_output`` and, when known, ``exit_code``; also for a stored decision.
+    When the runner says why a check has no result, it receives ``check_refusal``
+    with the code and the plain words.  Whenever local checks stop the publish,
+    it receives ``check_containment``: that they run contained and what to do.
     """
+    decision, stopped = _publish_checks(project, task, head, digest, checks, export, report)
+    if (report is not None and decision != store.DECISION_PASSED
+            and any(check.mode == 'local' for check in checks)):
+        report['check_containment'] = _CONTAINED
+    return decision, stopped
+
+
+def _publish_checks(project, task, head, digest, checks, export, report):
     keys = project, task, head, digest
     local = tuple(check for check in checks if check.mode == 'local')
     if any(check.mode not in ('local', 'remote', 'github') for check in checks):
@@ -144,7 +172,8 @@ def publish_checks(project, task, head, digest, checks, export, *, report=None):
         def run(_repository, commit, argv, **limits):
             nonlocal kept
             with local_check_runner.keep_failed_output(store.OUTPUT_JUDGED_BYTES) as kept:
-                result = run_project_local_check(commit, argv, populate, **limits)
+                result = run_project_local_check(
+                    commit, argv, populate, runner=runner, **limits)
             if result.commit != head:
                 raise ValueError
             return result
@@ -156,6 +185,8 @@ def publish_checks(project, task, head, digest, checks, export, *, report=None):
         stopped = None
         exit_code = None
         for check in local:
+            runner = project_check_containment.ContainedCheckRunner(
+                check.tool_folders, internet=check.internet)
             try:
                 item, = run_project_local_checks(
                     project, (check,), None, head, run=run, save=save)
@@ -163,6 +194,11 @@ def publish_checks(project, task, head, digest, checks, export, *, report=None):
             except ProjectLocalChecksError as exc:
                 refusal = exc.code
             if refusal is not None:
+                reason = runner.not_run
+                if reason is not None:
+                    refusal = reason.code
+                    if report is not None:
+                        report['check_refusal'] = {'code': reason.code, 'note': reason.words}
                 store.save_project_check_refusal(*keys, check.name, refusal)
                 decision = store.DECISION_REFUSED
             else:

@@ -66,8 +66,11 @@ class GithubOnlyPublishTests(unittest.TestCase):
         def export(_head):
             raise AssertionError('github-only publish must not export')
 
-        return project_check_step.publish_checks(
-            'sample-project', 'task-1', HEAD, 'c' * 64, checks, export)
+        report = {}
+        answer = project_check_step.publish_checks(
+            'sample-project', 'task-1', HEAD, 'c' * 64, checks, export, report=report)
+        self.assertEqual(report, {})  # Nothing about containment: no local check.
+        return answer
 
     def test_github_only_publishes_without_record_and_keeps_refusals(self):
         github_only = validate_project_checks([GITHUB], ci_trust=CI).checks

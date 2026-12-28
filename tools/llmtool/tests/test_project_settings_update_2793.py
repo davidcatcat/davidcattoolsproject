@@ -166,6 +166,14 @@ class SettingsUpdateTests(TrustFixture, unittest.TestCase):
                          ["trust.json"])
         self.assertEqual(self.select("beta").data_class, "INTERNAL")
 
+    def test_a_check_gets_its_containment_fields(self):
+        checks = [dict(CHECKS[0], tool_folders=["/opt/example"], internet=False)]
+        self.commit(self.plan({"checks": checks}))
+        self.assertEqual(json.loads(self.settings.read_bytes())["checks"], checks)
+        selected, = self.select().checks
+        self.assertEqual((selected["tool_folders"], selected["internet"]),
+                         (("/opt/example",), False))
+
     def test_plan_refusals(self):
         for code, changes in (
                 ("PLAN_CONFIG_INVALID", {**CHANGES, "target_branch": "dev"}),
@@ -175,7 +183,9 @@ class SettingsUpdateTests(TrustFixture, unittest.TestCase):
                                                 "checks": []}),
                 ("TRUST_SCHEMA_INVALID", {"data_class": "OTHER"}),
                 ("PROJECT_CHECK_TARGET_MISSING",
-                 {"checks": [{"name": "unit", "mode": "local"}]})):
+                 {"checks": [{"name": "unit", "mode": "local"}]}),
+                ("PROJECT_CHECK_TOOL_FOLDERS_INVALID",
+                 {"checks": [dict(CHECKS[0], tool_folders=["tools"])]})):
             with self.subTest(changes=changes):
                 self.assert_refused(code, self.plan, changes)
 

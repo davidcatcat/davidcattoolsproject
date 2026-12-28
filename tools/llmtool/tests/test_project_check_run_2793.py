@@ -14,6 +14,8 @@ from llmtool import project_check_step
 from llmtool import selfdev_local_check as slc
 
 _COMMIT = 'a' * 40
+# These tests are about the copy and its environment, not about containment.
+PLAIN_RUN = local_check_runner.run_local_check
 _PARENT_ONLY_NAMES = (
     'GIT_DIR',
     'GIT_CONFIG_GLOBAL',
@@ -83,10 +85,10 @@ class ProjectCheckRunTests(unittest.TestCase):
                 runner=recording_runner, temp_parent=str(self.temp_parent))
             first = project_check_step.run_project_local_check(
                 _COMMIT, [sys.executable, '-c', script], export,
-                temp_parent=str(self.temp_parent))
+                runner=PLAIN_RUN, temp_parent=str(self.temp_parent))
             second = project_check_step.run_project_local_check(
                 _COMMIT, [sys.executable, '-c', script], export,
-                temp_parent=str(self.temp_parent))
+                runner=PLAIN_RUN, temp_parent=str(self.temp_parent))
 
         self.assertTrue(recorded.passed)
         self.assertEqual(len(recorded_envs), 1)
@@ -112,7 +114,7 @@ class ProjectCheckRunTests(unittest.TestCase):
         )
         failed = project_check_step.run_project_local_check(
             _COMMIT, [sys.executable, '-c', fail_script], export,
-            temp_parent=str(self.temp_parent))
+            runner=PLAIN_RUN, temp_parent=str(self.temp_parent))
         self.assertFalse(failed.passed)
         self.assertEqual(failed.outcome.status, local_check_runner.STATUS_EXITED)
         self.assertEqual(failed.outcome.exit_code, 4)
@@ -134,7 +136,7 @@ class ProjectCheckRunTests(unittest.TestCase):
         with self.assertRaises(slc.SelfdevLocalCheckError) as raised:
             project_check_step.run_project_local_check(
                 _COMMIT, [sys.executable, '-c', 'pass'], bad_export,
-                temp_parent=str(self.temp_parent))
+                runner=PLAIN_RUN, temp_parent=str(self.temp_parent))
         self.assertEqual(raised.exception.code, slc.SELFDEV_LOCAL_EXPORT_FAILED)
         self._assert_nothing_left()
 
@@ -166,7 +168,7 @@ class ProjectCheckRunTests(unittest.TestCase):
         )
         result = project_check_step.run_project_local_check(
             _COMMIT, [sys.executable, '-c', script], lambda _tree_dir: None,
-            temp_parent=str(self.temp_parent))
+            runner=PLAIN_RUN, temp_parent=str(self.temp_parent))
         thread.join(timeout=5)
         self.assertTrue(result.passed)
         self.assertEqual(received, [b'ping'])
@@ -184,11 +186,13 @@ class ProjectCheckRunTests(unittest.TestCase):
             {'export': 'not-callable'},
             {'timeout_seconds': 0},
             {'max_output_bytes': -1},
+            {'runner': None},  # It would be a run without containment.
         ):
             params = {
                 'commit': _COMMIT,
                 'argv': [sys.executable, '-c', 'pass'],
                 'export': export,
+                'runner': PLAIN_RUN,
                 'temp_parent': str(self.temp_parent),
             }
             params.update(kwargs)
@@ -196,6 +200,9 @@ class ProjectCheckRunTests(unittest.TestCase):
                 with self.assertRaises(slc.SelfdevLocalCheckError) as raised:
                     project_check_step.run_project_local_check(**params)
                 self.assertEqual(raised.exception.code, slc.SELFDEV_LOCAL_INPUT_INVALID)
+        with self.assertRaises(TypeError):
+            project_check_step.run_project_local_check(
+                _COMMIT, [sys.executable, '-c', 'pass'], export)
         self.assertEqual(called, [])
         self._assert_nothing_left()
 
@@ -206,7 +213,8 @@ class ProjectCheckRunTests(unittest.TestCase):
             try:
                 project_check_step.run_project_local_check(
                     _COMMIT, [sys.executable, '-c', 'pass'],
-                    lambda _tree_dir: None, temp_parent=str(self.temp_parent))
+                    lambda _tree_dir: None, runner=PLAIN_RUN,
+                    temp_parent=str(self.temp_parent))
             except slc.SelfdevLocalCheckError as refusal:
                 inner['code'] = refusal.code
             return _outcome()
