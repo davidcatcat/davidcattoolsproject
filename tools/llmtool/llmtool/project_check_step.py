@@ -119,63 +119,64 @@ def publish_checks(project, task, head, digest, checks, export, *, report=None):
             return store.DECISION_PASSED, None
         return store.DECISION_REFUSED, None
     names = tuple(check.name for check in local)
-    claim = store.claim_project_check_record(*keys, names)
-    if claim.action == store.CLAIM_REUSE:
-        if claim.decision == store.DECISION_PASSED:
-            return claim.decision, None
-        record = store.load_project_check_record(*keys)
-        stopped = record.entries[-1].check if record and record.entries else None
-        if report is not None and claim.decision == store.DECISION_FAILED:
-            report.update(_output_report(_load_output(keys, stopped)))
-        return claim.decision, stopped
-    if claim.action != store.CLAIM_RUN:
-        return store.DECISION_REFUSED, None
-    try:
-        store.discard_project_check_output(*keys)
-    except Exception:
-        pass  # A left-over file never stops or changes the checks.
-    kept = None
-
-    def populate(directory):
-        with export(head) as source:
-            shutil.copytree(source, directory, symlinks=True, dirs_exist_ok=True)
-
-    def run(_repository, commit, argv, **limits):
-        nonlocal kept
-        with local_check_runner.keep_failed_output(store.OUTPUT_JUDGED_BYTES) as kept:
-            result = run_project_local_check(commit, argv, populate, **limits)
-        if result.commit != head:
-            raise ValueError
-        return result
-
-    def save(_project, _head, name, outcome):
-        store.save_project_check_result(*keys, name, outcome)
-
-    decision = store.DECISION_PASSED
-    stopped = None
-    exit_code = None
-    for check in local:
+    with store.lock_project_check_record(*keys):
+        claim = store.claim_project_check_record(*keys, names)
+        if claim.action == store.CLAIM_REUSE:
+            if claim.decision == store.DECISION_PASSED:
+                return claim.decision, None
+            record = store.load_project_check_record(*keys)
+            stopped = record.entries[-1].check if record and record.entries else None
+            if report is not None and claim.decision == store.DECISION_FAILED:
+                report.update(_output_report(_load_output(keys, stopped)))
+            return claim.decision, stopped
+        if claim.action != store.CLAIM_RUN:
+            return store.DECISION_REFUSED, None
         try:
-            item, = run_project_local_checks(
-                project, (check,), None, head, run=run, save=save)
-            refusal = item.refusal_code
-        except ProjectLocalChecksError as exc:
-            refusal = exc.code
-        if refusal is not None:
-            store.save_project_check_refusal(*keys, check.name, refusal)
-            decision = store.DECISION_REFUSED
-        else:
-            outcome = store.outcome_from_result(item.result)
-            if outcome == store.OUTCOME_PASS:
-                continue
-            decision = (store.DECISION_FAILED if outcome == store.OUTCOME_FAIL
-                        else store.DECISION_NOT_FINISHED)
-            exit_code = item.result.exit_code
-        stopped = check.name
-        break
-    store.save_project_check_decision(*keys, decision)
-    if decision == store.DECISION_FAILED:
-        output = _save_output(keys, stopped, exit_code, kept)
-        if report is not None:
-            report.update(_output_report(output, exit_code))
-    return decision, stopped
+            store.discard_project_check_output(*keys)
+        except Exception:
+            pass  # A left-over file never stops or changes the checks.
+        kept = None
+
+        def populate(directory):
+            with export(head) as source:
+                shutil.copytree(source, directory, symlinks=True, dirs_exist_ok=True)
+
+        def run(_repository, commit, argv, **limits):
+            nonlocal kept
+            with local_check_runner.keep_failed_output(store.OUTPUT_JUDGED_BYTES) as kept:
+                result = run_project_local_check(commit, argv, populate, **limits)
+            if result.commit != head:
+                raise ValueError
+            return result
+
+        def save(_project, _head, name, outcome):
+            store.save_project_check_result(*keys, name, outcome)
+
+        decision = store.DECISION_PASSED
+        stopped = None
+        exit_code = None
+        for check in local:
+            try:
+                item, = run_project_local_checks(
+                    project, (check,), None, head, run=run, save=save)
+                refusal = item.refusal_code
+            except ProjectLocalChecksError as exc:
+                refusal = exc.code
+            if refusal is not None:
+                store.save_project_check_refusal(*keys, check.name, refusal)
+                decision = store.DECISION_REFUSED
+            else:
+                outcome = store.outcome_from_result(item.result)
+                if outcome == store.OUTCOME_PASS:
+                    continue
+                decision = (store.DECISION_FAILED if outcome == store.OUTCOME_FAIL
+                            else store.DECISION_NOT_FINISHED)
+                exit_code = item.result.exit_code
+            stopped = check.name
+            break
+        store.save_project_check_decision(*keys, decision)
+        if decision == store.DECISION_FAILED:
+            output = _save_output(keys, stopped, exit_code, kept)
+            if report is not None:
+                report.update(_output_report(output, exit_code))
+        return decision, stopped

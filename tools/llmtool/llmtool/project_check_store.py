@@ -794,14 +794,43 @@ def load_project_check_record(
     )
 
 
-def _claim_result(
-    record: ProjectCheckRecord, checks: tuple[str, ...]
+def _claim_local_existing(
+    config_dir: Path,
+    project: str,
+    task: str,
+    head: str,
+    trust_digest: str,
+    checks: tuple[str, ...],
+    record: ProjectCheckRecord,
 ) -> ProjectCheckClaim:
     if record.checks != checks:
         raise ProjectCheckStoreError(PROJECT_CHECK_MISMATCHED)
-    if record.decision is not None:
+    if record.decision in (
+        DECISION_PASSED,
+        DECISION_FAILED,
+        DECISION_NOT_FINISHED,
+    ):
         return ProjectCheckClaim(CLAIM_REUSE, record.decision)
-    return ProjectCheckClaim(CLAIM_BLOCK)
+    if record.decision is None:
+        return ProjectCheckClaim(CLAIM_BLOCK)
+    entries = record.entries
+    if entries and entries[-1].outcome == OUTCOME_REFUSED:
+        entries = entries[:-1]
+    trust_dir = config_dir
+    for part in _record_directory_parts(project, task, head, trust_digest):
+        trust_dir = trust_dir / part
+    target = trust_dir / PROJECT_CHECK_RECORD_FILENAME
+    updated = ProjectCheckRecord(
+        project=record.project,
+        task=record.task,
+        head=record.head,
+        trust_digest=record.trust_digest,
+        checks=record.checks,
+        entries=entries,
+        decision=None,
+    )
+    _write_update(target, updated)
+    return ProjectCheckClaim(CLAIM_RUN)
 
 
 def claim_project_check_record(
@@ -816,9 +845,11 @@ def claim_project_check_record(
 ) -> ProjectCheckClaim:
     """Atomically claim the record before checks run.
 
-    ``CLAIM_RUN`` means a fresh record was claimed.  ``CLAIM_REUSE`` carries
-    the stored decision for the same four keys.  ``CLAIM_BLOCK`` means a
-    partial or interrupted record already exists and must block a rerun.
+    ``CLAIM_RUN`` means a fresh record was claimed, or a refused one had its
+    refusal tail cleared for a retry.  ``CLAIM_REUSE`` carries a stored pass,
+    failure or not-finished decision for the same four keys.  ``CLAIM_BLOCK``
+    means a partial or interrupted record already exists and must block a
+    rerun.
     """
     validated_project = _validate_project(project)
     validated_task = _validate_task(task)
@@ -835,7 +866,15 @@ def claim_project_check_record(
         validated_trust,
     )
     if existing is not None:
-        return _claim_result(existing, validated_checks)
+        return _claim_local_existing(
+            config_dir,
+            validated_project,
+            validated_task,
+            validated_head,
+            validated_trust,
+            validated_checks,
+            existing,
+        )
 
     trust_dir = _ensure_storage_tree(
         config_dir,
@@ -869,7 +908,15 @@ def claim_project_check_record(
             raise ProjectCheckStoreError(
                 PROJECT_CHECK_WRITE_FAILED
             ) from None
-        return _claim_result(existing, validated_checks)
+        return _claim_local_existing(
+            config_dir,
+            validated_project,
+            validated_task,
+            validated_head,
+            validated_trust,
+            validated_checks,
+            existing,
+        )
     return ProjectCheckClaim(CLAIM_RUN)
 
 
@@ -1353,7 +1400,7 @@ def project_remote_check_record_path(
 
 
 @contextmanager
-def lock_project_remote_check_record(
+def _lock_record_directory(
     project: str,
     task: str,
     head: str,
@@ -1362,11 +1409,6 @@ def lock_project_remote_check_record(
     env: Optional[Mapping[str, str]] = None,
     home: Optional[Union[str, os.PathLike[str]]] = None,
 ):
-    """Hold an exclusive lock on one remote record directory until exit.
-
-    The lock is tied to an open directory descriptor, so a killed process
-    releases it and a later call can proceed without a stale marker.
-    """
     validated_project, validated_task, validated_head, validated_trust = (
         _validated_record_keys(project, task, head, trust_digest)
     )
@@ -1408,6 +1450,48 @@ def lock_project_remote_check_record(
         except OSError:
             pass
         os.close(descriptor)
+
+
+@contextmanager
+def lock_project_check_record(
+    project: str,
+    task: str,
+    head: str,
+    trust_digest: str,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    home: Optional[Union[str, os.PathLike[str]]] = None,
+):
+    """Hold an exclusive lock on one local record directory until exit.
+
+    The lock is tied to an open directory descriptor, so a killed process
+    releases it and a later call can proceed without a stale marker.
+    """
+    with _lock_record_directory(
+        project, task, head, trust_digest, env=env, home=home
+    ):
+        yield
+
+
+@contextmanager
+def lock_project_remote_check_record(
+    project: str,
+    task: str,
+    head: str,
+    trust_digest: str,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    home: Optional[Union[str, os.PathLike[str]]] = None,
+):
+    """Hold an exclusive lock on one remote record directory until exit.
+
+    The lock is tied to an open directory descriptor, so a killed process
+    releases it and a later call can proceed without a stale marker.
+    """
+    with _lock_record_directory(
+        project, task, head, trust_digest, env=env, home=home
+    ):
+        yield
 
 
 def load_project_remote_check_record(
@@ -1768,6 +1852,7 @@ __all__ = [
     "load_project_check_output",
     "load_project_check_record",
     "load_project_remote_check_record",
+    "lock_project_check_record",
     "lock_project_remote_check_record",
     "outcome_from_result",
     "project_check_output_path",
