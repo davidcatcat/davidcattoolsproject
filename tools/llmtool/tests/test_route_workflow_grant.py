@@ -505,6 +505,10 @@ class DispatchCallerWorkflowGrantTests(unittest.TestCase):
             _result={'audit_sha256': 'a' * 64},
         )
         with contextlib.ExitStack() as stack:
+            # The account has no deployment.json or places.json: the run is local.
+            stack.enter_context(patch.object(
+                task_submission_cli.developer_place_selection.migration, 'paired',
+                return_value=False))
             stack.enter_context(patch.object(
                 task_submission_cli.worker_dispatch, 'evaluate',
                 return_value=SimpleNamespace(

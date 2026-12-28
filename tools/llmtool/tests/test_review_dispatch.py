@@ -1034,6 +1034,10 @@ class ReviewDispatchTests(unittest.TestCase):
         })
         reviewer = SimpleNamespace(root='/repo/reviewer-d6')
         create_args, runner_args = [], []
+        # The resolver's own answer for an account that sets no role: this home
+        # does not exist, so neither config.yaml nor the environment is read.
+        unset_role = self.real_resolve_role(
+            'codex-reviewer', environ={}, home=Path(self.temp.name) / 'no-home')
         def create(**kwargs):
             create_args.append(kwargs)
         def run_codex(**kwargs):
@@ -1045,7 +1049,7 @@ class ReviewDispatchTests(unittest.TestCase):
             result = self.invoke(
                 preflight=[(TASK, self.executor, HEAD, 'd' * 40, 'codex-reviewer'),
                            (TASK, self.executor, HEAD, 'd' * 40, 'codex-reviewer')],
-                create=create, codex_runner=run_codex)
+                create=create, codex_runner=run_codex, reviewer_role=unset_role)
         self.assertEqual(result['state'], 'COMPLETED')
         self.assertEqual(create_args[0]['reviewer_key'], 'codex-reviewer')
         self.assertEqual(result['account_mode'], 'CODEX_CLI')
