@@ -129,6 +129,11 @@ class DocsCheckTests(unittest.TestCase):
     def test_link_inside_fenced_code_is_ignored(self):
         self.assertFalse(self.findings("```md\n[example](missing.md)\n```\n"))
 
+    def test_gated_cards_exist_in_repository(self):
+        for name in docs_check.GATED_CARDS:
+            with self.subTest(card=name):
+                self.assertTrue((self.original / name).is_file(), name)
+
     def _card(self, name, size):
         card = self.repo / name
         card.parent.mkdir(parents=True, exist_ok=True)
@@ -141,28 +146,28 @@ class DocsCheckTests(unittest.TestCase):
         # prompt; the route tests hold each to 6144 bytes. A documentation-only
         # PR runs only docs_check, so an over-limit card at the PR head must
         # fail here with the file, size and limit named.
-        self._card("tools/llmtool/cards/common-core.md", 6903)
-        self._card("tools/llmtool/cards/developer.md", 7385)
+        self._card(".claude/skills/role-cards/common-core.md", 6903)
+        self._card(".claude/skills/role-cards/developer.md", 7385)
         findings = self.findings("# Good\n")
         self.assertIn(
-            "tools/llmtool/cards/common-core.md: 6903 bytes exceeds the 6144 byte prompt-prefix limit",
+            ".claude/skills/role-cards/common-core.md: 6903 bytes exceeds the 6144 byte prompt-prefix limit",
             findings,
         )
         self.assertIn(
-            "tools/llmtool/cards/developer.md: 7385 bytes exceeds the 6144 byte prompt-prefix limit",
+            ".claude/skills/role-cards/developer.md: 7385 bytes exceeds the 6144 byte prompt-prefix limit",
             findings,
         )
 
     def test_card_at_prefix_limit_passes(self):
-        self._card("tools/llmtool/cards/common-core.md", 6144)
-        self._card("tools/llmtool/cards/developer.md", 6144)
+        self._card(".claude/skills/role-cards/common-core.md", 6144)
+        self._card(".claude/skills/role-cards/developer.md", 6144)
         self.assertFalse(self.findings("# Good\n"))
 
     def test_card_one_byte_over_prefix_limit_fails(self):
-        self._card("tools/llmtool/cards/developer.md", 6145)
+        self._card(".claude/skills/role-cards/developer.md", 6145)
         self.assertEqual(
             self.findings("# Good\n"),
-            ["tools/llmtool/cards/developer.md: 6145 bytes exceeds the 6144 byte prompt-prefix limit"],
+            [".claude/skills/role-cards/developer.md: 6145 bytes exceeds the 6144 byte prompt-prefix limit"],
         )
 
     def test_pr_touching_no_card_is_checked_as_on_main(self):
@@ -178,7 +183,7 @@ class DocsCheckTests(unittest.TestCase):
         # PM, Reviewer and Debug cards are not held to the 6144 byte prefix
         # limit by the documentation check.
         for name in ("pm.md", "reviewer.md", "debug.md"):
-            self._card(f"tools/llmtool/cards/{name}", 8192)
+            self._card(f".claude/skills/role-cards/{name}", 8192)
         self.assertFalse(self.findings("# Good\n"))
 
 

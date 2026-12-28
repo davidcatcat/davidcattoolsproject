@@ -26,8 +26,8 @@ REPO = Path(__file__).resolve().parents[3]
 # The other role cards (PM, Reviewer, Debug) are not gated by this check.
 CARD_LIMIT = 6144
 GATED_CARDS = (
-    "tools/llmtool/cards/common-core.md",
-    "tools/llmtool/cards/developer.md",
+    ".claude/skills/role-cards/common-core.md",
+    ".claude/skills/role-cards/developer.md",
 )
 LINK = re.compile(r"(?<!!)\[[^\]]*\]\(\s*(?:<([^>]+)>|([^\s)]+))(?:\s+[^)]*)?\)")
 HEADING = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$")
