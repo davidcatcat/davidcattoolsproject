@@ -4,6 +4,7 @@ GitHub reads are injected fakes; nothing here opens a network connection.
 """
 
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -12,8 +13,9 @@ from unittest import mock
 
 import yaml
 
-from llmtool import cli, role_config, roles_cli, task_submission_cli
+from llmtool import cli, config_override, developer_routes, role_config, roles_cli, task_submission_cli
 from llmtool.config import user_config_path
+from llmtool.config_override import ConfigOverrideError, DEFAULT_MISSING_CODE
 from llmtool.developer_routes import load_route_config
 from llmtool.errors import LLMToolError
 from llmtool.owner_override import _MARKER
@@ -726,6 +728,98 @@ class RolesCommandTests(AccountBase):
         with mock.patch.object(cli, 'run_roles', return_value=0) as run:
             self.assertEqual(cli.main(['roles']), 0)
         run.assert_called_once()
+
+
+class DeveloperRouteConfigTests(ResolverBase):
+    def _minimal_routes_file(self, routes_dict):
+        sample_dir = self.root / 'plain sample folder'
+        sample_dir.mkdir(exist_ok=True)
+        routes_file = sample_dir / 'developer-routes.json'
+        routes_file.write_text(
+            json.dumps({'schema_version': 1, 'routes': routes_dict}),
+            encoding='utf-8',
+        )
+        return routes_file
+
+    def _agy_entry(self):
+        return {
+            'executable': 'agy',
+            'default_model': 'gemini-4-hydrogen-medium',
+            'default_effort': 'medium',
+            'denied_dirs': ['.gemini'],
+            'state_dirs': {'policy': 'private-temp-only'},
+        }
+
+    def test_absent_route_config_raises_route_config_unavailable(self):
+        with mock.patch.object(
+            config_override,
+            'resolve_config_resource',
+            side_effect=ConfigOverrideError(DEFAULT_MISSING_CODE),
+        ):
+            with self.assertRaises(LLMToolError) as caught:
+                self.resolve('gw-agent-developer')
+        self.assertEqual(caught.exception.role_config_code, 'ROUTE_CONFIG_UNAVAILABLE')
+        message = str(caught.exception)
+        self.assertIn('unavailable', message)
+        self.assertNotIn(str(self.root), message)
+        self.assertNotIn('gw-agent', message)
+
+    def test_good_file_without_route_raises_route_not_configured(self):
+        routes_file = self._minimal_routes_file({'agy': self._agy_entry()})
+        with mock.patch.object(
+            developer_routes, '_default_route_config_path', return_value=routes_file
+        ):
+            resolved = self.resolve('agy-developer')
+            self.assertEqual(resolved['model'], 'gemini-4-hydrogen-medium')
+            with self.assertRaises(LLMToolError) as caught:
+                self.resolve('gw-agent-developer')
+        self.assertEqual(caught.exception.role_config_code, 'ROUTE_NOT_CONFIGURED')
+        message = str(caught.exception)
+        self.assertIn('not configured', message)
+        self.assertNotIn(str(self.root), message)
+        self.assertNotIn('plain sample folder', message)
+        self.assertNotIn('gw-agent', message)
+
+    def test_broken_json_file_keeps_route_config_invalid(self):
+        sample_dir = self.root / 'plain sample folder'
+        sample_dir.mkdir(exist_ok=True)
+        routes_file = sample_dir / 'developer-routes.json'
+        routes_file.write_text('{plain sample broken json', encoding='utf-8')
+        with mock.patch.object(
+            developer_routes, '_default_route_config_path', return_value=routes_file
+        ):
+            with self.assertRaises(LLMToolError) as caught:
+                self.resolve('gw-agent-developer')
+        self.assertEqual(caught.exception.role_config_code, 'ROUTE_CONFIG_INVALID')
+        message = str(caught.exception)
+        self.assertNotIn(str(self.root), message)
+        self.assertNotIn('plain sample', message)
+
+    def test_entry_with_missing_field_keeps_route_config_invalid(self):
+        agy_missing = self._agy_entry()
+        del agy_missing['default_model']
+        routes_file = self._minimal_routes_file({'agy': agy_missing})
+        with mock.patch.object(
+            developer_routes, '_default_route_config_path', return_value=routes_file
+        ):
+            with self.assertRaises(LLMToolError) as caught:
+                self.resolve('agy-developer')
+        self.assertEqual(caught.exception.role_config_code, 'ROUTE_CONFIG_INVALID')
+
+        # A caller-supplied entry with a missing field also keeps its check and code.
+        with self.assertRaises(LLMToolError) as caught_caller:
+            self.resolve('gw-agent-developer', route_config={'default_effort': 'low'})
+        self.assertEqual(caught_caller.exception.role_config_code, 'ROUTE_CONFIG_INVALID')
+
+        # Even if load_route_config returns a partial entry, _route_entry refuses it.
+        with mock.patch.object(
+            developer_routes,
+            'load_route_config',
+            return_value={'schema_version': 1, 'routes': {'gw-agent': {'default_effort': 'low'}}},
+        ):
+            with self.assertRaises(LLMToolError) as caught_loaded:
+                self.resolve('gw-agent-developer')
+        self.assertEqual(caught_loaded.exception.role_config_code, 'ROUTE_CONFIG_INVALID')
 
 
 if __name__ == '__main__':

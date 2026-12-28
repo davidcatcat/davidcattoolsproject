@@ -42,6 +42,7 @@ KNOWN_ROLES = (
 )
 ROLE_MODEL_NOT_ALLOWED = "ROLE_MODEL_NOT_ALLOWED"
 ROUTE_CONFIG_UNAVAILABLE = "ROUTE_CONFIG_UNAVAILABLE"
+ROUTE_NOT_CONFIGURED = "ROUTE_NOT_CONFIGURED"
 # The exact shape validate_owner_override() returns for an accepted override.
 _VERIFIED_OVERRIDE_KEYS = frozenset({"route", "model", "ref", "comment_id"})
 
@@ -269,9 +270,15 @@ def _route_entry(route, route_config):
     if route_config is None:
         from .developer_routes import RouteError, load_route_config
         try:
-            route_config = load_route_config()["routes"].get(route)
-        except RouteError:
+            routes = load_route_config()["routes"]
+        except RouteError as exc:
+            if getattr(exc, "code", None) == ROUTE_CONFIG_UNAVAILABLE:
+                _fail("developer route configuration is unavailable",
+                      ROUTE_CONFIG_UNAVAILABLE)
             _fail("developer route configuration is invalid", "ROUTE_CONFIG_INVALID")
+        if type(routes) is not dict or route not in routes:
+            _fail("developer route is not configured", ROUTE_NOT_CONFIGURED)
+        route_config = routes[route]
     if (type(route_config) is not dict or
             type(route_config.get("default_model")) is not str or
             type(route_config.get("default_effort")) is not str or
