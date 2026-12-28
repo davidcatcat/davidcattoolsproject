@@ -152,9 +152,10 @@ class PublishChecksTests(base._Base):
         second = self.resume()
         self.assertEqual(second['codes'], list(codes))
         for answer in (first, second):  # Also from the stored decision.
-            for part in ('run contained', 'home folder', 'local services', 'tool_folders',
-                         'github or remote'):
+            for part in ('run contained', 'home folder', 'through a socket file, such as Docker',
+                         'tool_folders', 'llmtool project update', 'github or remote'):
                 self.assertIn(part, answer['check_containment'])
+            self.assertNotIn('local services', answer['check_containment'])
             self.assertNotIn('check_refusal', answer)
         self.assertEqual([event[0] for event in self.events], ['record', 'unit'])
 

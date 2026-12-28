@@ -31,10 +31,11 @@ __all__ = [
 ]
 
 _CONTAINED = (
-    'Local checks run contained: files in the home folder and local services are closed '
-    'to them. If this check needs a tool or a file from there, name its folder in the '
-    'field tool_folders of the check with llmtool project update, or give the check the '
-    'mode github or remote.')
+    'Local checks run contained: files in the home folder are closed to them, and so are '
+    'services that are reached through a socket file, such as Docker. If this check needs '
+    'a tool or a file in the home folder, name its folder in the field tool_folders of the '
+    'check with llmtool project update. For anything else that is closed, give the check '
+    'the mode github or remote.')
 
 
 def run_project_local_check(
