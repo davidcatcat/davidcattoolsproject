@@ -2,8 +2,8 @@
 
 Every test uses a temporary HOME only.  Git, ``gh``, the legacy trust file and
 the GitHub permission probes are fakes passed through the command's keyword
-seams; no test needs Git, the network or a prompt, and none replaces the state
-of a shared module.  All fixture values are synthetic.
+seams; no test needs Git, the network or a prompt, and none leaves the state
+of a shared module changed.  All fixture values are synthetic.
 """
 
 import contextlib
@@ -20,6 +20,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 from llmtool import cli, project_cli, project_files_read, project_observers, trust
 from llmtool.github_permission_summary import REQUIRED_PROBES
@@ -129,6 +130,17 @@ class RegisterPlanBase(unittest.TestCase):
         path.write_bytes(raw)
         path.chmod(0o600)
         return path
+
+    def gh_folder(self, name="ghbin", with_gh=True):
+        """Return a synthetic folder, optionally holding a stand-in gh."""
+        folder = self.home / name
+        folder.mkdir(parents=True, exist_ok=True)
+        folder.chmod(0o755)
+        if with_gh:
+            gh = folder / "gh"
+            gh.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            gh.chmod(0o755)
+        return str(folder)
 
     def readers(self, *, fetch=None, push=None, repository_ids=None,
                 user=None):
@@ -1089,14 +1101,21 @@ class IdentityRefusalTests(RegisterPlanBase):
             return reader
 
         readers.make_repository_reader = failing
-        code, out, err = self.plan_with_config(
+        self.write_config(self.config(tools={
+            "git": None, "gh_path": self.gh_folder(), "lsof": None}))
+        code, out, err = self.plan(
+            "demo", "--plan", "--config", str(self.config_path),
             permission_probes=ALL_PASS, readers=readers)
         self.assertEqual(code, 1)
         self.assertEqual(err, "llmtool: PROJECT_IDENTITY_UNVERIFIED\n")
 
     def test_a_missing_git_directory_is_unverified(self):
         shutil.rmtree(self.repo / ".git")
-        code, out, err = self.plan_with_config(permission_probes=ALL_PASS)
+        self.write_config(self.config(tools={
+            "git": None, "gh_path": self.gh_folder(), "lsof": None}))
+        code, out, err = self.plan(
+            "demo", "--plan", "--config", str(self.config_path),
+            permission_probes=ALL_PASS)
         self.assertEqual(code, 1)
         self.assertEqual(err, "llmtool: PROJECT_IDENTITY_UNVERIFIED\n")
 
@@ -1118,6 +1137,126 @@ class IdentityRefusalTests(RegisterPlanBase):
             permission_probes=ALL_PASS, readers=readers)
         self.assertEqual(code, 1)
         self.assertEqual(err, "llmtool: TRUST_REPOSITORY_INVALID\n")
+
+
+class IdentityGhHintTests(RegisterPlanBase):
+    """A missing gh is named in one more line of a PROJECT_IDENTITY_UNVERIFIED
+    refusal, coming from the same search rule as the registration readers."""
+
+    def failing_readers(self):
+        readers = self.readers()
+
+        def failing(project):
+            def reader(slug):
+                raise RuntimeError("synthetic outage")
+            return reader
+
+        readers.make_repository_reader = failing
+        return readers
+
+    def write_gh_config(self, gh_path):
+        self.write_config(self.config(tools={
+            "git": None, "gh_path": gh_path, "lsof": None}))
+
+    def run_failing_plan(self, *argv):
+        return self.plan(
+            *argv, "--config", str(self.config_path),
+            permission_probes=ALL_PASS, readers=self.failing_readers())
+
+    def refusal(self, config_path):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            status = project_cli._register_refusal(
+                TrustError("PROJECT_IDENTITY_UNVERIFIED"),
+                str(self.home), str(config_path))
+        return status, out.getvalue(), err.getvalue()
+
+    def test_a_missing_gh_adds_one_line_with_the_searched_folders(self):
+        empty = self.gh_folder("empty", with_gh=False)
+        self.write_gh_config(empty)
+        before = _snapshot(self.home)
+        for argv in (("demo", "--plan"),
+                     ("demo", "--apply", "--plan-digest", "0" * 64)):
+            with self.subTest(argv=argv):
+                code, out, err = self.run_failing_plan(*argv)
+                lines = err.splitlines()
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertEqual(lines[0],
+                                 "llmtool: PROJECT_IDENTITY_UNVERIFIED")
+                self.assertEqual(len(lines), 2)
+                self.assertIn(empty, lines[1])
+                self.assertIn("gh_path", lines[1])
+                self.assertIn("tools", lines[1])
+                self.assertIn("project's config file", lines[1])
+                self.assertIn("colon-separated", lines[1])
+                self.assertNotIn("PATH", lines[1])
+        self.assertEqual(_snapshot(self.home), before)
+
+    def test_a_stand_in_gh_adds_no_line(self):
+        with_gh = self.gh_folder(with_gh=True)
+        self.write_gh_config(with_gh)
+        code, out, err = self.run_failing_plan("demo", "--plan")
+        self.assertEqual((code, out, err),
+                         (1, "", "llmtool: PROJECT_IDENTITY_UNVERIFIED\n"))
+
+    def test_a_config_list_is_searched_in_order_and_named(self):
+        empty = self.gh_folder("empty", with_gh=False)
+        with_gh = self.gh_folder(with_gh=True)
+        search = empty + ":" + with_gh
+        self.write_gh_config(search)
+        code, out, err = self.run_failing_plan("demo", "--plan")
+        self.assertEqual((code, out, err),
+                         (1, "", "llmtool: PROJECT_IDENTITY_UNVERIFIED\n"))
+        os.remove(Path(with_gh) / "gh")
+        code, out, err = self.run_failing_plan("demo", "--plan")
+        lines = err.splitlines()
+        self.assertEqual(code, 1)
+        self.assertEqual(lines[0], "llmtool: PROJECT_IDENTITY_UNVERIFIED")
+        self.assertEqual(len(lines), 2)
+        self.assertIn(search, lines[1])
+
+    def test_null_gh_path_names_the_fixed_package_list(self):
+        fixed = self.gh_folder("fixed", with_gh=False)
+        self.write_gh_config(None)
+        with mock.patch.object(project_observers.task_completion,
+                               "_GH_PATH", fixed):
+            code, out, err = self.run_failing_plan("demo", "--plan")
+            lines = err.splitlines()
+            self.assertEqual(code, 1)
+            self.assertEqual(lines[0], "llmtool: PROJECT_IDENTITY_UNVERIFIED")
+            self.assertIn(fixed, lines[1])
+            self.gh_folder("fixed", with_gh=True)
+            code, out, err = self.run_failing_plan("demo", "--plan")
+            self.assertEqual((code, out, err),
+                             (1, "", "llmtool: PROJECT_IDENTITY_UNVERIFIED\n"))
+
+    def test_no_line_for_an_unsafe_config_value_or_unreadable_config(self):
+        for value in ("relative/bin", "",
+                      ":" + self.gh_folder("empty", with_gh=False)):
+            with self.subTest(gh_path=value):
+                self.write_gh_config(value)
+                self.assertEqual(
+                    self.refusal(self.config_path),
+                    (1, "", "llmtool: PROJECT_IDENTITY_UNVERIFIED\n"))
+        self.write_gh_config(self.gh_folder("empty2", with_gh=False))
+        self.assertEqual(
+            self.refusal(self.home / "cfg" / "absent.json"),
+            (1, "", "llmtool: PROJECT_IDENTITY_UNVERIFIED\n"))
+
+    def test_a_failing_hint_leaves_the_refusal_as_it_is(self):
+        self.write_gh_config(self.gh_folder("empty", with_gh=False))
+        with mock.patch.object(project_observers, "missing_gh_line",
+                               side_effect=OSError):
+            self.assertEqual(
+                self.refusal(self.config_path),
+                (1, "", "llmtool: PROJECT_IDENTITY_UNVERIFIED\n"))
+        with mock.patch.object(project_observers.shutil, "which",
+                               side_effect=OSError):
+            self.assertEqual(
+                self.refusal(self.config_path),
+                (1, "", "llmtool: PROJECT_IDENTITY_UNVERIFIED\n"))
 
 
 class UsageTests(RegisterPlanBase):

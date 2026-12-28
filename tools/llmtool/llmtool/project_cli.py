@@ -226,13 +226,27 @@ def _refusal(error):
     return 1
 
 
-def _register_refusal(error, home):
-    """Print the refusal and, when the cause is a folder that group or others
-    may write to, one more line with that folder and the command."""
+def _missing_gh_hint(config_path):
+    """Return the missing-gh line for the config's ``tools.gh_path``, or None."""
+    try:
+        from . import project_observers, project_register_plan
+        config = project_register_plan._parse_config(
+            project_register_plan._read_config_bytes(config_path))
+        return project_observers.missing_gh_line(
+            {"tools": config.get("tools")})
+    except Exception:
+        return None
+
+
+def _register_refusal(error, home, config_path):
+    """Print the refusal and, when the cause is one, one more hint line."""
     status = _refusal(error)
     if error.code == "TRUST_ANCESTOR_INVALID":
         folder_mode_hint.write_line(
             folder_mode_hint.registry_line(home), sys.stderr)
+    elif error.code == "PROJECT_IDENTITY_UNVERIFIED":
+        folder_mode_hint.write_line(
+            _missing_gh_hint(config_path), sys.stderr)
     return status
 
 
@@ -269,7 +283,7 @@ def run_project_register(args, *, home=None, **seams):
                 args.key, args.config, home=home, **seams)
         except (TrustError, ProjectKeyError, ProjectRootStatError,
                 ProjectGitHubUserError) as error:
-            return _register_refusal(error, home)
+            return _register_refusal(error, home, args.config)
         print(plan.text)
         return 0
 
@@ -287,7 +301,7 @@ def run_project_register(args, *, home=None, **seams):
                 plan, args.plan_digest, args.config, home=home, **seams)
         except (TrustError, ProjectKeyError, ProjectRootStatError,
                 ProjectGitHubUserError) as error:
-            return _register_refusal(error, home)
+            return _register_refusal(error, home, args.config)
         if commit.durability == project_register_commit.DURABILITY_CONFIRMED:
             print("project " + commit.project_id + " registered")
         else:
