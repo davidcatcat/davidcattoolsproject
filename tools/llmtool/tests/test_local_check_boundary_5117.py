@@ -153,8 +153,9 @@ class RulesTests(_StandInMac):
         self.assertEqual([row for row in rows if 'ipc-posix-sem' in row],
                          ['(allow ipc-posix-sem (ipc-posix-name-prefix "/mp-"))'])
         self.assertNotIn('com.apple.trustd.agent', '\n'.join(rows))
+        self.assertNotIn('com.apple.TrustEvaluationAgent', '\n'.join(rows))
 
-    def test_internet_adds_trustd_addresses_and_the_name_lookup_only(self):
+    def test_internet_adds_both_services_and_the_name_lookup_only(self):
         without, _ = self.parts(self.prepare())
         with_internet, _ = self.parts(self.prepare(internet=True))
         self.assertEqual([row for row in without if 'network' in row], [
@@ -164,10 +165,14 @@ class RulesTests(_StandInMac):
         self.assertEqual([row for row in without if 'ipc-posix-sem' in row],
                          ['(allow ipc-posix-sem (ipc-posix-name-prefix "/mp-"))'])
         self.assertNotIn('com.apple.trustd.agent', '\n'.join(without))
+        self.assertNotIn('com.apple.TrustEvaluationAgent', '\n'.join(without))
         self.assertIn('(allow mach-lookup (global-name "com.apple.trustd.agent"))',
+                      with_internet)
+        self.assertIn('(allow mach-lookup (global-name "com.apple.TrustEvaluationAgent"))',
                       with_internet)
         self.assertEqual(with_internet, without + [
             '(allow mach-lookup (global-name "com.apple.trustd.agent"))',
+            '(allow mach-lookup (global-name "com.apple.TrustEvaluationAgent"))',
             '(allow network-outbound (remote ip "*:*"))',
             '(allow network-outbound (literal "/private/var/run/mDNSResponder"))'])
 
