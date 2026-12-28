@@ -2,7 +2,7 @@
 
 A local check runs code that an AI has just written. This module gives the
 words to put before the command of the check, so that Linux runs it through
-``/usr/bin/bwrap``. Nothing uses it yet.
+``/usr/bin/bwrap``. ``project_check_containment.py`` uses it.
 
 Inside:
 
