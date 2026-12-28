@@ -181,9 +181,16 @@ class SetupCliTests(unittest.TestCase):
         self.assertEqual(code_opt, 0)
         self.assertTrue(json.loads(out_opt)['appliable'])
 
+    def test_bare_setup_without_terminal_refuses_like_run_and_writes_nothing(self):
+        code, out, err = self._run([])
+        self.assertEqual((code, out), (1, ''))
+        self.assertIn('SETUP_GUIDED_TTY_REQUIRED', err)
+        self.assertEqual((code, out, err), self._run(['run']))
+        self.assertEqual(list(self.home.iterdir()), [])
+
     def test_usage_errors_return_two(self):
         for argv in (
-            [],
+            ['--json'],
             ['--plan', '--project', 'alpha'],
             ['--plan', '--project-config', str(self.base / 'p.json')],
             ['--project', 'alpha', '--project-config', str(self.base / 'p.json')],
@@ -284,7 +291,9 @@ class SetupCliTests(unittest.TestCase):
         self.assertEqual(out, '')
         self.assertEqual(
             err.strip(),
-            'llmtool: ' + setup_cli.SETUP_CLI_PLAN_NOT_APPLIABLE)
+            'llmtool: ' + setup_cli.SETUP_CLI_PLAN_NOT_APPLIABLE + '\n'
+            'llmtool: run llmtool setup --plan with the same options '
+            'except --plan-digest to see the refused step or failed check.')
         self.assertEqual(list(self.home.iterdir()), [])
 
     def test_a_later_step_refusal_reports_its_code_and_earlier_applied(self):

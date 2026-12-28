@@ -52,6 +52,9 @@ _COMPONENT_REQUIREDNESS = {
     'config': 'required',
     'diagnostics_store': 'required',
 }
+_ROUTES_REMEDIATION = (
+    'Run llmtool setup for first-time setup. Otherwise, repair or restore developer-routes.json.'
+)
 _COMPONENT_REMEDIATIONS = {
     ('runtime', 'RUNTIME_PYTHON_UNSUPPORTED'): 'Upgrade to Python 3.9 or newer.',
     ('runtime', 'RUNTIME_PYYAML_MISSING'): 'Install PyYAML in the active Python environment.',
@@ -76,14 +79,19 @@ _COMPONENT_REMEDIATIONS = {
     ('agent_clis', 'AGENT_CLIS_NONE_AVAILABLE'): (
         'Install at least one supported agent CLI (claude, codex, agy, or opencode) on PATH.'
     ),
-    ('developer_routes', 'ROUTE_CONFIG_INVALID'): 'Fix the repository developer route configuration file.',
-    ('developer_routes', 'DEVELOPER_ROUTES_INVALID'): 'Check and repair the developer route configuration.',
-    ('dispatch_policy', 'WORKER_POLICY_MISSING'): 'Restore the repository worker-dispatch.json policy file.',
+    ('developer_routes', 'ROUTE_CONFIG_INVALID'): _ROUTES_REMEDIATION,
+    ('developer_routes', 'DEVELOPER_ROUTES_INVALID'): _ROUTES_REMEDIATION,
+    ('dispatch_policy', 'WORKER_POLICY_MISSING'): (
+        'Run llmtool setup for first-time setup. Otherwise, restore worker-dispatch.json.'
+    ),
     ('dispatch_policy', 'WORKER_POLICY_INVALID'): 'Fix schema or field errors in worker-dispatch.json.',
     ('dispatch_policy', 'WORKER_POLICY_ENTRY_MISSING'): 'Add the missing worker entries to worker-dispatch.json.',
     ('dispatch_policy', 'WORKER_POLICY_AMBIGUOUS'): 'Resolve ambiguous worker-dispatch.json policy locations.',
     ('dispatch_policy', 'WORKER_POLICY_CHANGED'): 'Reload or reconcile the modified worker-dispatch.json policy.',
-    ('dispatch_policy', 'WORKER_REPOSITORY_CONFIG_INVALID'): 'Fix the repository dispatch configuration.',
+    ('dispatch_policy', 'WORKER_REPOSITORY_CONFIG_INVALID'): (
+        "Check llmtool's own trust file (~/.config/llmtool/trust.json) and the folders above it. "
+        'They must belong to you and must not be writable by group or others.'
+    ),
     ('provider_probe', 'PROVIDER_PROBE_NOT_RUN'): (
         'Offline check only; verify provider connectivity explicitly when needed.'
     ),
@@ -1358,6 +1366,23 @@ def _check_developer_routes(scope=None):
     )
 
 
+def _dispatch_folder_line(scope):
+    """Only suggest a command using ~ when it names the home checked by trust."""
+    from . import folder_mode_hint, trust
+
+    if scope is None:
+        try:
+            home = trust.pwd.getpwuid(os.geteuid()).pw_dir
+        except (KeyError, OSError):
+            return None
+        environ = os.environ
+    else:
+        home, environ = scope
+    if environ.get('HOME', home) != home:
+        return None
+    return folder_mode_hint.registry_line(home)
+
+
 def _check_dispatch_policy(scope=None):
     """Validate dispatch policy through the real worker_dispatch policy parser."""
     from . import worker_dispatch
@@ -1378,7 +1403,11 @@ def _check_dispatch_policy(scope=None):
                     worker_dispatch.evaluate_for(
                         key, home=scope.home, environ=scope.environ))
         if decision.reason_code in parse_error_codes:
-            return _component('dispatch_policy', decision.reason_code, 'FAIL')
+            remediation = None
+            if decision.reason_code == 'WORKER_REPOSITORY_CONFIG_INVALID':
+                remediation = _dispatch_folder_line(scope)
+            return _component('dispatch_policy', decision.reason_code, 'FAIL',
+                              remediation=remediation)
         if policy_sha256 is None and decision.policy_sha256 is not None:
             policy_sha256 = decision.policy_sha256
         decisions[key] = decision.reason_code

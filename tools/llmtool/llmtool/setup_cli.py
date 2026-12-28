@@ -423,16 +423,6 @@ def _apply_confirmed_plan(plan, plan_digest, *, user_config_bytes,
     return None, results
 
 
-def _is_terminal():
-    for stream in (sys.stdin, sys.stdout):
-        try:
-            if not stream.isatty():
-                return False
-        except Exception:
-            return False
-    return True
-
-
 def run_setup(args, *, env=None, home=None, build_plan=None):
     """Run ``setup --plan``, ``setup --apply`` or guided ``setup [run]``."""
     plan_form = bool(getattr(args, 'plan', False))
@@ -443,20 +433,14 @@ def run_setup(args, *, env=None, home=None, build_plan=None):
     project_config = getattr(args, 'project_config', None)
     user_config_path = getattr(args, 'user_config', None)
     as_json = bool(getattr(args, 'json', False))
-    if action == 'run':
+    if action == 'run' or (not plan_form and not apply_form):
         if (plan_form or apply_form or plan_digest is not None or
                 user_config_path is not None or project is not None or
                 project_config is not None or as_json):
             return _usage_error()
         from . import setup_guided
         return setup_guided.run_guided_setup(env=env, home=home)
-    if plan_form == apply_form:
-        if (action is None and not plan_form and not apply_form and
-                plan_digest is None and user_config_path is None and
-                project is None and project_config is None and
-                not as_json and _is_terminal()):
-            from . import setup_guided
-            return setup_guided.run_guided_setup(env=env, home=home)
+    if plan_form and apply_form:
         return _usage_error()
     if plan_form and plan_digest is not None:
         return _usage_error()
@@ -518,9 +502,12 @@ def run_setup(args, *, env=None, home=None, build_plan=None):
             print(_format_apply_text(results))
     if refusal is not None:
         status = _refusal(refusal)
-        folder_mode_hint.write_line(
-            _folder_line(plan.steps if results is None else results,
-                         env=env, home=home), sys.stderr)
+        line = _folder_line(plan.steps if results is None else results,
+                            env=env, home=home)
+        if line is None and refusal == SETUP_CLI_PLAN_NOT_APPLIABLE:
+            line = ('llmtool: run llmtool setup --plan with the same options '
+                    'except --plan-digest to see the refused step or failed check.')
+        folder_mode_hint.write_line(line, sys.stderr)
         return status
     return 0
 

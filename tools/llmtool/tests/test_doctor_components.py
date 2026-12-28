@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from llmtool import cli, developer_routes, doctor, worker_dispatch
+from llmtool import cli, developer_routes, doctor, folder_mode_hint, worker_dispatch
 
 
 class DoctorComponentsTests(unittest.TestCase):
@@ -216,6 +216,42 @@ class DoctorComponentsTests(unittest.TestCase):
                           side_effect=OSError('exec error')):
                 res = doctor._check_gh()
             self.assertEqual((res['code'], res['status']), ('GH_AUTH_ERROR', 'FAIL'))
+
+    def test_dispatch_folder_remediation_uses_the_checked_home(self):
+        home = str(self.make_identity_home('checked'))
+        code = 'WORKER_REPOSITORY_CONFIG_INVALID'
+        decision = worker_dispatch.PolicyDecision('agy', False, code, None)
+        for mode, env_home in ((0o775, home), (0o755, home), (0o775, str(self.user))):
+            with self.subTest(mode=oct(mode), env_home=env_home), \
+                    patch.object(worker_dispatch, 'evaluate_for', return_value=decision):
+                (Path(home) / '.config').chmod(mode)
+                result = doctor._check_dispatch_policy(doctor._Scope(home, {'HOME': env_home}))
+                self.assertEqual((result['code'], result['status']), (code, 'FAIL'))
+                text = result['remediation']
+                self.assertNotIn(home, text)
+                self.assertNotIn(env_home, text)
+                if mode == 0o775 and env_home == home:
+                    self.assertEqual(text, folder_mode_hint.registry_line(home))
+                    self.assertIn('chmod go-w ~/.config', text)
+                else:
+                    self.assertNotIn('chmod', text)
+                    self.assertIn('trust.json', text)
+                    self.assertIn('folders above', text)
+                    self.assertIn('belong to you', text)
+                    self.assertIn('not be writable by group or others', text)
+
+    def test_first_setup_and_existing_file_remedies(self):
+        for name, code, filename in (
+            ('dispatch_policy', 'WORKER_POLICY_MISSING', 'worker-dispatch.json'),
+            ('developer_routes', 'DEVELOPER_ROUTES_INVALID', 'developer-routes.json'),
+            ('developer_routes', 'ROUTE_CONFIG_INVALID', 'developer-routes.json'),
+        ):
+            with self.subTest(code=code):
+                text = doctor._component(name, code, 'FAIL')['remediation']
+                self.assertIn('llmtool setup', text)
+                self.assertIn(filename, text)
+                self.assertRegex(text, 'restore|repair')
+                self.assertNotIn('repository', text)
 
     def test_developer_routes_and_dispatch_policy_components(self):
         fake_routes = {'schema_version': 1, 'routes': {'agy': {}, 'claude': {}}, 'roles': {'codex-reviewer': {}}}
