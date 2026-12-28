@@ -168,6 +168,10 @@ class _Base(unittest.TestCase):
                                     return_value=copy.deepcopy(RULES))
         patcher.start()
         self.addCleanup(patcher.stop)
+        review_patcher = mock.patch.object(eligibility.formal_review_setting, 'required',
+                                           return_value=True)
+        review_patcher.start()
+        self.addCleanup(review_patcher.stop)
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.home = Path(temporary.name)
