@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import subprocess
 import sys
@@ -70,7 +71,7 @@ def _command_key(argv):
     return module if module else " ".join(argv)
 
 
-def _fake_runner(outputs):
+def _fake_runner(outputs, *, observe=None):
     """Run a fake command set keyed by module name or joined argv."""
     calls = []
 
@@ -78,6 +79,8 @@ def _fake_runner(outputs):
         calls.append(list(argv))
         payload, exit_status = outputs.get(_command_key(argv), (b"", 0))
         kwargs["stdout"].write(payload)
+        if observe:
+            observe(argv, kwargs.get("env"))
         return CompletedProcess(argv, exit_status, None)
 
     run.calls = calls
@@ -173,6 +176,76 @@ class TestRunnerTests(unittest.TestCase):
         self.assertEqual(result["plan"]["levels"][-1]["level"], "L3")
         self.assertEqual(calls[-1][0], ["make", "check"])
         self.assertFalse(result["summary"]["execution_verified"])
+
+
+class TestCommandEnvironmentTests(unittest.TestCase):
+    def _run(self, changed, logs, runner, dependencies=()):
+        head = "a" * 40
+        with patch("llmtool.test_runner._git", side_effect=[
+                os.fsencode(Path.cwd()), b"", head.encode(), b""]), \
+                patch("llmtool.test_runner.collect_changed_paths", return_value=[changed]):
+            return run_plan(head, log_dir=logs, runner=runner, dependency_tests=dependencies)
+
+    def test_l1_l2_and_l3_start_empty_and_keep_user_packages(self):
+        removed = ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "XDG_CONFIG_HOME",
+                   "XDG_STATE_HOME", "XDG_DATA_HOME")
+        with tempfile.TemporaryDirectory() as temp:
+            logs = Path(temp) / "logs"
+            user_base = str(Path(temp) / "user-packages")
+            caller = dict.fromkeys(removed, "present")
+            caller.update(HOME=temp, PATH="/bin", LANG="C", PYTHONPATH=temp)
+            homes = []
+
+            def observe(argv, env):
+                self.assertEqual(dict(os.environ), caller)
+                if argv[0] == "git":
+                    self.assertIsNone(env)
+                    return
+                expected = caller.copy()
+                expected["PATH"] = str(Path(sys.executable).parent) + os.pathsep + "/bin"
+                if argv != ["make", "syntax"]:
+                    for name in removed:
+                        expected.pop(name)
+                    home = Path(env["HOME"])
+                    self.assertNotEqual(home, Path(temp))
+                    self.assertEqual(home.stat().st_mode & 0o077, 0)
+                    self.assertEqual(list(home.iterdir()), [])
+                    (home / "settings").touch()
+                    homes.append(home)
+                    expected.update(HOME=str(home), PYTHONUSERBASE=user_base)
+                self.assertEqual(env, expected)
+
+            runner = _fake_runner({}, observe=observe)
+            with patch.dict(os.environ, caller, clear=True), \
+                    patch("llmtool.test_runner.site.getuserbase", return_value=user_base):
+                selected = self._run(_KNOWN_IMPACT_PATH, logs, runner,
+                                     ["tools/llmtool/tests/test_review_exchange.py"])
+                full = self._run("tools/llmtool/llmtool/new_unknown.py", logs, runner)
+                self.assertEqual(dict(os.environ), caller)
+            self.assertEqual(len(homes), 4)  # two L1, one L2, one L3
+            for home in homes:
+                self.assertFalse(home.exists())
+            for result in (selected, full):
+                for item in result["execution"]:
+                    self.assertTrue(Path(item["log_path"]).is_file())
+
+    def test_command_exception_removes_home_and_retains_log(self):
+        homes = []
+
+        def fail(argv, env):
+            if argv == ["make", "check"]:
+                home = Path(env["HOME"])
+                self.assertEqual(list(home.iterdir()), [])
+                homes.append(home)
+                raise OSError("command failed")
+
+        runner = _fake_runner({"make check": (b"partial output", 1)}, observe=fail)
+        with tempfile.TemporaryDirectory() as temp:
+            logs = Path(temp) / "logs"
+            with self.assertRaisesRegex(OSError, "command failed"):
+                self._run("tools/llmtool/llmtool/new_unknown.py", logs, runner)
+            self.assertFalse(homes[0].exists())
+            self.assertIn(b"partial output", [p.read_bytes() for p in logs.glob("*/*.log")])
 
 
 class GitTimeoutTests(unittest.TestCase):

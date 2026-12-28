@@ -10,9 +10,12 @@ import hashlib
 import json
 import os
 import re
+import site
 import subprocess
 import sys
+import tempfile
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 from .test_run_summary import summarize_test_run
@@ -160,6 +163,26 @@ def _plan_commands(plan):
     return commands
 
 
+@contextmanager
+def _command_environment(level):
+    # Keep python3 (including nested make invocations) on this interpreter.
+    env = os.environ.copy()
+    env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env.get("PATH", "")
+    if level == "L0":
+        yield env
+        return
+
+    for name in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "XDG_CONFIG_HOME",
+                 "XDG_STATE_HOME", "XDG_DATA_HOME"):
+        env.pop(name, None)
+    # Preserve Python's normal user-site discovery after HOME changes.
+    if not env.get("PYTHONUSERBASE"):
+        env["PYTHONUSERBASE"] = site.getuserbase()
+    with tempfile.TemporaryDirectory(prefix="llmtool-test-home-") as home:
+        env["HOME"] = home
+        yield env
+
+
 def run_plan(base_sha, *, cwd=None, dependency_tests=(), log_dir=None,
              runner=subprocess.run):
     cwd = Path(cwd or Path.cwd()).resolve(strict=True)
@@ -185,12 +208,9 @@ def run_plan(base_sha, *, cwd=None, dependency_tests=(), log_dir=None,
     for ordinal, (argv, relative_cwd, level) in enumerate(test_commands, start=1):
         command_cwd = root / relative_cwd
         command = list(argv)
-        # Keep selector's fixed argv while ensuring python3 (including a
-        # nested `make check`) resolves to this task's interpreter.
-        env = os.environ.copy()
-        env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env.get("PATH", "")
-        result, log, log_path, log_digest = _run_logged(
-            run_dir, ordinal, runner, command, cwd=command_cwd, env=env)
+        with _command_environment(level) as env:
+            result, log, log_path, log_digest = _run_logged(
+                run_dir, ordinal, runner, command, cwd=command_cwd, env=env)
         details = _counts_and_failures(log, result.returncode)
         execution.append({"kind": level, "argv": command,
                           "exit_status": result.returncode,
