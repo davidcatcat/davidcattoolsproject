@@ -11,7 +11,10 @@ from pathlib import Path
 
 
 _INDEX_NAME = 'task-status-index.json'
-_MAX_INDEX_BYTES = 4 * 1024 * 1024
+# Upper bound for the index file. The 8904-Task store has about 6.5 million
+# bytes of content with its list data, so ten times that store is about 65
+# million bytes; 128 MiB leaves room for that with margin.
+_MAX_INDEX_BYTES = 128 * 1024 * 1024
 _SCHEMA_VERSION = 1
 # A full rebuild can take minutes on a large store (Issue 4120). The wait for a
 # rebuild lock is longer than that observation, yet bounded: a rebuilder that
