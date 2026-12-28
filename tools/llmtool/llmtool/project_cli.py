@@ -205,6 +205,8 @@ def run_project_list(args):
         }
         print(json.dumps(output, indent=2))
     else:
+        if not rows:
+            print("llmtool: no project is registered", file=sys.stderr)
         for row in rows:
             print(_text_row(row, legacy_id))
     return 0
@@ -238,7 +240,33 @@ def _missing_gh_hint(config_path):
         return None
 
 
-def _register_refusal(error, home, config_path):
+def _missing_fields_hint(config_path):
+    """Return the missing-fields line for a readable config, or None.
+
+    Required fields come from the plan's config and declaration lists and the
+    draft rule: every base field must be supplied and non-null, except that
+    ``ci_trust`` may be null.  Only field names are returned, never values.
+    """
+    try:
+        from . import project_register_plan
+        config = project_register_plan._parse_config(
+            project_register_plan._read_config_bytes(config_path))
+        required = (project_register_plan.CONFIG_FIELDS -
+                    project_register_plan.DECLARATION_FIELDS)
+        missing = sorted(
+            name for name in required
+            if name not in config or
+            (config[name] is None and name != "ci_trust"))
+        if not missing:
+            return None
+        return ("llmtool: the config file is missing required fields: " +
+                ", ".join(missing))
+    except Exception:
+        return None
+
+
+def _register_refusal(error, home, config_path, *,
+                      include_missing_fields=True):
     """Print the refusal and, when the cause is one, one more hint line."""
     status = _refusal(error)
     if error.code == "TRUST_ANCESTOR_INVALID":
@@ -247,6 +275,12 @@ def _register_refusal(error, home, config_path):
     elif error.code == "PROJECT_IDENTITY_UNVERIFIED":
         folder_mode_hint.write_line(
             _missing_gh_hint(config_path), sys.stderr)
+    elif error.code == PROJECT_INPUT_REQUIRED and include_missing_fields:
+        try:
+            line = _missing_fields_hint(config_path)
+        except Exception:
+            line = None
+        folder_mode_hint.write_line(line, sys.stderr)
     return status
 
 
@@ -297,11 +331,16 @@ def run_project_register(args, *, home=None, **seams):
         try:
             plan = project_register_plan.build_register_plan(
                 args.key, args.config, home=home, **seams)
+        except (TrustError, ProjectKeyError, ProjectRootStatError,
+                ProjectGitHubUserError) as error:
+            return _register_refusal(error, home, args.config)
+        try:
             commit = project_register_commit.commit_register_plan(
                 plan, args.plan_digest, args.config, home=home, **seams)
         except (TrustError, ProjectKeyError, ProjectRootStatError,
                 ProjectGitHubUserError) as error:
-            return _register_refusal(error, home, args.config)
+            return _register_refusal(
+                error, home, args.config, include_missing_fields=False)
         if commit.durability == project_register_commit.DURABILITY_CONFIRMED:
             print("project " + commit.project_id + " registered")
         else:
