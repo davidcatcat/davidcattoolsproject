@@ -2,7 +2,7 @@
 
 Made-up boundary modules play macOS and Linux on every system; their words
 start a small shell script that marks the command as contained and then runs
-it. The two system calls that find the programs of a check on macOS are made
+it. The three system calls that find the programs of a check on macOS are made
 up there too. The last classes run real checks where this system can contain
 them. All folders are made up, in a temporary place; nothing uses the internet.
 """
@@ -31,6 +31,7 @@ from llmtool import selfdev_local_check
 COMMIT = 'a' * 40
 SENSITIVE_PATHS = Path(__file__).resolve().parents[1] / 'sensitive-paths.json'
 SYSTEMS = ('darwin', 'linux')
+MADE_UP = 2 ** 30  # No system has a process with this number or a higher one.
 
 # Drops the words of the boundary, marks the command as contained and runs it.
 STAND_IN = ('while [ "$1" != -- ]; do shift; done; shift; '
@@ -159,7 +160,8 @@ class _MadeUpModules(_Checks):
     def make_up_the_mac_calls(self):
         """A made-up macOS that knows the program tried out and ``programs``."""
         self.programs = {}  # A process of the test: can it write to the holder too?
-        self.lists = []  # The next answers of the list after the program tried out.
+        self.others = iter(())  # What each list after the run holds besides them.
+        self.ended = ()  # The numbers of the processes that have ended.
         self.tried = []
         self.found = True
 
@@ -170,10 +172,9 @@ class _MadeUpModules(_Checks):
         def proc_listpids(kind, uid, buffer, size):
             self.assertEqual((kind, uid), (4, os.getuid()))
             pids = [one.pid for one in self.tried if one.returncode is None]
-            if not pids and self.lists:
-                pids = self.lists.pop(0)
-            elif not pids:
-                pids = [one.pid for one in self.programs if one.poll() is None]
+            if not pids:
+                pids = next(self.others, [])
+                pids = pids + [one.pid for one in self.programs if one.poll() is None]
             pids = [os.getpid(), *pids]
             self.assertLess(len(pids) * 4, size)
             buffer[:len(pids)] = pids
@@ -190,8 +191,14 @@ class _MadeUpModules(_Checks):
             known = pid in wide or (self.found and pid in [one.pid for one in self.tried])
             return 0 if known and path.is_dir() and not path.is_symlink() else 1
 
+        def proc_pidinfo(pid, flavour, argument, buffer, size):
+            self.assertEqual((flavour, argument, size), (3, 0, 136))
+            self.assertEqual(ctypes.sizeof(buffer), size)
+            return 0 if pid in self.ended else size
+
         self.library = SimpleNamespace(proc_listpids=proc_listpids,
-                                       sandbox_check=sandbox_check)
+                                       sandbox_check=sandbox_check,
+                                       proc_pidinfo=proc_pidinfo)
         for name, value in (
                 ('_system_library', lambda: self.library),
                 ('subprocess', SimpleNamespace(Popen=popen, DEVNULL=subprocess.DEVNULL))):
@@ -457,14 +464,63 @@ class MacProgramTests(_MadeUpModules):
                 self.run_check(runner, ['true'])
         self.assert_ended(of_check)
 
-    def test_a_list_that_changed_gives_another_look(self):
-        short_lived = 2 ** 30  # No system has a process with this number.
-        for lists in ([[short_lived], []], [[], [short_lived]]):
-            with self.subTest(first=len(lists[0])):
-                of_check = self.left_over()
-                self.lists = lists
-                self.run_and_end()
-                self.assert_ended(of_check)
+    def test_processes_of_others_that_come_and_go_do_not_matter(self):
+        self.fast_clock()
+        self.others = ([number] for number in itertools.count(MADE_UP))
+        self.run_and_end()
+
+    def test_a_zombie_that_stays_does_not_matter(self):
+        self.fast_clock()
+        self.others = itertools.repeat([MADE_UP])
+        self.ended = (MADE_UP,)
+        self.run_and_end()
+
+    def test_the_child_of_a_process_that_ended_before_its_question_is_ended(self):
+        children = []
+
+        def others():
+            yield [MADE_UP]
+            children.append(self.left_over())
+            yield from itertools.repeat([MADE_UP])
+        self.others = others()
+        self.ended = (MADE_UP,)
+        self.run_and_end()
+        self.assertEqual(len(children), 1)
+        self.assert_ended(children[0])
+
+    def test_a_number_that_left_the_list_is_asked_again(self):
+        of_check = self.left_over()
+        del self.programs[of_check]
+
+        def others():
+            self.ended = (of_check.pid,)
+            yield [of_check.pid]
+            self.ended = (MADE_UP,)
+            yield [MADE_UP]
+            self.programs[of_check] = False
+            yield []
+        self.others = others()
+        self.run_and_end()
+        self.assert_ended(of_check)
+
+    def test_an_answer_while_the_copy_was_away_does_not_count(self):
+        of_check = self.left_over()
+
+        def others():
+            copy, = self.parent.glob('*/tree')
+            shutil.rmtree(copy)
+            yield []
+        self.others = others()
+        self.run_and_end()
+        self.assert_ended(of_check)
+
+    def test_an_unclear_answer_gives_no_result(self):
+        self.fast_clock()
+        works = self.library.sandbox_check
+        self.others = itertools.repeat([MADE_UP])
+        self.library.sandbox_check = lambda pid, *rest: (
+            -1 if pid == MADE_UP else works(pid, *rest))
+        self.assert_no_result()
 
     def test_a_check_that_puts_a_link_in_place_of_its_copy(self):
         of_check = self.left_over()
@@ -473,9 +529,10 @@ class MacProgramTests(_MadeUpModules):
 
     def test_no_clear_look_in_ten_seconds(self):
         self.fast_clock()
-        self.lists = [[2 ** 30 + number] for number in range(100)]
+        # In every list another process that ends before its question.
+        self.others = ([number] for number in itertools.count(MADE_UP))
+        self.ended = range(MADE_UP, 2 * MADE_UP)
         self.assert_no_result()
-        self.assertGreater(len(self.lists), 50)
 
     def test_a_call_that_fails_after_the_run(self):
         works = self.library.proc_listpids
@@ -486,7 +543,7 @@ class MacProgramTests(_MadeUpModules):
         self.assert_no_result()
 
     def test_a_missing_call_or_a_program_that_is_not_found(self):
-        for name in ('proc_listpids', 'sandbox_check'):
+        for name in ('proc_listpids', 'sandbox_check', 'proc_pidinfo'):
             with self.subTest(missing=name):
                 call = getattr(self.library, name)
                 delattr(self.library, name)

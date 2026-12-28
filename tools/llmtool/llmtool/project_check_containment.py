@@ -263,6 +263,8 @@ def _linux_hides(words):
 
 
 _PROC_UID_ONLY = 4  # proc_listpids: the programs of one user.
+_PROC_BASIC_INFO = 3  # proc_pidinfo: PROC_PIDTBSDINFO, not given for a zombie.
+_BASIC_INFO_BYTES = 136
 _PATH_NO_REPORT = 0x40000001  # sandbox_check: ask about a path, log nothing.
 _TRY_OUT_SECONDS = 5.0
 _END_SECONDS = 10.0
@@ -277,6 +279,10 @@ class _MacPrograms:
 
     A program is of the check only when its rules let it write to the copy and
     not to the folder that holds the copy. No other program is ever signalled.
+
+    Only a program of the check can start another one of it. So none is left when
+    every process of one list was judged outside the check while it was alive.
+    What others start after that list does not matter.
     """
 
     def __init__(self, copy):
@@ -290,6 +296,13 @@ class _MacPrograms:
         # Only the fixed arguments: the path is a variadic one.
         self._ask.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
         self._ask.restype = ctypes.c_int
+        self._info = library.proc_pidinfo
+        self._info.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+                               ctypes.c_void_p, ctypes.c_int]
+        self._info.restype = ctypes.c_int
+        # What the looks of this run remember, by process number.
+        self._outside = set()  # Judged outside the check while alive.
+        self._ended = set()  # Found ended; a zombie stays in the list for long.
 
     def _pids(self):
         """The other programs of this user, in the order of the system."""
@@ -306,17 +319,28 @@ class _MacPrograms:
             room *= 2
 
     def _of_check(self, pid):
-        """Whether ``pid`` is a program of the check; None when it is unclear."""
+        """Whether ``pid`` is a program of the check; None when it is unclear.
+
+        False counts only for a process that is alive after this answer: it is
+        also the answer for one that has ended.
+        """
         for path, wanted in ((self._copy, 0), (self._holder, 1)):
             ctypes.set_errno(0)
             answer = self._ask(pid, b'file-write-data', _PATH_NO_REPORT,
                                ctypes.c_char_p(os.fsencode(path)))
             if answer not in (0, 1):
-                # A program that has ended can do nothing more.
-                return False if ctypes.get_errno() == errno.ESRCH else None
+                if ctypes.get_errno() == errno.ESRCH:
+                    raise ProcessLookupError
+                return None
             if answer != wanted:
                 return False
         return True
+
+    def _alive(self, pid):
+        """Whether ``pid`` is running: it has not ended and is no zombie."""
+        buffer = ctypes.create_string_buffer(_BASIC_INFO_BYTES)
+        return self._info(pid, _PROC_BASIC_INFO, 0, buffer,
+                          _BASIC_INFO_BYTES) == _BASIC_INFO_BYTES
 
     def _holder_state(self):
         info = os.stat(self._holder)
@@ -335,28 +359,46 @@ class _MacPrograms:
     def _clear_look(self):
         """End every program of the check that is seen; True when none can be left.
 
-        A program that keeps forking can slip through between the list and the
-        questions. It then changes the list. One that moves the copy away to
-        spoil the answers changes the folder that holds the copy.
+        A program that ended before its question may have started another one
+        that this list does not have, so it takes another look. A process found
+        ended in an earlier look cannot have: this list was made after its end.
+        A program that moves the copy away to spoil the answers changes the
+        folder that holds the copy; then no answer of this look counts.
         """
         state = self._holder_state()
         try:
             self._keep_copy()
         except OSError:  # Changed at the same moment; the state shows it too.
             state = None
-        before = self._pids()
+        pids = self._pids()
+        # A number that has left the list can come back as another process.
+        self._outside.intersection_update(pids)
+        self._ended.intersection_update(pids)
         clear = True
-        for pid in before:
-            found = self._of_check(pid)
-            if found:
+        for pid in pids:
+            if pid in self._outside or pid in self._ended:
+                continue
+            try:
+                found = self._of_check(pid)
+            except ProcessLookupError:
+                self._ended.add(pid)
+                clear = False
+                continue
+            if found is False and self._alive(pid):  # Asked after the answer.
+                self._outside.add(pid)
+                continue
+            clear = False
+            if found is False:
+                self._ended.add(pid)
+            elif found:
                 try:
                     os.kill(pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-            if found is not False:
-                clear = False
-        return (clear and set(self._pids()) == set(before) and
-                self._holder_state() == state)
+        if self._holder_state() != state:
+            self._outside.clear()
+            return False
+        return clear
 
     def end_all(self):
         """Return only when no program of the check is left; raise otherwise."""
@@ -373,7 +415,8 @@ class _MacPrograms:
         try:
             deadline = time.monotonic() + _TRY_OUT_SECONDS
             while trial.poll() is None:
-                if trial.pid in self._pids() and self._of_check(trial.pid):
+                if (trial.pid in self._pids() and self._of_check(trial.pid)
+                        and self._alive(trial.pid)):
                     return True
                 if time.monotonic() >= deadline:
                     break
