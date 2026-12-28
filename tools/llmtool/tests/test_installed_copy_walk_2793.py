@@ -178,13 +178,20 @@ class InstalledCopyWalkTests(unittest.TestCase):
                             walk.Step('after', (), self.fail))
 
                 before = signal.getsignal(number)
-                with mock.patch.object(walk.subprocess, 'Popen', remember):
-                    self.assertEqual(self._walk(make_steps), 128 + number)
-                self.assertEqual(len(started), 1)
-                self.assertIsNotNone(started[0].returncode)
-                self.assertEqual(list(self.home.iterdir()), [])
-                self.assertEqual(self._report(), [])
-                self.assertIn('The walk was interrupted.', self.lines)
+                try:
+                    if before == signal.SIG_IGN:
+                        signal.signal(number, signal.SIG_DFL)
+                    expected_after_walk = signal.getsignal(number)
+                    with mock.patch.object(walk.subprocess, 'Popen', remember):
+                        self.assertEqual(self._walk(make_steps), 128 + number)
+                    self.assertEqual(len(started), 1)
+                    self.assertIsNotNone(started[0].returncode)
+                    self.assertEqual(list(self.home.iterdir()), [])
+                    self.assertEqual(self._report(), [])
+                    self.assertIn('The walk was interrupted.', self.lines)
+                    self.assertEqual(signal.getsignal(number), expected_after_walk)
+                finally:
+                    signal.signal(number, before)
                 self.assertEqual(signal.getsignal(number), before)
 
 

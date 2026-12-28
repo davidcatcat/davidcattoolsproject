@@ -201,6 +201,10 @@ class ProjectTrustSchemaTest(unittest.TestCase):
             {"name": "unit", "mode": "local", "command": ["unit-runner"]},
         ]
         self._validate(valid)
+        valid["checks"][0].update(tool_folders=["/opt/example"], internet=False)
+        self._validate(valid)
+        valid["checks"][0]["internet"] = "no"
+        self._assert_error(valid, "PROJECT_CHECK_INTERNET_INVALID")
 
     def test_github_check_must_be_covered_by_ci_trust(self):
         doc = copy.deepcopy(self.data)

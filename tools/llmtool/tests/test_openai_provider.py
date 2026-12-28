@@ -7,8 +7,10 @@ import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+
+from local_http_server import LocalHTTPServer
 from unittest.mock import patch
 
 import yaml
@@ -86,7 +88,7 @@ class GuardedEnvironment(dict):
 class OpenAIProviderTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.server = LocalHTTPServer(("127.0.0.1", 0), Handler)
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
         cls.local_origin = "http://127.0.0.1:" + str(cls.server.server_port)

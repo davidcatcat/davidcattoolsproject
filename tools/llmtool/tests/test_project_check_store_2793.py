@@ -308,12 +308,16 @@ class ProjectCheckStoreTest(unittest.TestCase):
         store.save_project_check_decision(
             PROJECT, OTHER_TASK, HEAD, TRUST, store.DECISION_REFUSED
         )
-        self.assertEqual(
-            store.claim_project_check_record(
-                PROJECT, OTHER_TASK, HEAD, TRUST, CHECKS
-            ).decision,
-            store.DECISION_REFUSED,
+        retry = store.claim_project_check_record(
+            PROJECT, OTHER_TASK, HEAD, TRUST, CHECKS
         )
+        self.assertEqual(retry.action, store.CLAIM_RUN)
+        self.assertIsNone(retry.decision)
+        cleared = store.load_project_check_record(
+            PROJECT, OTHER_TASK, HEAD, TRUST
+        )
+        self.assertEqual(cleared.entries, ())
+        self.assertIsNone(cleared.decision)
 
         store.claim_project_check_record(
             PROJECT, TASK, OTHER_HEAD, TRUST, CHECKS
@@ -321,12 +325,51 @@ class ProjectCheckStoreTest(unittest.TestCase):
         store.save_project_check_decision(
             PROJECT, TASK, OTHER_HEAD, TRUST, store.DECISION_REFUSED
         )
-        self.assertEqual(
-            store.claim_project_check_record(
-                PROJECT, TASK, OTHER_HEAD, TRUST, CHECKS
-            ).decision,
-            store.DECISION_REFUSED,
+        retry = store.claim_project_check_record(
+            PROJECT, TASK, OTHER_HEAD, TRUST, CHECKS
         )
+        self.assertEqual(retry.action, store.CLAIM_RUN)
+        self.assertIsNone(retry.decision)
+
+    def test_refusal_retry_clears_earlier_passes_and_stores_both_again(self):
+        store.claim_project_check_record(PROJECT, TASK, HEAD, TRUST, CHECKS)
+        store.save_project_check_result(
+            PROJECT, TASK, HEAD, TRUST, CHECKS[0], _result()
+        )
+        store.save_project_check_refusal(
+            PROJECT, TASK, HEAD, TRUST, CHECKS[1],
+            "PROJECT_DECLARED_CHECKS_REFUSED",
+        )
+        store.save_project_check_decision(
+            PROJECT, TASK, HEAD, TRUST, store.DECISION_REFUSED
+        )
+
+        retry = store.claim_project_check_record(
+            PROJECT, TASK, HEAD, TRUST, CHECKS
+        )
+        self.assertEqual(retry.action, store.CLAIM_RUN)
+        self.assertIsNone(retry.decision)
+        cleared = store.load_project_check_record(PROJECT, TASK, HEAD, TRUST)
+        self.assertIsNone(cleared.decision)
+        self.assertEqual(cleared.entries, ())
+
+        for check in CHECKS:
+            stored = store.save_project_check_result(
+                PROJECT, TASK, HEAD, TRUST, check, _result()
+            )
+        self.assertEqual([entry.check for entry in stored.entries], CHECKS)
+        self.assertEqual(
+            [entry.outcome for entry in stored.entries],
+            [store.OUTCOME_PASS, store.OUTCOME_PASS],
+        )
+        store.save_project_check_decision(
+            PROJECT, TASK, HEAD, TRUST, store.DECISION_PASSED
+        )
+        reused = store.claim_project_check_record(
+            PROJECT, TASK, HEAD, TRUST, CHECKS
+        )
+        self.assertEqual(reused.action, store.CLAIM_REUSE)
+        self.assertEqual(reused.decision, store.DECISION_PASSED)
 
     def test_order_and_completion_are_enforced(self):
         store.claim_project_check_record(

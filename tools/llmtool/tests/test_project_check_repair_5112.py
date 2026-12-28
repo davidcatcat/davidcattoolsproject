@@ -228,6 +228,9 @@ class CheckRepairTests(review.ProjectRepairTests):
         assignment = self.member['pm_assignment']
         self.assertEqual(assignment['goal'], self.root['pm_assignment']['goal'])
         self.assertEqual(assignment['acceptance'][0], 'Correct the report')
+        last_acceptance = assignment['acceptance'][-1]
+        for part in ('contained', 'home folder', 'socket file', 'Docker', 'change nothing'):
+            self.assertIn(part, last_acceptance)
         # The stored packet stays bound for `task retry-start`.
         self.assertTrue(start_failure.check_repair_packet_matches(
             args.repair_packet, entry, self.root))
@@ -237,6 +240,7 @@ class CheckRepairTests(review.ProjectRepairTests):
         self.fail_first()
         for answer in (self.step(), self.step()):
             self.assert_stops(answer, says='The one automatic repair of this Task is used')
+            self.assertIn('run contained', answer['check_containment'])
         plan = self.plan()
         self.assertEqual(plan['codes'], ['PROJECT_CHECK_FAILED'])
         self.assertIn('used', plan['message'])
@@ -332,7 +336,9 @@ class CheckRepairTests(review.ProjectRepairTests):
                               ('refused', 'PROJECT_DECLARED_CHECKS_REFUSED')):
             with self.subTest(outcome):
                 self.outcome = outcome
-                self.assertEqual(self.step()['codes'], [code])
+                answer = self.step()
+                self.assertEqual(answer['codes'], [code])
+                self.assertIn('run contained', answer['check_containment'])
                 self.assertIsNotNone(self.decision(self.head()))
                 self.assertIsNone(review_repair.failed_project_check(
                     self.project, base.TASK_ID, self.head()))

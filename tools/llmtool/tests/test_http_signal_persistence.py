@@ -12,10 +12,12 @@ import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from unittest.mock import patch
 
 import yaml
+
+from local_http_server import LocalHTTPServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from llmtool import cli
@@ -33,7 +35,7 @@ def _remaining(deadline):
     return max(0, deadline - time.monotonic())
 
 
-class _Server(ThreadingHTTPServer):
+class _Server(LocalHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 

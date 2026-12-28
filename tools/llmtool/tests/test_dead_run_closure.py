@@ -7,10 +7,11 @@ pure: the module reads the records it is given and writes nothing.
 
 import copy
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 from llmtool import dead_run_closure as closure
+from llmtool import task_store
 
 PM = 'pm-dead-run-4026'
 OTHER_PM = 'pm-dead-run-other'
@@ -102,6 +103,31 @@ class DeadRunClosureTests(unittest.TestCase):
         # The other conditions still apply to such a run.
         self.assertEqual(_reason(decide({}, published_pr={'pr': 12}), task_id),
                          closure.PUBLISHED_PR)
+
+    def test_an_old_local_run_without_a_stored_timeout_needs_the_longest_wait(self):
+        task_id = _task_id('d')
+        created = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        longest = timedelta(seconds=2 * task_store._developer_timeout_max_seconds())
+        second = timedelta(seconds=1)
+
+        def decide(age, **changes):
+            developer = _developer(
+                provider_profile='codex', state='DEVELOPER_OUTCOME_UNKNOWN',
+                execution={'cleanup_status': 'UNKNOWN'},
+                created_at='2026-01-01T00:00:00Z', **changes)
+            return closure.dead_run_closure(
+                [_record(task_id, developer=developer)], PM,
+                removed_worktrees={task_id}, now=created + age)
+
+        self.assertEqual(decide(longest + second)['safe_to_end'], [task_id])
+        self.assertEqual(_reason(decide(longest), task_id), closure.RUN_OUTCOME_UNKNOWN)
+        # A stored timeout that is not valid is not replaced by the largest one.
+        for timeout in (None, 0, '600', True,
+                        task_store._developer_timeout_max_seconds() + 1):
+            with self.subTest(timeout=timeout):
+                self.assertEqual(
+                    _reason(decide(10 * longest, timeout_seconds=timeout), task_id),
+                    closure.RUN_OUTCOME_UNKNOWN)
 
     def test_a_finished_run_that_stored_a_result_is_left_out(self):
         task_id = _task_id('e')

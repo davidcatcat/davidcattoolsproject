@@ -227,6 +227,9 @@ _STARTED_HEADER = b'LLMTOOL_RUN_V1:STARTED\n'
 # more status byte ('L' launched, 'E' exec failed, 'U' unknown), then waits for
 # the CLI and ends with its exit status (or by the same signal). Without 'R'
 # the run ends as unavailable; without 'L' the host never reports a launch.
+# As its last step before the exec, the child adds 022 to the umask it took over
+# from the host account: what the CLI makes is not writable by the group or by
+# others. Bits are only added, so a stricter account umask stays as it is.
 # The host script carries this exact text (inserted into the template below).
 SANDBOX_LAUNCH_STEP = (
     "import json, os, signal, sys\n"
@@ -256,6 +259,7 @@ SANDBOX_LAUNCH_STEP = (
     "            sig = getattr(signal, name, None)\n"
     "            if sig is not None:\n"
     "                signal.signal(sig, signal.SIG_DFL)\n"
+    "        os.umask(os.umask(0o077) | 0o022)\n"
     "        os.execve(argv[0], argv, env)\n"
     "    except BaseException:\n"
     "        pass\n"

@@ -52,7 +52,7 @@ uninstall was not tried).
 No real run has shown an interrupted npm update between two different versions,
 an interrupted uninstall, AGY or Codex or the home LLM as
 Developer, AGY or OpenCode or the home LLM as Reviewer, a loop from an Issue to
-a merge with one AI only, a remote Developer host (not part of version 1),
+a merge with Codex as the only AI, a remote Developer host (not part of version 1),
 macOS on ARM, or Linux `x86_64`. Native Windows is not supported in version 1.
 
 ## What version 1 does not include
@@ -963,7 +963,7 @@ Required fields (10 base fields):
 - `github_identity` — object with `login` and integer `user_id` (>= 1) of the AI account; [Set up your GitHub logins and AI sign-in](#set-up-your-github-logins-and-ai-sign-in) shows the command that prints both.
 - `permissions` — object with exact boolean keys `worktree_write`, `branch_push`, `pull_request_write`, `issue_write`, and `merge`. For llmtool to publish and merge, `worktree_write`, `branch_push`, `pull_request_write`, and `merge` must be `true`, as in the example. `llmtool project update` cannot change them later, and your consent in [Step 7](#step-7-grant-consent-interactively) is still needed.
 - `ci_trust` — either `null` or a CI trust object (`mode`, `github_actions_app_id`, `workflows`, `not_run_checks`).
-- `checks` — list of validation check objects (`name`, `mode`, `command` or `github_check`, optional `required: true`), or `[]` for `NOT_TESTED`.
+- `checks` — list of validation check objects (`name`, `mode`, `command` or `github_check`, optional `required: true`, and only with `mode` `"local"` the optional `tool_folders` and `internet`, described under "Local checks" below), or `[]` for `NOT_TESTED`.
 - `tools` — object with exact keys `git`, `gh_path`, and `lsof` (each `null` or an absolute normalized path / colon-separated directory list for `gh_path`).
 
 **Local checks (`mode: "local"`):** `llmtool` runs the check in a fresh exported copy of the commit that holds only the commit's files, with no installed `node_modules` folder and no virtual environment from the checkout (`selfdev_local_check.py` `run_exported_local_check`, `project_check_step.py` `run_project_local_check`). No shell reads the `command` list (`local_check_runner.py` `run_local_check`), so a pattern such as `*.js`, a variable or `&&` is not worked out by a shell; name each file in the list or let the program do it itself. Programs are found on a `PATH` holding only `/usr/bin`, `/bin`, `/usr/sbin` and `/sbin`, and `HOME` and `TMPDIR` are empty private folders. A program in `/usr/local/bin`, `/opt/homebrew/bin` or a version manager's folder is therefore not found by its name; give its full path, which `command -v` shows. (`npm` does not work even with its full path, because it looks for `node` on `PATH`.)
@@ -974,15 +974,53 @@ For a Node project without dependencies, a check's `command` list is `["/usr/loc
 env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME=<empty-folder> TMPDIR=<empty-folder> /usr/local/bin/node --test test/example.test.js
 ```
 
+Such a trial by hand is not contained: it can reach more than the declared check will, so a tool in your home folder works in the trial and is still closed to the check until you name its folder.
+
+**What a local check needs on your machine:** every declared local check runs contained (`project_check_containment.py` `ContainedCheckRunner`). On macOS llmtool uses `sandbox-exec`, which is part of the system. On Linux it uses `/usr/bin/bwrap` (Bubblewrap), which you install yourself, usually as the package `bubblewrap` of your system; it also needs a Python of the system, such as `/usr/bin/python3`, and a system that lets a normal user make a contained place. llmtool changes no setting of the system. When it cannot be shown that the containment holds, the check does not run and nothing is pushed; there is no run without containment. The answer then names the reason, see [When a local check was not run](./a13-project-refusals.md#when-a-local-check-was-not-run-check_refusal).
+
+**Tool folders and internet:** a local check may have two more fields (`project_checks.py` `validate_project_checks`). Without them it has internet and no tool folder.
+
+- `tool_folders` — a list of full paths of folders that the check may read, but not write. Each path begins with `/`; `~` is not worked out.
+- `internet` — `true` or `false`.
+
+A made-up example with both fields, for a Node of a version manager in the home folder (on macOS the path begins with `/Users/` instead of `/home/`):
+
+```json
+{
+  "name": "unit-tests",
+  "mode": "local",
+  "command": ["/home/example/.nvm/versions/node/v22.1.0/bin/node", "--test", "test/example.test.js"],
+  "tool_folders": ["/home/example/.nvm/versions/node/v22.1.0"],
+  "internet": false
+}
+```
+
+Which folders to name:
+
+- **A program in your home folder:** the folder that holds the whole tool, as in the example, and not only its `bin` folder. Name the smallest folder that is enough, because the check can read all of it.
+- **A virtual environment:** its own folder and the folder of the Python it was made from. The line `home` in its file `pyvenv.cfg` shows the `bin` folder of that Python; name the folder above that `bin`. A Python in a system folder such as `/usr` needs no naming.
+- **A program that is reached through a link:** the folder that holds the link and also the folder that the link leads to.
+- **On Linux, a program outside the system folders,** for example in `/opt`: its folder too. The system folders (`/usr`, `/bin`, `/sbin`, `/lib`, `/lib32`, `/lib64` and `/etc`) can be read without being named, and naming one of them is refused.
+
+Give the real folder, not a link to it. The home folder itself, a shared folder for temporary files such as `/tmp`, and every folder above one of them are refused. On Linux a tool folder that holds a socket, a pipe or a device is refused too. Registration looks only at the form of the two fields; whether a folder can be used is judged when the check runs (`local_check_boundary.py` and `local_check_boundary_linux.py`, `_checked_folder`).
+
+You set both fields at registration, or later with `llmtool project update` ([Changing a registered project's settings](#changing-a-registered-projects-settings)), after which consent must be granted again. A project that is already registered needs no new registration: its local checks run contained too, and one whose program lies in your home folder does not run until you name the folder.
+
 ### What local and remote checks run with
 
-- **Local checks (`mode: "local"`):** a declared local check runs your project's own `command` on code that an AI has just written, on your own machine with your own user rights and network access. Its private temporary folders (`HOME` and `TMPDIR`) and small `PATH` narrow what the command sees by default; they are not a security sandbox (`selfdev_local_check.py` `run_exported_local_check` states this at the top of the module, and same-user code can still read everything your user can read). When a declared local check fails at the first publish, the end of the failed check's output goes to the AI provider of the Developer for the one automatic repair (`project_check_store.py` `save_project_check_output`, `review_repair.py` `_project_check_packet`). Output that the check on emitted output (`test_output_excerpts.py`) refuses as possibly holding sensitive content is withheld and not stored or sent (`project_check_store.py` `save_project_check_output`, `review_repair.py` `_project_check_text`), but this screening does not find everything, so a check should print nothing private.
+- **Local checks (`mode: "local"`):** a declared local check runs your project's own `command` on code that an AI has just written, on your own machine, and it runs contained. Containment narrows what a check can reach; it does not make unread code safe. Version 0.1.1 and older have no containment and do not know the fields `tool_folders` and `internet`: there a local check runs with the full rights of your user account.
+  - **What it can use:** it can read and write its copy of the commit, its private home folder and its private temporary folder. It can read the tool folders that you name, and the folders of the system.
+  - **What is closed:** the rest of your home folder, the temporary files of others, and services that are reached through a socket file, such as Docker. It cannot write outside its own folders.
+  - **What stays open on macOS and Linux:** internet, and with it other computers in your own network, unless the check has `"internet": false`. A check that has internet can send out everything it can read, the project copy and the tool folders included.
+  - **What stays open on macOS:** servers that listen on `127.0.0.1` of your computer, also with `"internet": false`, so a local database or `llmtool board` can be reached. Files outside the home folders and the temporary folders can be read as far as your user can read them, for example on another disk, and of a file in a closed folder the check can still see that it is there, its size and its times, when it knows the path.
+  - **What stays open on Linux:** when the check has internet, servers that listen on `127.0.0.1` of your computer, and local sockets that have a name without a path. With `"internet": false` both are closed. A socket or pipe that a program outside makes in a tool folder after llmtool has looked through the folder is not noticed.
+  - **What goes to an AI provider:** when a declared local check fails at the first publish, the end of the failed check's output goes to the AI provider of the Developer for the one automatic repair (`project_check_store.py` `save_project_check_output`, `review_repair.py` `_project_check_packet`). Output that the check on emitted output (`test_output_excerpts.py`) refuses as possibly holding sensitive content is withheld and not stored or sent (`project_check_store.py` `save_project_check_output`, `review_repair.py` `_project_check_text`), but this screening does not find everything, so a check should print nothing private.
 - **Remote checks (`mode: "remote"`):** a declared remote check is judged by the answer returned by your own SSH host (`remote_check_runner.py` `run_remote_check`). Whoever controls that host can make a check look passed, and when `merge` permission and consent are given, `llmtool` then merges automatically when nothing else stands in the way (`project_merge_decision.py` `decide_project_task_merge`).
 
 What you can do with the options `llmtool` provides:
 
 - Declare as a `"mode": "local"` check only a command you would run yourself on code you have not read yet.
-- For code that should not run with your own rights, use a `"mode": "github"` check (see [GitHub checks for a registered project](./a13-github-checks.md)) or a `"mode": "remote"` check on a separate SSH host that holds nothing private (configured in `remote-checks.json` and `places.json`).
+- For code that should not reach what stays open to a local check, or that needs something closed to it, use a `"mode": "github"` check (see [GitHub checks for a registered project](./a13-github-checks.md)) or a `"mode": "remote"` check on a separate SSH host that holds nothing private (configured in `remote-checks.json` and `places.json`).
 - Name as a remote host only a machine you control.
 - Leave the `merge` permission off when a person should look before each merge—either by setting `"merge": false` in `permissions` here (`project update` cannot change `permissions` later) or by omitting `merge` from `llmtool consent grant` in [Step 7](#step-7-grant-consent-interactively). `llmtool` then refuses automatic merge (with `PROJECT_PERMISSION_DENIED` when `permissions.merge` is `false`, or for missing `merge` consent) and merges nothing: you inspect and merge the pull request yourself on GitHub, and a later `llmtool task advance` sees the merge (`PROJECT_MERGE_FOUND`, `task_advance.py` `_record_found_project_merge`) and finishes the Task.
 

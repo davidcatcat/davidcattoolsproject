@@ -17,12 +17,14 @@ from llmtool.project_checks import (
     PROJECT_CHECK_FIELD_MODE_MISMATCH,
     PROJECT_CHECK_GITHUB_CHECK_INVALID,
     PROJECT_CHECK_GITHUB_UNTRUSTED,
+    PROJECT_CHECK_INTERNET_INVALID,
     PROJECT_CHECK_INVALID,
     PROJECT_CHECK_NAME_DUPLICATE,
     PROJECT_CHECK_NAME_INVALID,
     PROJECT_CHECK_NAME_MISSING,
     PROJECT_CHECK_REQUIRED_ONLY,
     PROJECT_CHECK_TARGET_MISSING,
+    PROJECT_CHECK_TOOL_FOLDERS_INVALID,
     ProjectCheck,
     ProjectChecksError,
     ProjectChecksResult,
@@ -77,6 +79,20 @@ class ProjectChecksValidTest(unittest.TestCase):
                 ),
             ),
         )
+
+    def test_containment_fields_of_a_local_check(self):
+        entry = {'name': 'unit', 'mode': 'local', 'command': ['ok']}
+        cases = (
+            ({}, (), True),
+            ({'tool_folders': [], 'internet': True}, (), True),
+            ({'internet': False}, (), False),
+            ({'tool_folders': ['/opt/one', '/opt/two words']},
+             ('/opt/one', '/opt/two words'), True),
+        )
+        for fields, folders, internet in cases:
+            with self.subTest(fields=fields):
+                check, = validate_project_checks([{**entry, **fields}]).checks
+                self.assertEqual((check.tool_folders, check.internet), (folders, internet))
 
     def test_valid_remote_check(self):
         result = validate_project_checks([
@@ -377,6 +393,23 @@ class ProjectChecksRefusalTest(unittest.TestCase):
             ci_trust=_synthetic_ci_trust(),
             forbidden_text='sentinel_cmd',
         )
+
+    def test_containment_fields_refused_in_a_wrong_form(self):
+        entry = {'name': 'c1', 'mode': 'local', 'command': ['ok']}
+        for bad in (None, '/sentinel', ('/sentinel',), ['sentinel'], ['~/sentinel'],
+                    ['/ok', ''], ['/ok', 1], ['/sentinel\n']):
+            self.assertRefuses(PROJECT_CHECK_TOOL_FOLDERS_INVALID,
+                               [{**entry, 'tool_folders': bad}], forbidden_text='sentinel')
+        for bad in (None, 0, 1, 'sentinel', []):
+            self.assertRefuses(PROJECT_CHECK_INTERNET_INVALID,
+                               [{**entry, 'internet': bad}], forbidden_text='sentinel')
+
+    def test_containment_fields_refused_for_the_other_modes(self):
+        for entry in ({'name': 'c1', 'mode': 'remote', 'command': ['ok']},
+                      {'name': 'c1', 'mode': 'github', 'github_check': 'synthetic-code-check'}):
+            for fields in ({'tool_folders': []}, {'internet': True}):
+                self.assertRefuses(PROJECT_CHECK_FIELD_MODE_MISMATCH, [{**entry, **fields}],
+                                   ci_trust=_synthetic_ci_trust())
 
     def test_invalid_or_empty_command_element_refused(self):
         for bad_cmd in (

@@ -87,6 +87,10 @@ class ClaudeNoChangesDiagnosisRouteTests(unittest.TestCase):
             return result
 
         with contextlib.ExitStack() as stack:
+            # The account has no deployment.json or places.json: the run is local.
+            stack.enter_context(patch.object(
+                task_submission_cli.developer_place_selection.migration, 'paired',
+                return_value=False))
             for item in (*patches, *extra_patches):
                 stack.enter_context(item)
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))

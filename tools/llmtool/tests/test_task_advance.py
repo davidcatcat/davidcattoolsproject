@@ -134,7 +134,17 @@ def with_current_main(github_get, status='ahead'):
     return read
 
 
-class TaskAdvanceMergeDocsRuleTests(unittest.TestCase):
+class _FormalReviewRequiredCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        patcher = patch.object(task_advance.formal_review_setting, 'required',
+                               return_value=True)
+        patcher.start()
+        cls.addClassCleanup(patcher.stop)
+
+
+class TaskAdvanceMergeDocsRuleTests(_FormalReviewRequiredCase):
     """_merge_checks must use the shared docs-only rule of CI and task complete."""
 
     def _checks(self, filenames, names):
@@ -176,7 +186,7 @@ class TaskAdvanceMergeDocsRuleTests(unittest.TestCase):
         self.assertIsNone(self._checks(['README.md'], ['check (docs)']))
 
 
-class TaskAdvanceTests(unittest.TestCase):
+class TaskAdvanceTests(_FormalReviewRequiredCase):
     def _completed_codex_review(self, verdict, *, recorded=True, finding=True):
         task_id, run_id, contract_digest = '1' * 32, '2' * 32, 'd' * 64
         body = (f'<!-- activity: type=review_verdict actor=Codex target=PM status={verdict} -->\n'
@@ -391,6 +401,8 @@ class TaskAdvanceTests(unittest.TestCase):
         dispatched = []
         with patch.object(task_advance, '_d6_snapshot', return_value=d6()), \
              patch.object(task_advance, '_pr_snapshot', return_value=PR), \
+             patch.object(task_advance.test_place_selection, 'display',
+                          side_effect=lambda name: name), \
              patch.object(task_submission_cli, 'run_task_remote_test', side_effect=remote_test):
             first = task_advance.advance(task_id=store.record['task_id'], store=store,
                 pr_number=17, dispatch_review_call=lambda **kwargs: dispatched.append(kwargs),
@@ -1700,7 +1712,7 @@ def advance_with_ci_repair(reply, *, record=None, pr=PR):
     return result, dispatched, calls, repaired, gh_calls
 
 
-class TaskAdvanceCiGateTests(unittest.TestCase):
+class TaskAdvanceCiGateTests(_FormalReviewRequiredCase):
     def advance_with_ci(self, reply, *, pr=PR):
         result, dispatched, calls, self.repaired, _ = advance_with_ci_repair(reply, pr=pr)
         return result, dispatched, calls
@@ -1816,6 +1828,8 @@ class TaskAdvanceCiGateTests(unittest.TestCase):
         with patch.object(task_advance, '_d6_snapshot', return_value=d6()), \
              patch.object(task_advance, '_pr_snapshot', return_value=PR), \
              patch.object(task_advance, '_review_outcomes', return_value=[]), \
+             patch.object(task_advance.test_place_selection, 'display',
+                          side_effect=lambda name: name), \
              patch.object(task_submission_cli, 'run_task_remote_test', side_effect=remote_test):
             result = task_advance.advance(task_id=record['task_id'], store=store,
                 pr_number=17, publish_gh_runner=gh_runner)
@@ -1836,6 +1850,11 @@ class TaskAdvanceCiGateTests(unittest.TestCase):
         self.assertNotIn('private failure text', body)
 
     def test_remote_test_comment_text_and_malformed_actions(self):
+        with patch.object(task_advance.test_place_selection, 'display',
+                          side_effect=lambda name: name):
+            self._check_remote_test_comment_text_and_malformed_actions()
+
+    def _check_remote_test_comment_text_and_malformed_actions(self):
         record = base_record(remote_test_outcomes=[])
         d6_obj = {'task_id': 'executor-1', 'root': '/repo'}
         calls = []
@@ -1913,6 +1932,8 @@ class TaskAdvanceCiGateTests(unittest.TestCase):
         with patch.object(task_advance, '_d6_snapshot', return_value=d6()), \
              patch.object(task_advance, '_pr_snapshot', return_value=PR), \
              patch.object(task_advance, '_review_outcomes', return_value=[]), \
+             patch.object(task_advance.test_place_selection, 'display',
+                          side_effect=lambda name: name), \
              patch.object(task_submission_cli, 'run_task_remote_test', side_effect=remote_test):
             result = task_advance.advance(task_id=record['task_id'], store=store,
                 pr_number=17,
@@ -1921,7 +1942,7 @@ class TaskAdvanceCiGateTests(unittest.TestCase):
         self.assertEqual(result['result']['remote_test']['result'], 'PASS')
 
 
-class TaskAdvanceCiFailRepairTests(unittest.TestCase):
+class TaskAdvanceCiFailRepairTests(_FormalReviewRequiredCase):
     """#1502 WP-D D11: required exact-head CI failures go to the original Developer."""
 
     FILES = [{'filename': 'src/app.py'}]
@@ -2144,7 +2165,7 @@ class TaskAdvanceCiFailRepairTests(unittest.TestCase):
         self.assertTrue(repaired[0]['ci_failure']['details_unavailable'])
 
 
-class TaskAdvancePublishTests(unittest.TestCase):
+class TaskAdvancePublishTests(_FormalReviewRequiredCase):
     TASK_ID = '1' * 32
     EXECUTOR_TASK = '3' * 32
     BRANCH = 'feat/task-publish'
@@ -3127,7 +3148,7 @@ class TaskAdvancePublishTests(unittest.TestCase):
         self.assertFalse(any('main' in added.split('\n') for added in seen))
 
 
-class TaskAdvancePublishLookupTests(unittest.TestCase):
+class TaskAdvancePublishLookupTests(_FormalReviewRequiredCase):
     def setUp(self):
         self.record = base_record()
         self.record['remote_test_outcomes'] = []
@@ -3449,7 +3470,7 @@ class TaskAdvancePublishLookupTests(unittest.TestCase):
         self.assertFalse(any(args[:1] in (['add'], ['commit'], ['push']) for args in git_calls))
 
 
-class RetiredD6MergeClosureTests(unittest.TestCase):
+class RetiredD6MergeClosureTests(_FormalReviewRequiredCase):
     """#547: a merged Task closes after its D6 is retired, via the real _d6_snapshot."""
 
     MERGED_PR = {'number': 17, 'merged': True, 'head': {'sha': HEAD}, 'merge_commit_sha': 'd' * 40}
@@ -4384,7 +4405,7 @@ class RetiredD6MergeClosureTests(unittest.TestCase):
             self.assertNotIn('MAC_FULL_SUITE_DISPATCH_FAILED', result['codes'])
 
 
-class TaskAdvanceMergeCurrentMainTests(unittest.TestCase):
+class TaskAdvanceMergeCurrentMainTests(_FormalReviewRequiredCase):
     """Owner decision #1317: task advance --merge allows mergeable heads behind main."""
 
     LINUX = {'head_sha': HEAD, 'name': 'check (Linux 3.14)', 'status': 'completed',
@@ -4698,7 +4719,7 @@ class TaskAdvanceMergeCurrentMainTests(unittest.TestCase):
         self.assertFalse(any(path.startswith('compare/') for path in reads))
 
 
-class TaskAdvanceMacLabelTests(unittest.TestCase):
+class TaskAdvanceMacLabelTests(_FormalReviewRequiredCase):
     def _advance_with_missing_gates(self, missing, label_result=None,
                                     label_error=None):
         claim = {'pr': 17, 'head_sha': HEAD, 'version': 1,
@@ -4811,7 +4832,7 @@ class TaskAdvanceMacLabelTests(unittest.TestCase):
             ['pr', 'edit', '17', '--add-label', 'mac-ci'])])
 
 
-class TaskAdvanceCodexVerdictTests(unittest.TestCase):
+class TaskAdvanceCodexVerdictTests(_FormalReviewRequiredCase):
     def _advance_dispatch_result(self, reply, gh_runner):
         record = base_record()
 
@@ -4971,7 +4992,7 @@ def _stub_review_rules():
                         return_value=(_STUB_RULES_PREFIX, _STUB_RULES_SHA256))
 
 
-class CodexReviewFailureReasonTests(unittest.TestCase):
+class CodexReviewFailureReasonTests(_FormalReviewRequiredCase):
     """#1105: each refusal of a finished Codex run names its fixed check."""
 
     def _reason(self, raw):
@@ -5125,7 +5146,7 @@ class CodexReviewFailureReasonTests(unittest.TestCase):
                              'NO_FINAL_MESSAGE')
 
 
-class TaskAdvanceRepeatedVerdictPostTests(unittest.TestCase):
+class TaskAdvanceRepeatedVerdictPostTests(_FormalReviewRequiredCase):
     """#1705: repeated advances on one COMPLETED Codex review post one comment."""
 
     LOGIN = 'reviewer-user'
@@ -5214,7 +5235,7 @@ class TaskAdvanceRepeatedVerdictPostTests(unittest.TestCase):
         self.assertEqual([claim['state'] for claim in claims], ['COMPLETED'])
 
 
-class TaskAdvanceUnusableReviewTests(unittest.TestCase):
+class TaskAdvanceUnusableReviewTests(_FormalReviewRequiredCase):
     """#1105: one safe redispatch on the same head, then a named stop."""
 
     def setUp(self):
@@ -5360,7 +5381,7 @@ class TaskAdvanceUnusableReviewTests(unittest.TestCase):
         self.assertFalse(any(path.startswith('issues/') for path in reads))
 
 
-class CreatedPrPublicationTests(unittest.TestCase):
+class CreatedPrPublicationTests(_FormalReviewRequiredCase):
     """#1139: only a verified PR this publish created may be closed."""
 
     REPO, BRANCH, STALE = 'owner/repo', 'feature/task', 'b' * 40
@@ -5569,7 +5590,7 @@ class CreatedPrPublicationTests(unittest.TestCase):
         self.assertNotIn('open_pr', failed)
 
 
-class MergeNewerClaimVetoTests(unittest.TestCase):
+class MergeNewerClaimVetoTests(_FormalReviewRequiredCase):
     """#1139: any newer claim on the same PR and head vetoes an older PASS."""
 
     @staticmethod
@@ -5661,7 +5682,7 @@ class MergeNewerClaimVetoTests(unittest.TestCase):
                 self.assertEqual(calls, [])
 
 
-class ScriptsOnlyCiTests(unittest.TestCase):
+class ScriptsOnlyCiTests(_FormalReviewRequiredCase):
     """#1208: a scripts/-only PR requires Linux CI and macOS CI like any code PR."""
 
     PR = {'number': 17, 'head': {'sha': HEAD}, 'state': 'open', 'mergeable': True}
@@ -5714,7 +5735,7 @@ class ScriptsOnlyCiTests(unittest.TestCase):
                          (None, None))
 
 
-class PrFilesPaginationAndAiLoopTests(unittest.TestCase):
+class PrFilesPaginationAndAiLoopTests(_FormalReviewRequiredCase):
     """#1502 WP-G: every page of PR files is read; an ai-loop-only PR needs the ai-loop check."""
 
     PR = {'number': 17, 'head': {'sha': HEAD}, 'state': 'open', 'mergeable': True}
@@ -5941,7 +5962,7 @@ class PrFilesPaginationAndAiLoopTests(unittest.TestCase):
                          (None, (None, None)))
 
 
-class RequiredLinuxChecksUnionTests(unittest.TestCase):
+class RequiredLinuxChecksUnionTests(_FormalReviewRequiredCase):
     """#1502 WP-G2 sec v93: the gates require every check the CI flags enable."""
 
     PR = {'number': 17, 'head': {'sha': HEAD}, 'state': 'open', 'mergeable': True}
@@ -6118,7 +6139,7 @@ class RequiredLinuxChecksUnionTests(unittest.TestCase):
                     ('MERGE_REQUIRED_CHECK_MISSING', ('WAITING_CI', 'LINUX_CI_PENDING')))
 
 
-class IntegrationDeltaRealGitTests(unittest.TestCase):
+class IntegrationDeltaRealGitTests(_FormalReviewRequiredCase):
     """#1139: an integration head closes only when it adds clean merges of main."""
 
     def setUp(self):
@@ -6250,7 +6271,7 @@ class IntegrationDeltaRealGitTests(unittest.TestCase):
         self.assertEqual(saved, [])
 
 
-class ReviewerFallbackTests(unittest.TestCase):
+class ReviewerFallbackTests(_FormalReviewRequiredCase):
     GEMINI = {'state': 'DEVELOPER_RESPONDED', 'provider_profile': 'agy',
               'model': 'gemini-3.8-flash-medium'}
     CLAUDE = {'state': 'DEVELOPER_RESPONDED', 'provider_profile': 'claude',
@@ -6347,7 +6368,7 @@ class ReviewerFallbackTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
 
-class TaskAdvanceReviewRefusalTests(unittest.TestCase):
+class TaskAdvanceReviewRefusalTests(_FormalReviewRequiredCase):
     """#763 sub-PR 1180-c: review_refusal dict on refused DISPATCH_REVIEW."""
 
     def test_key_on_refused_review(self):
@@ -6638,7 +6659,7 @@ class TaskAdvanceReviewRefusalTests(unittest.TestCase):
         self.assertEqual(len(dispatched), 1)
 
 
-class TaskAdvanceLineageCloseTests(unittest.TestCase):
+class TaskAdvanceLineageCloseTests(_FormalReviewRequiredCase):
     """#1502 WP-D D10f2: a merge by task advance closes the lineage Task once, no notice."""
 
     PM = 'pm-lineage-advance-test'
@@ -6953,7 +6974,7 @@ class SplitAdvanceStore:
         return self.real.check_external_action(task_id)
 
 
-class SplitVsAdvanceTests(unittest.TestCase):
+class SplitVsAdvanceTests(_FormalReviewRequiredCase):
     """#1781 (security v91, I4): a split injected at each external step of task advance.
 
     Two injections at each step, right before its external action:
@@ -7366,7 +7387,7 @@ class SplitVsAdvanceTests(unittest.TestCase):
         self.assert_reserved(child)
 
 
-class EndVsAdvanceTests(unittest.TestCase):
+class EndVsAdvanceTests(_FormalReviewRequiredCase):
     """PR #1789 v91 F1 (CWE-841): a lineage end injected at each external advance step.
 
     The advanced Task is an OPEN child of a real split. Two injections at each
@@ -7631,7 +7652,7 @@ class EndVsAdvanceTests(unittest.TestCase):
         self.assertEqual(calls, [])
 
 
-class SplitRootVsAdvanceTests(unittest.TestCase):
+class SplitRootVsAdvanceTests(_FormalReviewRequiredCase):
     """PR #1794 v91 F1 (CWE-362, I4 allowlist): a split of the advanced Task as ROOT.
 
     The advanced Task (the harness's case['child']) becomes the ROOT of a split

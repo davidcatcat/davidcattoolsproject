@@ -8,6 +8,11 @@ target: ``command`` (a non-empty list of non-empty strings) for ``local`` and
 ``remote`` modes, or ``github_check`` (a non-empty string covered by a trusted
 workflow in ``ci_trust``) for ``github`` mode.
 
+A ``local`` check runs contained (#5117) and may have two more fields:
+``tool_folders``, a list of the full paths of folders that it may read, and
+``internet``, true or false.  Without them it has internet and no tool folder.
+Whether a folder can be used is judged only when the check runs.
+
 This is a pure module: it performs no file, Git, ``gh``, or network access.
 """
 
@@ -36,12 +41,14 @@ __all__ = [
     'PROJECT_CHECK_FIELD_MODE_MISMATCH',
     'PROJECT_CHECK_GITHUB_CHECK_INVALID',
     'PROJECT_CHECK_GITHUB_UNTRUSTED',
+    'PROJECT_CHECK_INTERNET_INVALID',
     'PROJECT_CHECK_INVALID',
     'PROJECT_CHECK_NAME_DUPLICATE',
     'PROJECT_CHECK_NAME_INVALID',
     'PROJECT_CHECK_NAME_MISSING',
     'PROJECT_CHECK_REQUIRED_ONLY',
     'PROJECT_CHECK_TARGET_MISSING',
+    'PROJECT_CHECK_TOOL_FOLDERS_INVALID',
     'ProjectCheck',
     'ProjectChecksError',
     'ProjectChecksResult',
@@ -63,6 +70,8 @@ PROJECT_CHECK_FIELD_MODE_MISMATCH = 'PROJECT_CHECK_FIELD_MODE_MISMATCH'
 PROJECT_CHECK_COMMAND_INVALID = 'PROJECT_CHECK_COMMAND_INVALID'
 PROJECT_CHECK_GITHUB_CHECK_INVALID = 'PROJECT_CHECK_GITHUB_CHECK_INVALID'
 PROJECT_CHECK_GITHUB_UNTRUSTED = 'PROJECT_CHECK_GITHUB_UNTRUSTED'
+PROJECT_CHECK_TOOL_FOLDERS_INVALID = 'PROJECT_CHECK_TOOL_FOLDERS_INVALID'
+PROJECT_CHECK_INTERNET_INVALID = 'PROJECT_CHECK_INTERNET_INVALID'
 
 PROJECT_CHECKS_REFUSAL_CODES = frozenset((
     PROJECT_CHECKS_INVALID,
@@ -77,13 +86,17 @@ PROJECT_CHECKS_REFUSAL_CODES = frozenset((
     PROJECT_CHECK_COMMAND_INVALID,
     PROJECT_CHECK_GITHUB_CHECK_INVALID,
     PROJECT_CHECK_GITHUB_UNTRUSTED,
+    PROJECT_CHECK_TOOL_FOLDERS_INVALID,
+    PROJECT_CHECK_INTERNET_INVALID,
     EXECUTION_MODE_MISSING,
     EXECUTION_MODE_MULTIPLE,
     EXECUTION_MODE_INVALID,
 ))
 _REFUSAL_CODES = PROJECT_CHECKS_REFUSAL_CODES
 
-_ALLOWED_ENTRY_KEYS = frozenset(('name', 'mode', 'command', 'github_check', 'required'))
+_CONTAINMENT_KEYS = frozenset(('tool_folders', 'internet'))
+_ALLOWED_ENTRY_KEYS = _CONTAINMENT_KEYS | {
+    'name', 'mode', 'command', 'github_check', 'required'}
 _CI_TRUST_KEYS = frozenset(('mode', 'github_actions_app_id', 'workflows', 'not_run_checks'))
 _WORKFLOW_KEYS = frozenset(
     ('path', 'name', 'runner_names', 'runner_labels', 'code_check', 'docs_check')
@@ -109,13 +122,18 @@ class ProjectChecksError(ValueError):
 
 @dataclass(frozen=True)
 class ProjectCheck:
-    """Validated project check configuration."""
+    """Validated project check configuration.
+
+    ``tool_folders`` and ``internet`` have a meaning only for a ``local`` check.
+    """
 
     name: str
     mode: str
     command: tuple[str, ...] | None = None
     github_check: str | None = None
     required: bool = True
+    tool_folders: tuple[str, ...] = ()
+    internet: bool = True
 
 
 @dataclass(frozen=True)
@@ -256,6 +274,18 @@ def _validate_github_check(entry, covered_checks):
     return github_check
 
 
+def _validate_containment(entry):
+    """The two settings of a contained ``local`` check, by field name."""
+    folders = entry.get('tool_folders', [])
+    if type(folders) is not list or not all(
+            _is_nonempty_text(folder) and folder.startswith('/') for folder in folders):
+        raise ProjectChecksError(PROJECT_CHECK_TOOL_FOLDERS_INVALID)
+    internet = entry.get('internet', True)
+    if type(internet) is not bool:
+        raise ProjectChecksError(PROJECT_CHECK_INTERNET_INVALID)
+    return {'tool_folders': tuple(folders), 'internet': internet}
+
+
 def validate_project_checks(checks, ci_trust=None):
     """Validate a project trust document's ``checks`` list.
 
@@ -263,7 +293,8 @@ def validate_project_checks(checks, ci_trust=None):
     checks=())``.  Each non-empty entry is required and must declare a unique
     non-empty ``name``, a valid ``mode`` parsed by ``parse_execution_mode``,
     and exactly one of ``command`` (for ``local``/``remote``) or
-    ``github_check`` (for ``github``, covered by ``ci_trust``).
+    ``github_check`` (for ``github``, covered by ``ci_trust``).  Only a ``local``
+    entry may have ``tool_folders`` and ``internet``.
     """
     if type(checks) not in (list, tuple):
         raise ProjectChecksError(PROJECT_CHECKS_INVALID)
@@ -296,12 +327,16 @@ def validate_project_checks(checks, ci_trust=None):
         if not has_command and not has_github:
             raise ProjectChecksError(PROJECT_CHECK_TARGET_MISSING)
 
+        if mode != 'local' and not _CONTAINMENT_KEYS.isdisjoint(entry):
+            raise ProjectChecksError(PROJECT_CHECK_FIELD_MODE_MISMATCH)
         if mode in ('local', 'remote'):
             if has_github:
                 raise ProjectChecksError(PROJECT_CHECK_FIELD_MODE_MISMATCH)
             command = _validate_command(entry)
+            contained = _validate_containment(entry) if mode == 'local' else {}
             validated.append(
-                ProjectCheck(name=name, mode=mode, command=command, required=True)
+                ProjectCheck(name=name, mode=mode, command=command, required=True,
+                             **contained)
             )
         else:
             if has_command:

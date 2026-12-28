@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from local_http_server import LocalHTTPServer
+
 
 ROOT = Path(__file__).resolve().parents[1]
 STRESS_PATH = ROOT / "eval" / "gw_probe" / "stress.py"
@@ -58,7 +60,7 @@ class FakeHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-class FakeThreadingHTTPServer(http.server.ThreadingHTTPServer):
+class FakeThreadingHTTPServer(LocalHTTPServer):
     request_queue_size = 256
     daemon_threads = True
 

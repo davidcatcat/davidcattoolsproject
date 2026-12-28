@@ -14,9 +14,11 @@ import threading
 import unittest
 from argparse import Namespace
 from contextlib import redirect_stdout
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from unittest.mock import patch
+
+from local_http_server import LocalHTTPServer
 
 from llmtool.config import DEFAULTS
 from llmtool.task_store import TaskStore
@@ -53,7 +55,7 @@ class PMContinuationAcceptanceTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name).resolve()
         self.store = TaskStore(self.base / 'tasks')
-        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Gateway)
+        self.server = LocalHTTPServer(('127.0.0.1', 0), Gateway)
         self.server.calls, self.server.reply = 0, (200, _ok_body())
         thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         thread.start()

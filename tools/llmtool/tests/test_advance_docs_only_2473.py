@@ -111,6 +111,12 @@ def docs_files():
 
 
 class AdvanceDocsOnlyTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.object(task_advance.formal_review_setting, 'required',
+                               return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _advance(self, github_get, record=None):
         record = base_record() if record is None else record
         remote = Mock(return_value={})

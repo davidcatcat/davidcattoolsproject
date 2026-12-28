@@ -1,6 +1,7 @@
 import json
 import io
 import os
+import re
 import site
 import subprocess
 import sys
@@ -8,8 +9,10 @@ import tempfile
 import threading
 import time
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+
+from local_http_server import LocalHTTPServer
 
 import yaml
 from unittest.mock import Mock, patch
@@ -48,7 +51,7 @@ class Handler(BaseHTTPRequestHandler):
 class CLITests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.server = LocalHTTPServer(("127.0.0.1", 0), Handler)
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
         cls.base_url = "http://127.0.0.1:" + str(cls.server.server_port)
@@ -106,6 +109,20 @@ class CLITests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(b"llmtool", result.stdout)
         self.assertEqual(self.server.requests, [])
+
+    def test_the_three_places_of_the_version_agree(self):
+        root = ENTRYPOINT.parent
+        result = self.run_cli("--version")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        named = {
+            "llmtool --version": result.stdout.decode("utf-8").split()[-1],
+            "npm/package.json": json.loads(
+                (root / "npm" / "package.json").read_text(encoding="utf-8"))["version"],
+            "pyproject.toml": re.search(
+                r'(?ms)^\[project\]$.*?^version = "([^"]+)"$',
+                (root / "pyproject.toml").read_text(encoding="utf-8")).group(1),
+        }
+        self.assertEqual(len(set(named.values())), 1, named)
 
     def test_uninstall_report_is_read_only_and_ends_with_closing_line(self):
         from llmtool.uninstall_report import CLOSING_LINE

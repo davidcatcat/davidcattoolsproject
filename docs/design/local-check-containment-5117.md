@@ -1,7 +1,17 @@
 # Local check containment design note (#5117)
 
-**Status:** Design note only. None of the containment options proposed below are built.
+**Status:** Built and switched on. Option 1 below was built with the pull requests [5151](https://github.com/davidcatcat/davidcattoolsproject/pull/5151), [5152](https://github.com/davidcatcat/davidcattoolsproject/pull/5152), [5154](https://github.com/davidcatcat/davidcattoolsproject/pull/5154), [5156](https://github.com/davidcatcat/davidcattoolsproject/pull/5156), [5157](https://github.com/davidcatcat/davidcattoolsproject/pull/5157) and [5158](https://github.com/davidcatcat/davidcattoolsproject/pull/5158). Since pull request 5158 every declared check with `"mode": "local"` runs contained, or it does not run. Version 0.1.1 and older do not have this.
 **Scope:** Declared project checks with `"mode": "local"` on version 1 target platforms (macOS and Linux; native Windows is not supported in version 1, per [install-guide.md](../guides/install-guide.md) and [a13-7-capability-matrix.md](a13-7-capability-matrix.md)).
+
+**Present state, and how to read this note.** The sections below keep the reasoning as it was written before the building; "now", "current" and "present" in them mean the state before containment.
+
+- **Where the code is:** [project_check_containment.py](../../tools/llmtool/llmtool/project_check_containment.py) (`ContainedCheckRunner`) runs a check contained or not at all, with the rules of [local_check_boundary.py](../../tools/llmtool/llmtool/local_check_boundary.py) on macOS (`sandbox-exec`) and [local_check_boundary_linux.py](../../tools/llmtool/llmtool/local_check_boundary_linux.py) on Linux (`bwrap`). The two fields of a check, `tool_folders` and `internet`, are validated in [project_checks.py](../../tools/llmtool/llmtool/project_checks.py) (`validate_project_checks`).
+- **What stays open** is said for users in the [install guide](../guides/install-guide.md#what-local-and-remote-checks-run-with), and the refusals are in the [refusal guide](../guides/a13-project-refusals.md#when-a-local-check-was-not-run-check_refusal).
+
+Two points were built in another way than Task 4 and section 5 planned:
+
+1. **The runner is handed in.** [project_check_step.py](../../tools/llmtool/llmtool/project_check_step.py) (`_publish_checks`, `run_project_local_check`) makes the contained runner and hands it to `run_exported_local_check`, so the runner that exports the commit ([selfdev_local_check.py](../../tools/llmtool/llmtool/selfdev_local_check.py)) did not change.
+2. **The notice to the owner of a registered project comes afterwards.** It stands in the answer after a local check that failed, did not finish or did not run (field `check_containment`, `project_check_step.py` `publish_checks`) and in the guides, and not before the first contained check. The answer that an automatic repair has started does not carry it.
 
 ## 1. How a local check is started now and what it can reach
 
