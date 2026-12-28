@@ -4,7 +4,7 @@
 ``selfdev_local_check.run_exported_local_check`` takes it as its ``runner``.
 For its one run it picks the boundary module of this system, lets that module
 check itself, asks it for the words fresh, and runs those words followed by the
-command. Nothing uses this module yet.
+command. ``publish_checks`` in ``project_check_step.py`` uses it.
 
 When containment is not given, the command does not run; there is no way round.
 ``run_exported_local_check`` turns every error of a runner into one fixed code,

@@ -228,6 +228,9 @@ class CheckRepairTests(review.ProjectRepairTests):
         assignment = self.member['pm_assignment']
         self.assertEqual(assignment['goal'], self.root['pm_assignment']['goal'])
         self.assertEqual(assignment['acceptance'][0], 'Correct the report')
+        last_acceptance = assignment['acceptance'][-1]
+        for part in ('contained', 'home folder', 'socket file', 'Docker', 'change nothing'):
+            self.assertIn(part, last_acceptance)
         # The stored packet stays bound for `task retry-start`.
         self.assertTrue(start_failure.check_repair_packet_matches(
             args.repair_packet, entry, self.root))
