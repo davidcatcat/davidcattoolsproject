@@ -75,6 +75,7 @@
     "tools/llmtool/llmtool/remote_run_process.py",
     "tools/llmtool/llmtool/remote_run_result.py",
     "tools/llmtool/llmtool/local_check_boundary_linux.py",
+    "tools/llmtool/llmtool/project_check_containment.py",
     "tools/llmtool/llmtool/log_safety.py",
     "tools/llmtool/llmtool/sensitive_paths.py",
     "tools/llmtool/llmtool/run_budget.py",
