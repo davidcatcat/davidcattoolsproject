@@ -52,7 +52,8 @@ class PublishChecksTests(base._Base):
         if self.mode == 'timeout':
             return dataclasses.replace(result, status=local_check_runner.STATUS_TIMEOUT,
                                        exit_code=None)
-        if self.mode == 'refuse':
+        if self.mode == 'refuse' or (
+                self.mode == 'refuse_lint' and argv[-1] == 'lint'):
             raise OSError
         if self.mode == 'trust':
             self.project = copy.copy(self.project)
@@ -148,6 +149,48 @@ class PublishChecksTests(base._Base):
             ('unit', head, 'plain notes\n'), ('lint', head, 'plain notes\n'),
             ('push', head, decisions.DECISION_PASSED, ('unit', 'lint')),
             ('pr', 'GET'), ('pr', 'POST')])
+
+    def test_refused_second_check_reruns_all_checks_then_reuses_pass(self):
+        self.mode = 'refuse_lint'
+        first = self.advance(self.task())
+        head = self.fx.registered_head()
+        self.assertEqual(first['codes'], ['PROJECT_DECLARED_CHECKS_REFUSED'])
+        self.assertEqual(first['check'], 'lint')
+        self.assertEqual(self.events, [
+            ('record', head), ('unit', head, 'plain notes\n'),
+            ('lint', head, 'plain notes\n')])
+
+        self.mode = 'pass'
+        self.events.clear()
+        second = self.resume()
+        self.assertEqual((second['codes'], second['pr'], second['head']),
+                         ([], 17, head))
+        self.assertEqual(self.events, [
+            ('unit', head, 'plain notes\n'), ('lint', head, 'plain notes\n'),
+            ('push', head, decisions.DECISION_PASSED, ('unit', 'lint')),
+            ('pr', 'GET'), ('pr', 'POST')])
+        with self.stand_ins():
+            record = decisions.load_project_check_record(
+                base.KEY, base.TASK_ID, head, self.project.trust_digest)
+        self.assertEqual(record.decision, decisions.DECISION_PASSED)
+        self.assertEqual(
+            [(entry.check, entry.outcome) for entry in record.entries],
+            [('unit', decisions.OUTCOME_PASS), ('lint', decisions.OUTCOME_PASS)])
+
+        self.events.clear()
+        third = self.resume()
+        self.assertEqual((third['codes'], third['pr'], third['head']),
+                         ([], 17, head))
+        self.assertEqual(self.events, [('pr', 'GET')])
+        with self.stand_ins():
+            record = decisions.load_project_check_record(
+                base.KEY, base.TASK_ID, head, self.project.trust_digest)
+            self.assertEqual(record.decision, decisions.DECISION_PASSED)
+            self.assertEqual(decisions.claim_project_check_record(
+                base.KEY, base.TASK_ID, head, self.project.trust_digest,
+                ('unit', 'lint')),
+                decisions.ProjectCheckClaim(decisions.CLAIM_REUSE,
+                                           decisions.DECISION_PASSED))
 
     def test_two_calls_at_the_same_time_run_the_checks_once(self):
         self.mode = 'refuse'

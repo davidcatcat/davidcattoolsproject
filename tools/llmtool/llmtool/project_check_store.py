@@ -813,9 +813,9 @@ def _claim_local_existing(
         return ProjectCheckClaim(CLAIM_REUSE, record.decision)
     if record.decision is None:
         return ProjectCheckClaim(CLAIM_BLOCK)
-    entries = record.entries
-    if entries and entries[-1].outcome == OUTCOME_REFUSED:
-        entries = entries[:-1]
+    # The refusal cause lay outside the code, so every check runs again from
+    # the first one: take the decision and every earlier entry away.
+    entries = ()
     trust_dir = config_dir
     for part in _record_directory_parts(project, task, head, trust_digest):
         trust_dir = trust_dir / part
@@ -845,11 +845,11 @@ def claim_project_check_record(
 ) -> ProjectCheckClaim:
     """Atomically claim the record before checks run.
 
-    ``CLAIM_RUN`` means a fresh record was claimed, or a refused one had its
-    refusal tail cleared for a retry.  ``CLAIM_REUSE`` carries a stored pass,
-    failure or not-finished decision for the same four keys.  ``CLAIM_BLOCK``
-    means a partial or interrupted record already exists and must block a
-    rerun.
+    ``CLAIM_RUN`` means a fresh record was claimed, or a refused local one had
+    its decision and every entry cleared for a retry.  ``CLAIM_REUSE`` carries
+    a stored pass, failure or not-finished decision for the same four keys.
+    ``CLAIM_BLOCK`` means a partial or interrupted record already exists and
+    must block a rerun.
     """
     validated_project = _validate_project(project)
     validated_task = _validate_task(task)

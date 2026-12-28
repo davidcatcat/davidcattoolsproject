@@ -331,7 +331,7 @@ class ProjectCheckStoreTest(unittest.TestCase):
         self.assertEqual(retry.action, store.CLAIM_RUN)
         self.assertIsNone(retry.decision)
 
-    def test_refusal_retry_keeps_earlier_passes_and_clears_only_the_tail(self):
+    def test_refusal_retry_clears_earlier_passes_and_stores_both_again(self):
         store.claim_project_check_record(PROJECT, TASK, HEAD, TRUST, CHECKS)
         store.save_project_check_result(
             PROJECT, TASK, HEAD, TRUST, CHECKS[0], _result()
@@ -351,13 +351,16 @@ class ProjectCheckStoreTest(unittest.TestCase):
         self.assertIsNone(retry.decision)
         cleared = store.load_project_check_record(PROJECT, TASK, HEAD, TRUST)
         self.assertIsNone(cleared.decision)
-        self.assertEqual(
-            cleared.entries,
-            (store.ProjectCheckEntry(CHECKS[0], store.OUTCOME_PASS),),
-        )
+        self.assertEqual(cleared.entries, ())
 
-        store.save_project_check_result(
-            PROJECT, TASK, HEAD, TRUST, CHECKS[1], _result()
+        for check in CHECKS:
+            stored = store.save_project_check_result(
+                PROJECT, TASK, HEAD, TRUST, check, _result()
+            )
+        self.assertEqual([entry.check for entry in stored.entries], CHECKS)
+        self.assertEqual(
+            [entry.outcome for entry in stored.entries],
+            [store.OUTCOME_PASS, store.OUTCOME_PASS],
         )
         store.save_project_check_decision(
             PROJECT, TASK, HEAD, TRUST, store.DECISION_PASSED
