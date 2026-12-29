@@ -1,10 +1,20 @@
 {
-  "default_seconds": 10,
+  "default_seconds": 1,
   "modules": {
-    "test_worktree_env.py": 338,
-    "test_action_contract_cli.py": 75,
-    "test_task_submission_cli.py": 66,
-    "test_cli.py": 64,
-    "test_d6_worktree_env.py": 59
+    "test_chat_tui.py": 118,
+    "test_worktree_env.py": 86,
+    "test_ci_mac_modules.py": 66,
+    "test_gw_agent_route_wiring.py": 66,
+    "test_cli.py": 57,
+    "test_task_advance.py": 30,
+    "test_ci_path_classes.py": 29,
+    "test_claude_bg_dispatch.py": 28,
+    "test_remote_stop_timeout_3718.py": 25,
+    "test_task_submission_cli.py": 23,
+    "test_task_completion.py": 23,
+    "test_review_authority.py": 23,
+    "test_single_ai_mode_t1_setting.py": 22,
+    "test_qg_qa1_signal_persistence.py": 20,
+    "test_cli_provider_lifecycle.py": 20
   }
 }
