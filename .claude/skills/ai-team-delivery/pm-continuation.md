@@ -81,7 +81,7 @@ Reassignment resets no repair count, cost record or safety limit. An Owner comma
 
 ### Rule-file PRs (Owner 2026-11-05, #1019)
 
-A PR that changes a path in `tools/llmtool/sensitive-paths.json` is a rule-file PR. It needs formal review and exact-head CI like any other PR and no per-PR Owner approval. Check the list as installed, not the PR head, and count a rename out of a listed path. If the list cannot be read, treat the PR as a rule-file PR. `CLAUDE.md`, `AGENTS.md` and `skills/` are not listed for now.
+A PR that changes a path in `tools/llmtool/sensitive-paths.json` (which lists `CLAUDE.md`, `AGENTS.md` and the skill files under `.claude/skills/**`) is a rule-file PR. It merges without per-PR Owner approval once its security review, formal review (while the [formal review setting](../../../AGENTS.md#formal-review-per-pr-owner-2026-12-12-4139) requires it) and exact-head CI pass. Check the list as installed, not the PR head, and count a rename out of a listed path. If the list cannot be read, treat the PR as a rule-file PR.
 
 The monitor no longer shows an alert for a rule-file merge and there is nothing to clear (Owner decision 2026-11-22, chat, relayed by the independent line). The Owner does not need to act before or after the merge.
 
