@@ -189,12 +189,15 @@ class AgreementTests(unittest.TestCase):
         for source, after, line, refused in (
                 (whole, 4, f'    if {KW}: load(other)', False),
                 (whole, 4, f'    if {KW}: {KW} = "{VALUE}"', True),
+                (whole, 4, f'    if {KW}: other = "{VALUE}"', True),
+                (whole, 4, f'    if {KW}: other["{VALUE}"] = result', False),
                 (deeper, 4, f'    if {KW}:', False),
                 (deeper, 4, f'    if "{VALUE}" == {KW}:', True),
                 (whole, 3, f'        {KW} == other,', False),
                 (whole, 3, f'        {KW} == "{VALUE}",', True),
                 (whole, 3, f'        lambda {KW}: other,', False),
-                (whole, 3, f'        lambda {KW}: "{VALUE}",', True)):
+                (whole, 3, f'        lambda {KW}: "{VALUE}",', True),
+                (whole, 3, f'        (lambda {KW}: other)("{VALUE}"),', True)):
             old = source.splitlines()
 
             def reader(path, text=source):

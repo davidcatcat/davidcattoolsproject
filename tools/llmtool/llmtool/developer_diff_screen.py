@@ -38,16 +38,26 @@ proves one of three forms. A written value here is a text, bytes or a number:
   that ends the header of an ``if``, ``elif``, ``while``, ``for`` or ``with``
   statement. It is not proven when the name is compared or joined there with a
   written value, when ``with ... as`` binds it to an expression that holds one,
-  or when the body starts with a bare written value;
+  or when the first statement of the body is a bare written value or assigns
+  one (see below);
 * the name or attribute stands directly before ``==``, and every other part of
   that comparison is a name, attribute or call with no written value anywhere
   in it, or ``None`` or an empty text;
 * the name is the last parameter of a ``lambda``, without a default, and the
-  body holds no written value (``None`` or an empty text may be the body).
+  body holds no written value (``None`` or an empty text may be the body). A
+  lambda that is itself called on the spot is not proven, because the call
+  gives the parameter its value; one handed to a function as an argument is.
 
 A block that starts inside open brackets proves none of these forms either,
-for the reason given above; the complete new file still can. An assignment in
-the body of such a statement is a match of its own and is judged as before.
+for the reason given above; the complete new file still can.
+
+The first statement of a header's body counts for the header's name. If it is
+an assignment (plain, annotated or augmented, to any target, unpacking
+included) and its value holds a written value anywhere, the name before the
+colon is not proven. ``None`` and an empty text do not count as written, and
+only the value counts: an entry with a written key that receives a plain
+variable keeps the proof. A sensitive name that such an assignment itself
+assigns to is also a match of its own and is judged as before.
 
 Each release removes only that one proven match. Every other shared pattern
 (private key, cloud key, provider keys, JWT, URL userinfo) and every other
@@ -574,26 +584,31 @@ def _proven_positions(tree, source):
     """
     positions = {}
     lines = None if source is None else source.encode('utf-8').split(b'\n')
-    # The flag says that the node's value is an operand of a further operator.
-    pending = [(tree, False)]
+    # The flags say that the node's value is an operand of a further operator,
+    # and that it is called on the spot.
+    pending = [(tree, False, False)]
     while pending:
-        node, operand = pending.pop()
+        node, operand, called = pending.pop()
         if lines is not None and not operand:
             scheme = _scheme_word(node, lines)
             if scheme is not None:
                 positions[scheme[0]] = scheme[1]
         if type(node).__name__ in _STRING_NODES:
             continue  # Code inside an f-string or t-string is string text here.
-        roles = [*_roles(node), *(() if lines is None else _checks(node))]
+        roles = list(_roles(node))
+        if lines is not None and not (called and isinstance(node, ast.Lambda)):
+            roles.extend(_checks(node))
         for line, offset, name, delimiter in roles:
             key = (line, offset)
             if positions.get(key, (name, delimiter)) != (name, delimiter):
                 positions[key] = None
             else:
                 positions[key] = (name, delimiter)
-        operand = isinstance(node, ast.BinOp) or (
-            operand and isinstance(node, (ast.IfExp, ast.BoolOp, ast.NamedExpr)))
-        pending.extend((child, operand) for child in ast.iter_child_nodes(node))
+        passes = isinstance(node, (ast.IfExp, ast.BoolOp, ast.NamedExpr))
+        operand = isinstance(node, ast.BinOp) or (operand and passes)
+        function = node.func if isinstance(node, ast.Call) else None
+        pending.extend((child, operand, child is function or (called and passes))
+                       for child in ast.iter_child_nodes(node))
     return positions
 
 
@@ -682,6 +697,9 @@ def _header_end(node, body):
     if (isinstance(first, ast.Expr) and not _literal_free(first.value, _WRITTEN)
             and not isinstance(first.value, (ast.Call, ast.Await, ast.Yield, ast.YieldFrom))):
         return  # ``name: "text"`` reads as a value for the name.
+    if (isinstance(first, (ast.Assign, ast.AnnAssign, ast.AugAssign))
+            and first.value is not None and _holds_written(first.value)):
+        return
     end = (node.end_lineno, node.end_col_offset)
     while not isinstance(node, (ast.Name, ast.Attribute)):
         if type(node).__name__ in _STRING_NODES:
@@ -738,6 +756,13 @@ def _empty(node):
     """True for None or an empty text."""
     return isinstance(node, ast.Constant) and (node.value is None or (
         isinstance(node.value, (str, bytes)) and not node.value))
+
+
+def _holds_written(node):
+    """True if a text, bytes or number stands anywhere in it, except an empty text."""
+    return any(type(item).__name__ in _STRING_NODES or (
+        isinstance(item, ast.Constant) and type(item.value) in _WRITTEN and not _empty(item))
+        for item in ast.walk(node))
 
 
 def _literal_free(node, kinds=(str, bytes)):

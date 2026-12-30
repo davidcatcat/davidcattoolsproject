@@ -34,6 +34,9 @@ COMPARISONS = (
 LAMBDAS = (
     'lambda @: other', 'lambda first, @: load(first)', 'lambda *, @: other',
     'lambda *@: other', 'lambda **@: other', "lambda @: ''")
+ASSIGNMENTS = (
+    '@ = {}', 'other = {}', 'other.first = {}', 'other["zq"] = {}', 'other: load = {}',
+    'other += {}', 'other, first = {}', 'other, first = load(first), {}', 'other = first = {}')
 WRITTEN = ('"zq"', 'b"zq"', '7', 'load("zq")', 'load(b"zq")', 'load(7)')
 
 
@@ -109,6 +112,41 @@ class NameCheckTests(unittest.TestCase):
                     with self.subTest(lines=lines):
                         self._check(_diff(lines), True)
         self._check(_diff(['with load("zq") as @:', '    pass']), True)
+
+    def test_a_first_assignment_of_a_written_value_is_refused(self):
+        cases = [('if @:', form.format(value)) for form in ASSIGNMENTS for value in WRITTEN]
+        cases.extend((header, 'other = 7') for header in HEADERS)
+        cases.extend([('if @:', 'other = [first, {first: -7}]'), ('if @:', 'other = f"{first}"')])
+        for header, body in cases:
+            for lines in ([f'{header} {body}'], [header, f'    {body}']):
+                with self.subTest(lines=lines):
+                    self._check(_diff(lines), True)
+        self._check(_diff(['if other:', '    pass', 'elif @:', '    other = 7']), True)
+        # The assignment may also stand on an unchanged line after the header.
+        for value, refused in (('7', True), ('first', False)):
+            source = f'last = 1\n    other = {value}\n'
+            with self.subTest(value=value):
+                self._check(_insert_diff(source, 1, 'if @:'), refused, source)
+
+    def test_a_first_statement_without_a_written_value_is_released(self):
+        for body in ('other["zq"] = first', 'other["zq"], first = load(first)',
+                     'other = None', "other = ''", "other = load(first, '')", 'other: load',
+                     'load("zq")'):
+            for lines in ([f'if @: {body}'], ['if @:', f'    {body}']):
+                with self.subTest(lines=lines):
+                    self._check(_diff(lines), False)
+        self._check(_diff(['def run(other):', '    if @:', '        return "zq"']), False)
+
+    def test_a_lambda_called_on_the_spot_is_refused(self):
+        for form in ('(lambda @: other)("zq")', '(lambda @: other)(first)',
+                     '(lambda first, @: other)(first, 7)', '(first or (lambda @: other))("zq")',
+                     'load((lambda @: other)("zq"))'):
+            with self.subTest(form=form):
+                self._check(_diff([f'result = {form}']), True)
+        for form in ('load(lambda @: other)', 'load(first, key=lambda @: other)',
+                     'load(lambda @: other)("zq")'):
+            with self.subTest(form=form):
+                self._check(_diff([f'result = {form}']), False)
 
     def test_a_lambda_with_a_written_value_is_refused(self):
         for value in WRITTEN:
