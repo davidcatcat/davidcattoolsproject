@@ -2,16 +2,17 @@
 
 GitHub is a table of answers by request path.  The real check reader, run
 binding, log cleaner and excerpt bounds run; only the screen for sensitive text
-is replaced where a refusal is wanted.  Every name, id and log is made up.
+or its rules are replaced where a refusal is wanted.  Every name, id and log is made up.
 """
 
 import json
+import re
 import unittest
 from unittest import mock
 
 from llmtool import github_check_fetch, project_check_failure as failure
 from llmtool import github_check_reader as reader
-from llmtool import review_repair, sensitive_paths, task_submission_cli
+from llmtool import high_debug, review_repair, sensitive_paths, task_submission_cli
 from llmtool.github_run_binding import GITHUB_RUN_BINDING_EVENT_NOT_PUSH
 
 REPO, HEAD, APP = 'example-owner/example-repo', 'a' * 40, 4242
@@ -215,26 +216,34 @@ class ProjectCheckFailureTests(unittest.TestCase):
                 self.assertEqual(self.found(), failure.TEXT_WITHHELD)
 
     def test_a_key_block_that_loses_its_opening_line_is_withheld(self):
-        # Synthetic, with the real screen: the body is a repeated made-up word.
-        opening = '-----'.join(('', ' '.join(('BEGIN', 'PRIVATE', 'KEY')), ''))
+        # The private-key rule of the screen is replaced by a made-up opening line.
+        rules = dict(high_debug._SCREEN_RULES)
+        self.assertIn('PRIVATE KEY', rules['private_key'].pattern)
+        rules['private_key'] = re.compile('^.*Quokka block opens$', re.MULTILINE)
         body = ['quokka' * 10] * 60
         self.jobs.append(job(8, 'unit'))
-        self.logs[8] = log(*body, '##[error]boom')
-        self.assertIn(body[0], self.found())  # The screen does not know the body.
-        # The second log is also longer than the end the log cleaner keeps.
-        for lines in (body, body * 200):
-            with self.subTest(lines=len(lines)):
-                self.logs[8] = log(opening, *lines, '##[error]boom')
-                self.assertEqual(self.found(), failure.TEXT_WITHHELD)
+        with mock.patch.object(high_debug, '_SCREEN_RULES', tuple(rules.items())):
+            self.logs[8] = log(*body, '##[error]boom')
+            self.assertIn(body[0], self.found())  # The screen does not know the body.
+            # The second log is also longer than the end the log cleaner keeps.
+            for lines in (body, body * 200):
+                with self.subTest(lines=len(lines)):
+                    self.logs[8] = log('Quokka block opens', *lines, '##[error]boom')
+                    self.assertEqual(self.found(), failure.TEXT_WITHHELD)
 
-    def test_masked_checkout_lines_outside_the_given_end_do_not_withhold(self):
-        masked = [' '.join(parts) for parts in (
-            ('AUTHORIZATION:', 'basic', '***'), ('to' + 'ken:', '***'))]
-        for line in masked:
-            self.assertTrue(task_submission_cli._emitted_sensitive(line))
+    def test_refused_lines_outside_the_given_end_do_not_withhold(self):
+        # As the masked sign-in lines of a checkout step: every rule but the
+        # private-key one, and the screen itself, refuses the made-up word.
+        rules = tuple((name, rule if name == 'private_key' else re.compile('Quokka'))
+                      for name, rule in high_debug._SCREEN_RULES)
         self.jobs.append(job(8, 'unit'))
-        self.logs[8] = log(*masked, *['step output'] * 60, '##[error]boom')
-        self.assertIn('step output\n##[error]boom\n', self.found())
+        with mock.patch.object(high_debug, '_SCREEN_RULES', rules), \
+                mock.patch.object(task_submission_cli, '_emitted_sensitive',
+                                  side_effect=lambda text: 'Quokka' in text):
+            self.logs[8] = log('Quokka ***', '##[error]boom')
+            self.assertEqual(self.found(), failure.TEXT_WITHHELD)
+            self.logs[8] = log('Quokka ***', *['step output'] * 60, '##[error]boom')
+            self.assertIn('step output\n##[error]boom\n', self.found())
 
     def test_both_modules_are_sensitive_paths(self):
         for name in ('github_check_fetch', 'project_check_failure'):
