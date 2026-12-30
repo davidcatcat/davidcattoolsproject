@@ -1,7 +1,8 @@
-"""#2310: a gw-agent dispatch refuses a stale installed gateway before any Task change."""
+"""#2310: a gw-agent dispatch refuses a gateway other than the stated version and digest."""
 
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import unittest
@@ -27,14 +28,14 @@ class InstalledGatewayStaleTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name)
-        self.source = _copy_source(self.base / 'source' / PKG)
         self.install = self.base / 'install'
         _copy_source(self.install / PKG)
 
     def _stale(self, package_path=None):
-        return gw_agent.installed_gateway_stale(
-            str(self.install) if package_path is None else package_path,
-            source_dir=self.source)
+        missing_source = self.base / 'no-source'
+        with patch.object(gw_agent, 'GATEWAY_SOURCE_DIR', missing_source):
+            return gw_agent.installed_gateway_stale(
+                str(self.install) if package_path is None else package_path)
 
     def test_identical_copy_is_not_stale(self):
         self.assertFalse(self._stale())
@@ -61,10 +62,8 @@ class InstalledGatewayStaleTests(unittest.TestCase):
         os.symlink(self.install / PKG / 'cli.py', link)
         self.assertTrue(self._stale())
 
-    def test_absent_install_or_source_is_not_checked(self):
+    def test_absent_install_or_unusable_setting_is_not_checked(self):
         self.assertFalse(self._stale(str(self.base / 'nowhere')))
-        self.assertFalse(gw_agent.installed_gateway_stale(
-            str(self.install), source_dir=self.base / 'no-source'))
         self.assertFalse(self._stale(''))
         self.assertFalse(self._stale(0))
 
@@ -79,6 +78,18 @@ class InstalledGatewayStaleTests(unittest.TestCase):
     def test_shipped_source_dir_is_the_repository_gateway(self):
         self.assertEqual(gw_agent.GATEWAY_SOURCE_DIR, SOURCE)
 
+    def test_fixed_digest_and_version_match_checkout_gateway(self):
+        source = gw_agent.GATEWAY_SOURCE_DIR
+        if not source.is_dir():
+            self.skipTest('gateway source folder is absent from this checkout')
+        pyproject = source.parent / 'pyproject.toml'
+        match = re.search(
+            r'^\[project\]\s*$.*?^version\s*=\s*"([^"]+)"',
+            pyproject.read_text(encoding='utf-8'), re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(match)
+        self.assertEqual(gw_agent.GATEWAY_VERSION, match.group(1))
+        self.assertEqual(gw_agent.GATEWAY_DIGEST, gw_agent._gateway_tree_digest(source))
+
 
 class GatewayStaleDelegateTests(unittest.TestCase):
     """Real delegate path, real TaskStore and D6 record; only the model is fake."""
@@ -89,24 +100,67 @@ class GatewayStaleDelegateTests(unittest.TestCase):
         self.addCleanup(self.harness.doCleanups)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        # The delegate fixture installs the repository gateway; a changed copy
-        # stands for the gateway source on main after an unrefreshed merge.
         self.main_source = _copy_source(Path(temp.name) / PKG)
 
-    def test_stale_install_refuses_before_any_task_change_or_model_call(self):
-        (self.main_source / 'contract.py').write_text(
-            (self.main_source / 'contract.py').read_text() + '\n# newer on main\n')
+    def test_stale_refusal_without_source_refuses_before_task_change_or_model_call(self):
+        missing = self.main_source.parent / 'missing-source'
         runner = Mock(side_effect=AssertionError('gateway run'))
-        task_id = None
-        with patch.object(gw_agent, 'GATEWAY_SOURCE_DIR', self.main_source), \
+        with patch.object(gw_agent, 'GATEWAY_DIGEST', '0' * 64), \
+             patch('llmtool.task_submission_cli.GATEWAY_DIGEST', '0' * 64), \
+             patch.object(gw_agent, 'GATEWAY_SOURCE_DIR', missing), \
+             patch('llmtool.task_submission_cli.GATEWAY_SOURCE_DIR', missing):
+            with self.assertRaises(LLMToolError) as raised:
+                self.harness._delegate('stale-gateway.md', route_runner=runner)
+            task_id = self.harness.task_id
+        message = str(raised.exception)
+        self.assertTrue(message.startswith('DEVELOPER_GW_AGENT_GATEWAY_STALE: '), message)
+        self.assertIn(str(SOURCE.parent), message)
+        self.assertIn(gw_agent.GATEWAY_VERSION, message)
+        self.assertIn('0' * 64, message)
+        self.assertNotIn('rsync', message)
+        self.assertIn('gateway version ' + gw_agent.GATEWAY_VERSION +
+                      ' has to be installed there', message)
+        runner.assert_not_called()
+        self.assertEqual(self.harness.server.requests, [])
+        task = self.harness.store.get(task_id)
+        self.assertEqual(task['state'], 'PM_RESPONDED')
+        self.assertIsNone(task.get('developer'))
+
+    def test_stale_refusal_with_changed_source_omits_copy_command(self):
+        (self.main_source / 'contract.py').write_text(
+            (self.main_source / 'contract.py').read_text() + '\n# newer\n')
+        runner = Mock(side_effect=AssertionError('gateway run'))
+        with patch.object(gw_agent, 'GATEWAY_DIGEST', '0' * 64), \
+             patch('llmtool.task_submission_cli.GATEWAY_DIGEST', '0' * 64), \
+             patch.object(gw_agent, 'GATEWAY_SOURCE_DIR', self.main_source), \
+             patch('llmtool.task_submission_cli.GATEWAY_SOURCE_DIR', self.main_source):
+            with self.assertRaises(LLMToolError) as raised:
+                self.harness._delegate('stale-gateway.md', route_runner=runner)
+        message = str(raised.exception)
+        self.assertNotIn('rsync', message)
+        self.assertIn('has to be installed there', message)
+        runner.assert_not_called()
+
+    def test_stale_refusal_with_matching_source_gives_copy_command(self):
+        (self.main_source / 'contract.py').write_text(
+            (self.main_source / 'contract.py').read_text() + '\n# newer\n')
+        fixed_digest = gw_agent._gateway_tree_digest(self.main_source)
+        runner = Mock(side_effect=AssertionError('gateway run'))
+        with patch.object(gw_agent, 'GATEWAY_DIGEST', fixed_digest), \
+             patch('llmtool.task_submission_cli.GATEWAY_DIGEST', fixed_digest), \
+             patch.object(gw_agent, 'GATEWAY_SOURCE_DIR', self.main_source), \
              patch('llmtool.task_submission_cli.GATEWAY_SOURCE_DIR', self.main_source):
             with self.assertRaises(LLMToolError) as raised:
                 self.harness._delegate('stale-gateway.md', route_runner=runner)
             task_id = self.harness.task_id
         message = str(raised.exception)
         self.assertTrue(message.startswith('DEVELOPER_GW_AGENT_GATEWAY_STALE: '), message)
+        self.assertIn(str(SOURCE.parent), message)
+        self.assertIn(gw_agent.GATEWAY_VERSION, message)
+        self.assertIn(fixed_digest, message)
         self.assertIn('rsync -a --delete --exclude __pycache__', message)
         self.assertIn(str(self.main_source), message)
+        self.assertNotIn('has to be installed there', message)
         runner.assert_not_called()
         self.assertEqual(self.harness.server.requests, [])
         task = self.harness.store.get(task_id)
@@ -114,7 +168,8 @@ class GatewayStaleDelegateTests(unittest.TestCase):
         self.assertIsNone(task.get('developer'))
 
     def test_matching_install_delegates_as_before(self):
-        with patch.object(gw_agent, 'GATEWAY_SOURCE_DIR', self.main_source):
+        with patch.object(gw_agent, 'GATEWAY_SOURCE_DIR', self.main_source), \
+             patch('llmtool.task_submission_cli.GATEWAY_SOURCE_DIR', self.main_source):
             code, task = self.harness._delegate('fresh-gateway.md')
         self.assertEqual(code, 0)
         self.assertEqual(task['developer']['state'], 'DEVELOPER_RESPONDED')
