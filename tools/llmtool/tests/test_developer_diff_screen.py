@@ -72,6 +72,7 @@ def _cases():
         Case('walrus', PY, [f'if ({KW} := load_value()):', '    pass'], False),
         Case('indented block', PY, [f'        {KW} = self._load()', f'        {SC} = {KW}'], False),
         Case('non-ascii neighbours', PY, [f'{KW} = naïve_value  # café'], False),
+        Case('quoted dict key', PY, [f'values = {{"{KW}": other}}'], False),
         # Refused: literal values, short ones included.
         Case('string literal', PY, [f'{KW} = "{VALUE}"'], True),
         Case('short string literal', PY, [f'{PW} = "x"'], True),
@@ -90,7 +91,7 @@ def _cases():
         Case('inside comment', PY, [f'# {KW} = other'], True),
         Case('inside f-string', PY, [f'note = f"{{{KW}=}}"'], True),
         Case('inside triple-quoted string', PY, ['note = """', f'{KW} = other', '"""'], True),
-        Case('quoted dict key', PY, [f'values = {{"{KW}": other}}'], True),
+        Case('quoted dict key with literal', PY, [f'values = {{"{KW}": "{VALUE}"}}'], True),
         # Refused: fail closed when the fragment does not parse.
         Case('parse failure', PY, [f'{KW} = load_value('], True),
         Case('mixed indentation', PY, [f'    {KW} = other', f'\t{SC} = other'], True),
