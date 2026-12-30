@@ -2985,6 +2985,67 @@ def _valid_binding_mismatch_keys(item):
             len(set(keys)) == len(keys))
 
 
+# #5190: why the text of a formal or security review was withheld. The entry
+# holds a fixed kind and, for a sensitive pattern, rule names and line numbers
+# only; it has no place for the refused text, its length or its digest.
+WITHHELD_SENSITIVE_PATTERN = 'SENSITIVE_PATTERN'
+WITHHELD_CONTROL_CHARACTER = 'CONTROL_CHARACTER'
+WITHHELD_TEXT_TOO_LARGE = 'TEXT_TOO_LARGE'
+WITHHELD_TEXT_EMPTY = 'TEXT_EMPTY'
+WITHHELD_TEXT_INVALID = 'TEXT_INVALID'
+WITHHELD_UNKNOWN = 'UNKNOWN'
+_WITHHELD_PLAIN_KINDS = frozenset((
+    WITHHELD_CONTROL_CHARACTER, WITHHELD_TEXT_TOO_LARGE, WITHHELD_TEXT_EMPTY,
+    WITHHELD_TEXT_INVALID, WITHHELD_UNKNOWN))
+# The rule names high_debug._screen_hits gives. They are listed here so that a
+# stored claim stays valid when that module drops a rule.
+WITHHELD_RULES = frozenset((
+    'private_key', 'cloud_key', 'provider_key', 'git_host_key', 'chat_key',
+    'auth_scheme', 'keyword_assign', 'unclassified', 'jwt', 'url_userinfo'))
+WITHHELD_PLACE_LIMIT = 32
+# A review text has at most 65536 bytes, so it has at most that many lines.
+_WITHHELD_MAX_LINE = 65536
+
+
+def valid_withheld_cause(entry):
+    """#5190: whether ``entry`` is one exact, text-free withheld-review cause.
+
+    A sensitive pattern holds ``places`` (at most WITHHELD_PLACE_LIMIT pairs of
+    rule name and line) and ``total``, the count before that limit. No places
+    with total 0 says that the pattern was refused but no place was found.
+    """
+    if type(entry) is not dict or type(entry.get('kind')) is not str:
+        return False
+    if entry['kind'] in _WITHHELD_PLAIN_KINDS:
+        return set(entry) == {'kind'}
+    if (entry['kind'] != WITHHELD_SENSITIVE_PATTERN or
+            set(entry) != {'kind', 'places', 'total'}):
+        return False
+    places, total = entry['places'], entry['total']
+    return (type(places) is list and type(total) is int and
+            0 <= total <= len(WITHHELD_RULES) * _WITHHELD_MAX_LINE and
+            len(places) == min(total, WITHHELD_PLACE_LIMIT) and
+            all(type(place) is list and len(place) == 2 and
+                type(place[0]) is str and place[0] in WITHHELD_RULES and
+                type(place[1]) is int and 1 <= place[1] <= _WITHHELD_MAX_LINE
+                for place in places))
+
+
+def _valid_review_withheld_cause(item):
+    """#5190: only a COMPLETED formal or security claim, BLOCKED with empty text.
+
+    A COMPLETED claim never changes again, so the entry can only be written
+    together with its result and stays as written.
+    """
+    result = item.get('review_result')
+    return (item.get('state') == 'COMPLETED' and
+            review_classify.classify_item_kind(item) in (
+                review_classify.KIND_FORMAL, review_classify.KIND_SECURITY) and
+            type(result) is dict and result.get('review_text') == '' and
+            review_classify.classify_stored_verdict(item) == review_classify.WORD_BLOCKED and
+            valid_withheld_cause(item['withheld_cause']))
+
+
 def _valid_review_comment_result(record, item):
     """#2970: only a DISPATCHED formal non-Codex claim holds its own FAIL comment."""
     result = item.get('comment_result')
@@ -4609,7 +4670,8 @@ def _validate(record, *, strict=True, repository_pattern=None):
                                            'review_kind', 'purpose', 'dispute',
                                            'reviewer', 'launch_refusal',
                                            'usage', 'usage_unknown',
-                                           'comment_result', 'reviewer_route')) not in (
+                                           'comment_result', 'reviewer_route',
+                                           'withheld_cause')) not in (
                         _REVIEW_DISPATCH_CLAIM_FIELDS,
                         _REVIEW_DISPATCH_CLAIM_FIELDS | frozenset(('review_result',)),
                         _REVIEW_DISPATCH_CLAIM_ACCOUNT_FIELDS,
@@ -4697,6 +4759,8 @@ def _validate(record, *, strict=True, repository_pattern=None):
             if 'usage' in item and 'usage_unknown' in item:
                 _fail('REVIEW_DISPATCH_CLAIM_INVALID')
             if 'comment_result' in item and not _valid_review_comment_result(record, item):
+                _fail('REVIEW_DISPATCH_CLAIM_INVALID')
+            if 'withheld_cause' in item and not _valid_review_withheld_cause(item):
                 _fail('REVIEW_DISPATCH_CLAIM_INVALID')
             if 'usage' in item:
                 try:
