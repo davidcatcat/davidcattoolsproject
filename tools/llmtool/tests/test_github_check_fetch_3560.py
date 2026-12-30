@@ -32,6 +32,8 @@ CHECK_PATH = (f'repos/{REPO}/commits/{HEAD}/check-runs?filter=all'
               '&check_name=synthetic%20unit%20tests&per_page=100&page=1')
 WORKFLOW_PATH = (f'repos/{REPO}/actions/runs?check_suite_id={SUITE}'
                  '&per_page=100&page=1')
+JOBS_PATH = f'repos/{REPO}/actions/runs/501/jobs?filter=latest&per_page=100&page=1'
+LOG_PATH = f'repos/{REPO}/actions/jobs/7/logs'
 
 CALLER_ENV = {'PATH': '/synthetic/bin', 'GH_CONFIG_DIR': '/synthetic/gh-config',
               'LLMTOOL_SYNTHETIC_CALLER': 'synthetic-caller-value'}
@@ -184,6 +186,16 @@ class RefusalTest(unittest.TestCase):
                 CHECK_PATH + '\n',
                 CHECK_PATH.replace('example-owner', '..'),
                 WORKFLOW_PATH.replace(f'repos/{REPO}', 'repos/../x'),
+                JOBS_PATH.replace('/jobs?', '/attempts/1/jobs?'),
+                JOBS_PATH.replace('filter=latest', 'filter=all'),
+                f'repos/{REPO}/actions/runs/501/rerun',
+                f'repos/{REPO}/actions/runs/501/logs',
+                f'repos/{REPO}/actions/jobs/7',
+                f'repos/{REPO}/actions/jobs/7/rerun',
+                LOG_PATH + '?page=1',
+                LOG_PATH + '\n',
+                LOG_PATH.replace('/7/', '/07/'),
+                LOG_PATH.replace('example-owner', '..'),
                 '--method=PATCH',
                 '/' + CHECK_PATH,
                 None):
@@ -191,10 +203,25 @@ class RefusalTest(unittest.TestCase):
                 self.assertRefused(fetch.GITHUB_CHECK_FETCH_PATH_REFUSED, path)
 
     def test_any_method_but_a_read_is_refused_before_gh(self):
-        for method in ('POST', 'PATCH', 'PUT', 'DELETE', 'get', None):
-            with self.subTest(method=method):
-                self.assertRefused(fetch.GITHUB_CHECK_FETCH_METHOD_REFUSED,
-                                   method=method)
+        for path in (CHECK_PATH, JOBS_PATH, LOG_PATH):
+            for method in ('POST', 'PATCH', 'PUT', 'DELETE', 'get', None):
+                with self.subTest(path=path, method=method):
+                    self.assertRefused(fetch.GITHUB_CHECK_FETCH_METHOD_REFUSED,
+                                       path, method=method)
+
+
+class JobReadFormTest(unittest.TestCase):
+    def test_only_the_log_request_allows_escape_sequences(self):
+        for path, options in ((JOBS_PATH, []),
+                              (LOG_PATH, ['--allow-escape-sequences'])):
+            with self.subTest(path=path):
+                gh = FakeGh(lambda _path: (0, b'\x1b[31mraw', b''))
+                self.assertEqual(
+                    fetch.fetch_check_object(path, 1024, CALLER_ENV, popen=gh),
+                    b'\x1b[31mraw')
+                self.assertEqual(
+                    [argv for argv, _ in gh.calls],
+                    [['gh', 'api', *options, '--method', 'GET', path]])
 
 
 class EnvironmentTest(unittest.TestCase):
