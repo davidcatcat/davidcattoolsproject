@@ -30,6 +30,35 @@ rules below apply unchanged, with one addition: a block that starts inside
 open brackets proves no scheme word, because an unchanged line after it could
 continue the text. Only the complete new file can prove that one.
 
+Checks that assign nothing (#5182): a name before a colon or an equals sign
+is not always an assignment. Such a match is released only if Python syntax
+proves one of three forms. A written value here is a text, bytes or a number:
+
+* the name, or an attribute with that name, stands directly before the colon
+  that ends the header of an ``if``, ``elif``, ``while``, ``for`` or ``with``
+  statement. It is not proven when the name is compared or joined there with a
+  written value, when ``with ... as`` binds it to an expression that holds one,
+  or when the first statement of the body is a bare written value or assigns
+  one (see below);
+* the name or attribute stands directly before ``==``, and every other part of
+  that comparison is a name, attribute or call with no written value anywhere
+  in it, or ``None`` or an empty text;
+* the name is the last parameter of a ``lambda``, without a default, and the
+  body holds no written value (``None`` or an empty text may be the body). A
+  lambda that is itself called on the spot is not proven, because the call
+  gives the parameter its value; one handed to a function as an argument is.
+
+A block that starts inside open brackets proves none of these forms either,
+for the reason given above; the complete new file still can.
+
+The first statement of a header's body counts for the header's name. If it is
+an assignment (plain, annotated or augmented, to any target, unpacking
+included) and its value holds a written value anywhere, the name before the
+colon is not proven. ``None`` and an empty text do not count as written, and
+only the value counts: an entry with a written key that receives a plain
+variable keeps the proof. A sensitive name that such an assignment itself
+assigns to is also a match of its own and is judged as before.
+
 Each release removes only that one proven match. Every other shared pattern
 (private key, cloud key, provider keys, JWT, URL userinfo) and every other
 scheme word and keyword match still refuses. Keyword text in a string literal,
@@ -90,6 +119,8 @@ _SCHEME_FORM = re.compile(r'(bearer|basic)( )\S+', re.IGNORECASE | re.ASCII)
 _SCHEME_LITERAL = re.compile(
     rb'(?:[ru]|fr?|rf)?(?:"""|\'\'\'|"|\')(bearer|basic)( )', re.IGNORECASE)
 _STRING_NODES = frozenset(('JoinedStr', 'TemplateStr', 'Interpolation'))
+# The values that count as written in a check or a scheme-word form.
+_WRITTEN = (str, bytes, int, float, complex)
 _HUNK_RANGE = re.compile(r'@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?')
 _OPENERS = {'(': ')', '[': ']', '{': '}'}
 _CLOSERS = frozenset(_OPENERS.values())
@@ -469,7 +500,7 @@ def _released(layout, proofs, added, match, mapping, origins):
         # A block that may start inside an earlier string has no proof at all.
         opened = _open_before(heads[block], origins)
         proofs[block] = (None if opened is None else
-                         _block_proofs(blocks[block], schemes=not opened))
+                         _block_proofs(blocks[block], closed=not opened))
     proof = proofs[block]
     if proof is not None:
         indent, positions = proof
@@ -523,11 +554,12 @@ def _file_proof(head, origins):
     return files[path]
 
 
-def _block_proofs(lines, schemes):
+def _block_proofs(lines, closed):
     """Parse one added block; return its indent and proven positions.
 
-    ``schemes`` is False when the block starts inside open brackets: a line
-    after the block may then continue its last text, so no scheme word counts.
+    ``closed`` is False when the block starts inside open brackets: a line
+    outside the block may then continue its first or last expression, so no
+    scheme word and no check counts.
     """
     indents = [line[:len(line) - len(line.lstrip(' \t'))]
                for line in lines if line.strip(' \t')]
@@ -540,7 +572,7 @@ def _block_proofs(lines, schemes):
         with warnings.catch_warnings():
             warnings.simplefilter('ignore')
             tree = ast.parse(source)
-        return len(prefix), _proven_positions(tree, source if schemes else None)
+        return len(prefix), _proven_positions(tree, source if closed else None)
     except Exception:
         return None
 
@@ -548,29 +580,35 @@ def _block_proofs(lines, schemes):
 def _proven_positions(tree, source):
     """Map (line, byte column) to each proven name or scheme word.
 
-    ``source`` is the parsed text, or None to prove no scheme word.
+    ``source`` is the parsed text, or None to prove no scheme word or check.
     """
     positions = {}
     lines = None if source is None else source.encode('utf-8').split(b'\n')
-    # The flag says that the node's value is an operand of a further operator.
-    pending = [(tree, False)]
+    # The flags say that the node's value is an operand of a further operator,
+    # and that it is called on the spot.
+    pending = [(tree, False, False)]
     while pending:
-        node, operand = pending.pop()
+        node, operand, called = pending.pop()
         if lines is not None and not operand:
             scheme = _scheme_word(node, lines)
             if scheme is not None:
                 positions[scheme[0]] = scheme[1]
         if type(node).__name__ in _STRING_NODES:
             continue  # Code inside an f-string or t-string is string text here.
-        for line, offset, name, delimiter in _roles(node):
+        roles = list(_roles(node))
+        if lines is not None and not (called and isinstance(node, ast.Lambda)):
+            roles.extend(_checks(node))
+        for line, offset, name, delimiter in roles:
             key = (line, offset)
             if positions.get(key, (name, delimiter)) != (name, delimiter):
                 positions[key] = None
             else:
                 positions[key] = (name, delimiter)
-        operand = isinstance(node, ast.BinOp) or (
-            operand and isinstance(node, (ast.IfExp, ast.BoolOp, ast.NamedExpr)))
-        pending.extend((child, operand) for child in ast.iter_child_nodes(node))
+        passes = isinstance(node, (ast.IfExp, ast.BoolOp, ast.NamedExpr))
+        operand = isinstance(node, ast.BinOp) or (operand and passes)
+        function = node.func if isinstance(node, ast.Call) else None
+        pending.extend((child, operand, child is function or (called and passes))
+                       for child in ast.iter_child_nodes(node))
     return positions
 
 
@@ -586,7 +624,7 @@ def _scheme_word(node, lines):
         return None
     if (not isinstance(text, ast.Constant) or type(text.value) is not str
             or not isinstance(value, (ast.Name, ast.Attribute, ast.Call))
-            or not _literal_free(value, (str, bytes, int, float, complex))):
+            or not _literal_free(value, _WRITTEN)):
         return None
     # Both forms start with their text. Python before 3.12 gives no exact place
     # for a part of a formatted text, so the place comes from the source.
@@ -629,6 +667,69 @@ def _roles(node):
             yield line, offset, node.arg, '='
 
 
+def _checks(node):
+    """Yield the same items as _roles for a proven form that assigns nothing."""
+    if isinstance(node, (ast.If, ast.While)):
+        yield from _header_end(node.test, node.body)
+    elif isinstance(node, (ast.For, ast.AsyncFor)):
+        yield from _header_end(node.iter, node.body)
+    elif isinstance(node, (ast.With, ast.AsyncWith)):
+        item = node.items[-1]
+        if item.optional_vars is None:
+            yield from _header_end(item.context_expr, node.body)
+        elif _literal_free(item.context_expr, _WRITTEN):
+            yield from _header_end(item.optional_vars, node.body)
+    elif isinstance(node, ast.Compare):
+        parts = [node.left, *node.comparators]
+        for index, operator in enumerate(node.ops):
+            if (isinstance(operator, ast.Eq)
+                    and all(_unwritten(part) for part in parts if part is not parts[index])):
+                yield from _target(parts[index], '=')
+    elif isinstance(node, ast.Lambda):
+        last = _last_parameter(node.args)
+        if last is not None and (_empty(node.body) or _literal_free(node.body, _WRITTEN)):
+            yield last.lineno, last.col_offset, last.arg, ':'
+
+
+def _header_end(node, body):
+    """Yield the name or attribute that ends a statement header's expression."""
+    first = body[0]
+    if (isinstance(first, ast.Expr) and not _literal_free(first.value, _WRITTEN)
+            and not isinstance(first.value, (ast.Call, ast.Await, ast.Yield, ast.YieldFrom))):
+        return  # ``name: "text"`` reads as a value for the name.
+    if (isinstance(first, (ast.Assign, ast.AnnAssign, ast.AugAssign))
+            and first.value is not None and _holds_written(first.value)):
+        return
+    end = (node.end_lineno, node.end_col_offset)
+    while not isinstance(node, (ast.Name, ast.Attribute)):
+        if type(node).__name__ in _STRING_NODES:
+            return
+        # The part that ends where the whole ends; a bracket at the end has none.
+        last = [child for child in ast.iter_child_nodes(node)
+                if (getattr(child, 'end_lineno', None),
+                    getattr(child, 'end_col_offset', None)) == end]
+        if len(last) != 1:
+            return
+        if isinstance(node, (ast.Compare, ast.BinOp)):
+            for part in ast.iter_child_nodes(node):
+                if part is not last[0] and not _empty(part) and not _literal_free(part, _WRITTEN):
+                    return
+        node = last[0]
+    yield from _target(node, ':')
+
+
+def _last_parameter(arguments):
+    """Return a lambda's last parameter if it has no default, else None."""
+    if arguments.kwarg is not None:
+        return arguments.kwarg
+    if arguments.kwonlyargs:
+        return arguments.kwonlyargs[-1] if arguments.kw_defaults[-1] is None else None
+    if arguments.vararg is not None:
+        return arguments.vararg
+    # A default is always given to the last positional parameters.
+    return arguments.args[-1] if arguments.args and not arguments.defaults else None
+
+
 def _target(node, delimiter):
     if isinstance(node, ast.Name):
         yield node.lineno, node.col_offset, node.id, delimiter
@@ -641,10 +742,27 @@ def _target(node, delimiter):
 
 def _plain(node):
     """True for code values, and for None or an empty text that hides nothing."""
-    if isinstance(node, ast.Constant):
-        return node.value is None or (
-            isinstance(node.value, (str, bytes)) and not node.value)
-    return isinstance(node, (ast.Name, ast.Attribute, ast.Call)) and _literal_free(node)
+    return _empty(node) or (
+        isinstance(node, (ast.Name, ast.Attribute, ast.Call)) and _literal_free(node))
+
+
+def _unwritten(node):
+    """Like _plain, but a number anywhere in the value counts as written too."""
+    return _empty(node) or (isinstance(node, (ast.Name, ast.Attribute, ast.Call))
+                            and _literal_free(node, _WRITTEN))
+
+
+def _empty(node):
+    """True for None or an empty text."""
+    return isinstance(node, ast.Constant) and (node.value is None or (
+        isinstance(node.value, (str, bytes)) and not node.value))
+
+
+def _holds_written(node):
+    """True if a text, bytes or number stands anywhere in it, except an empty text."""
+    return any(type(item).__name__ in _STRING_NODES or (
+        isinstance(item, ast.Constant) and type(item.value) in _WRITTEN and not _empty(item))
+        for item in ast.walk(node))
 
 
 def _literal_free(node, kinds=(str, bytes)):
