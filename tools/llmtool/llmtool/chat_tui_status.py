@@ -97,9 +97,23 @@ def _review_ci(record):
 
 
 def _check_repairing(record):
-    """The check repair of a project's Task that has no pull request yet (#5112), or None."""
-    entry = _dict(record.get("project_check_repair"))
-    return entry if entry is not None and record.get("published_pr") is None else None
+    """The check repair of the head a project's Task stands at (#5112, #5187), or None.
+
+    A review of a published head starts only while no repair works on it, so one
+    claimed later than the repair shows that the repair ended.
+    """
+    from .task_store import check_repair_at_head
+    entry = check_repair_at_head(record)
+    if entry is None or record.get("published_pr") is None:
+        return entry
+    reviews = record.get("review_dispatch_claim")
+    for review in reviews if type(reviews) is list else [reviews]:
+        claimed = (_dict(review) or {}).get("claimed_at")
+        if (type(claimed) is str and type(entry.get("claimed_at")) is str and
+                review.get("head_sha") == entry.get("head_sha") and
+                claimed > entry["claimed_at"]):
+            return None
+    return entry
 
 
 def _repairing(record):

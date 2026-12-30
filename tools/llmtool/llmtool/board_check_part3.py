@@ -4,8 +4,8 @@ import re
 import sys
 from datetime import datetime, timezone
 
-from . import (review_classify, task_advance, task_status, task_submission_cli,
-               worker_dispatch)
+from . import (review_classify, task_advance, task_status, task_store,
+               task_submission_cli, worker_dispatch)
 
 # The review_classify kinds a RECORD_REVIEW_RESULT claim may be read from
 # (#2680). A ruling is not a review verdict claim and is dropped, as before.
@@ -316,7 +316,7 @@ def _classify_task(ctx, row, task_id, gates, rows_by_id):
                           [f'Developer state {label}; next step {step}'],
                           needs_developer=developer_state in (None, 'DEVELOPER_PENDING'))
 
-    if check_repair is not None and record.get('published_pr') is None:
+    if check_repair is not None and task_store.check_repair_at_head(record) is not None:
         state = task_advance.derive_repair_state(ctx.record(check_repair))
         if state in ('PENDING', 'RUNNING'):
             return bc._classify_repair(ctx, row, record, None, gates, rows_by_id,

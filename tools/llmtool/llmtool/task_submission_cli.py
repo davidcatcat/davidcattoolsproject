@@ -17334,12 +17334,16 @@ def _start_retry_check_repair_packet(task, root, store):
 
     The entry of the root takes the place of the review repair claim. Its state
     may still be CLAIMED: the Developer's start is recorded on the repair Task
-    first.
+    first. A published pull request must stand at the failed head (#5187), with
+    no review repair and no started merge.
     """
     from .task_store import project_check_repair
     entry, developer = project_check_repair(root), task.get('developer')
-    if (type(developer) is not dict or root.get('published_pr') is not None or
-            root.get('abandonment') is not None or
+    published = root.get('published_pr')
+    if (type(developer) is not dict or root.get('abandonment') is not None or
+            published is not None and (
+                published.get('head_sha') != entry['head_sha'] or
+                root.get('review_repair_claims') or root.get('merge_attempt')) or
             entry['executor_task'] != _start_retry_executor(task) or
             entry['head_sha'] != developer.get('source_sha')):
         raise LLMToolError('START_RETRY_REPAIR_CLAIM_INVALID')
@@ -18437,6 +18441,28 @@ def _project_check_repair_member(task, store, executor_task):
     return entry, member
 
 
+def _project_check_repair_open(task, store, executor_task, *, d6):
+    """True when the check repair of the published head (#5187) has not ended yet.
+
+    It runs, can be started again by ``task retry-start``, or has a result that is
+    not on the pull request. No other repair may write in the worktree then. An
+    unknown end counts as open; an entry whose Developer never started does not.
+    """
+    from . import task_advance
+    entry, member = _project_check_repair_member(task, store, executor_task)
+    if entry is None or entry['head_sha'] != task['published_pr']['head_sha']:
+        return False
+    developer = member.get('developer')
+    if developer is None:
+        return False
+    if task_advance._repair_has_result(developer):
+        return True
+    state = task_advance.derive_advance_repair_state(member, d6=d6)
+    return (state in ('PENDING', 'RUNNING', 'START_FAILED') or
+            state in ('UNKNOWN', 'RECOVERABLE_DIRECT') and
+            task_advance.unknown_repair_reason(member, entry, d6, None) is not None)
+
+
 def _project_check_repair_admitted(task, store, executor_task, head, *, project, d6):
     """True when ``head`` is the first result plus the one recorded check repair commit.
 
@@ -18643,6 +18669,11 @@ def result_head_admitted(task, store, evidence, *, executor_task, root, recorded
                 not _project_check_repair_admitted(
                     task, store, executor_task, head, project=project, d6=d6)):
             return False
+        if (not task.get('review_repair_claims') and
+                recorded_head == task['project_check_repair']['head_sha']):
+            # #5187: recorded for the failed head; ``head`` was just judged to be
+            # that head plus the one recorded repair commit.
+            return True
     if recorded_head is None or recorded_head == head:
         return True
     try:

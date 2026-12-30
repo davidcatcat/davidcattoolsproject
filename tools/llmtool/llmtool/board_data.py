@@ -168,23 +168,28 @@ def _check_repair_id(record):
 
 
 def _check_repair_step(record, read_child):
-    """The step a check repair (#5112) gives a Task without a pull request, or None.
+    """The step a check repair (#5112, #5187) of the present head gives a Task, or None.
 
-    None also when the repair ended: the next advance decides as without one.
+    None also when the repair ended: the next advance decides as without one. A
+    result over the published head is what the next advance publishes.
     """
-    if 'project_check_repair' not in record or record.get('published_pr') is not None:
+    if 'project_check_repair' not in record:
         return None
     repair_id = _check_repair_id(record)
     if repair_id is None:
         return STEP_RECORD_UNREADABLE
-    from . import task_advance
+    from . import task_advance, task_store
+    if task_store.check_repair_at_head(record) is None:
+        return None
     try:
         state = task_advance.derive_repair_state(read_child(repair_id))
     except Exception:
         return 'REPAIR_TASK_RECORD_UNAVAILABLE'
     return {'PENDING': 'WAITING_REPAIR', 'RUNNING': 'WAITING_REPAIR',
             'START_FAILED': 'DEVELOPER_START_FAILED',
-            'UNKNOWN': 'REPAIR_OUTCOME_UNKNOWN'}.get(state)
+            'UNKNOWN': 'REPAIR_OUTCOME_UNKNOWN',
+            'RESPONDED': (None if record.get('published_pr') is None
+                          else 'PUBLISH')}.get(state)
 
 
 def _repair_ids(record):

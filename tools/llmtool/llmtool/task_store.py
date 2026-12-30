@@ -617,9 +617,9 @@ _REVIEW_REPAIR_OPTIONAL_FIELDS = frozenset(('repair_task_id', 'family',
                                              'high_debug_report_sha256', 'high_debug_source_task',
                                              'pm_guidance'))
 _REVIEW_REPAIR_GUIDANCE_FIELDS = frozenset(('pm_session_id', 'recorded_at', 'sha256'))
-# #5112: the one repair of a project's Task after a failed declared local check,
-# recorded before its Developer starts. One entry, never a list, so a second
-# repair of this kind has no place to be written.
+# #5112, #5187: the one repair of a project's Task after a failed check, a declared
+# local one or a required GitHub one, recorded before its Developer starts. One
+# entry, never a list, so a second repair of either kind has no place to be written.
 PROJECT_CHECK_REPAIR_INVALID = 'PROJECT_CHECK_REPAIR_INVALID'
 PROJECT_CHECK_REPAIR_TRANSITION_INVALID = 'PROJECT_CHECK_REPAIR_TRANSITION_INVALID'
 _PROJECT_CHECK_REPAIR_FIELDS = frozenset((
@@ -4361,14 +4361,36 @@ def project_check_repair(record):
     return entry
 
 
+def check_repair_at_head(record):
+    """The check repair entry of the head this Task stands at now, or None.
+
+    For display only: the first result before a pull request exists, or the
+    published head (#5187). None once the pull request stands at another head or
+    has its review repair. The entry is not judged here.
+    """
+    entry, published = record.get('project_check_repair'), record.get('published_pr')
+    if type(entry) is not dict or published is None:
+        return entry if type(entry) is dict else None
+    return (entry if type(published) is dict and not record.get('review_repair_claims') and
+            entry.get('head_sha') == published.get('head_sha') else None)
+
+
 def _check_project_check_repair_write(current, changes):
-    """Admit only the first entry, its refresh before the start, and the start."""
+    """Admit only the first entry, its refresh before the start, and the start.
+
+    After a pull request exists the first entry must name its published head, and
+    no merge of it may have been started (#5187).
+    """
     if 'project_check_repair' not in changes:
         return
     old = project_check_repair(current)
     new = project_check_repair(dict(current, **changes))
     if old is None:
-        allowed = (new['state'] == 'CLAIMED' and 'published_pr' not in current and
+        published = current.get('published_pr')
+        at_head = ('published_pr' not in current or
+                   type(published) is dict and published.get('head_sha') == new['head_sha'] and
+                   current.get('merge_attempt') is None)
+        allowed = (new['state'] == 'CLAIMED' and at_head and
                    not current.get('review_repair_claims') and
                    current.get('abandonment') is None)
     else:
