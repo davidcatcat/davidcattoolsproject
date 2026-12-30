@@ -584,8 +584,45 @@ class RemoteRunTests(_TmpCase):
         # post-apply D6 checks judged it and their result is kept as the cause.
         self.assertEqual((run.d6 / 'src.py').read_bytes(), CHANGED)
         self.assertEqual(run.developer['error_cause'], cli.CLAUDE_REMOTE_D6_CHECK_PASSED)
+        self.assertNotIn('error_cause_detail', run.developer)
         self.assertIsNone(run.developer['artifact'])
         self._assert_no_local_run(run)
+
+    def test_an_unconfirmed_removal_keeps_the_first_fixed_code_as_cause_detail(self):
+        run, dir_t, _proc_t = self._remote(
+            dir_transport=_DirTransport(remove='FAIL'),
+            process_transport=_ProcessTransport(mode='failed'))
+        self.assertEqual(run.run(), 1)
+        self.assertEqual(dir_t.ops, ['prepare', 'remove'])
+        developer = run.developer
+        self.assertEqual(developer['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
+        self.assertEqual(developer['error_code'], rdr.REMOTE_REMOVAL_UNCONFIRMED)
+        self.assertEqual(developer['error_cause'], cli.CLAUDE_REMOTE_D6_UNCHANGED)
+        self.assertEqual(developer['error_cause_detail'], 'CLAUDE_STATUS_FAILED')
+
+    def test_an_unconfirmed_removal_without_a_valid_first_code_keeps_no_cause_detail(self):
+        cases = (('missing', {}), ('empty', {'underlying_code': ''}),
+                 ('text', {'underlying_code': 'not a code'}),
+                 ('lower', {'underlying_code': 'remote_connection_lost'}))
+        for name, extra in cases:
+            with self.subTest(name=name):
+                run, _dir_t, _proc_t = self._remote(name=name)
+                remote = {'ok': False, 'code': rdr.REMOTE_REMOVAL_UNCONFIRMED,
+                          'removal_confirmed': False, 'process_cleanup_confirmed': True,
+                          'launch_state': rdr.LAUNCH_STATE_LAUNCHED, **extra}
+                outcome = {'kind': claude_route.REMOTE_OUTCOME_UNKNOWN,
+                           'code': rdr.REMOTE_REMOVAL_UNCONFIRMED,
+                           'launch_state': rdr.LAUNCH_STATE_LAUNCHED,
+                           'result': None, 'error': None, 'sandbox_evidence': None,
+                           'remote': remote}
+                run.patches.append(mock.patch.object(
+                    cli, 'run_remote_claude', return_value=outcome))
+                self.assertEqual(run.run(), 1)
+                developer = run.developer
+                self.assertEqual(developer['state'], 'DEVELOPER_OUTCOME_UNKNOWN')
+                self.assertEqual(developer['error_code'], rdr.REMOTE_REMOVAL_UNCONFIRMED)
+                self.assertEqual(developer['error_cause'], cli.CLAUDE_REMOTE_D6_UNCHANGED)
+                self.assertNotIn('error_cause_detail', developer)
 
     def test_an_applied_result_outside_the_scope_before_an_unconfirmed_removal(self):
         def stray():

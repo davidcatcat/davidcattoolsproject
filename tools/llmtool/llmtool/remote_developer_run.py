@@ -1800,6 +1800,7 @@ def run_remote_developer(
             'removal': removal_state,
             'removal_confirmed': False,
             'process_cleanup_confirmed': True,
+            'underlying_code': failure_code,
             'launch_state': launch_state,
             **log_extra,
         }

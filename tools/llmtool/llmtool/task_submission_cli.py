@@ -7379,14 +7379,16 @@ def _attach_opencode_underlying_cause(developer, exc):
     """Keep the first fixed code of an unconfirmed remote end as error_cause.
 
     Only an OpenCode error whose own code is REMOTE_PROCESS_CLEANUP_UNCONFIRMED
-    and whose underlying code passes the TaskStore form is kept; an existing
-    error_cause is never replaced. Never raises.
+    or REMOTE_REMOVAL_UNCONFIRMED and whose underlying code passes the
+    TaskStore form is kept; an existing error_cause is never replaced. Never
+    raises.
     """
     try:
         from . import remote_developer_run
         if (type(developer) is not dict or
-                getattr(exc, 'direct_opencode_code', None) !=
-                remote_developer_run.REMOTE_PROCESS_CLEANUP_UNCONFIRMED or
+                getattr(exc, 'direct_opencode_code', None) not in (
+                    remote_developer_run.REMOTE_PROCESS_CLEANUP_UNCONFIRMED,
+                    remote_developer_run.REMOTE_REMOVAL_UNCONFIRMED) or
                 developer.get('error_cause')):
             return
         value = _fixed_underlying_code(getattr(exc, 'underlying_code', None))
@@ -7400,7 +7402,8 @@ def _claude_remote_underlying_code(remote_run, code):
     """The fixed underlying code of an unconfirmed Claude remote end, else None."""
     try:
         from . import remote_developer_run
-        if code != remote_developer_run.REMOTE_PROCESS_CLEANUP_UNCONFIRMED:
+        if code not in (remote_developer_run.REMOTE_REMOVAL_UNCONFIRMED,
+                        remote_developer_run.REMOTE_PROCESS_CLEANUP_UNCONFIRMED):
             return None
         remote = remote_run.get('remote') if type(remote_run) is dict else None
         if type(remote) is not dict:

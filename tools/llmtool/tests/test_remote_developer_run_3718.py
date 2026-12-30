@@ -2342,6 +2342,7 @@ class CleanupAndScreenRefusalTests(unittest.TestCase):
             self.assertEqual(res['code'], rdr.REMOTE_REMOVAL_UNCONFIRMED)
             self.assertFalse(res['removal_confirmed'])
             self.assertEqual(res['removal'], 'REMOVE_FAILED')
+            self.assertIsNone(res['underlying_code'])
 
     def test_remove_transport_exception_reports_unconfirmed_and_releases_lock(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2391,6 +2392,7 @@ class CleanupAndScreenRefusalTests(unittest.TestCase):
             self.assertEqual(res_prep['code'], rdr.REMOTE_REMOVAL_UNCONFIRMED)
             self.assertFalse(res_prep['removal_confirmed'])
             self.assertEqual(res_prep['removal'], 'REMOVE_FAILED')
+            self.assertEqual(res_prep['underlying_code'], 'COMMIT_MISMATCH')
 
             dir_t_coll = _ScriptedDirTransport(
                 collect_fail=json.dumps({'ok': False, 'code': 'FILE_LIMIT'}).encode('utf-8'),
@@ -2406,6 +2408,7 @@ class CleanupAndScreenRefusalTests(unittest.TestCase):
             self.assertEqual(res_coll['code'], rdr.REMOTE_REMOVAL_UNCONFIRMED)
             self.assertFalse(res_coll['removal_confirmed'])
             self.assertEqual(res_coll['removal'], 'REMOVE_FAILED')
+            self.assertEqual(res_coll['underlying_code'], 'FILE_LIMIT')
 
     def test_sticky_unknown_across_reinvoication_and_skips_collect_apply(self):
         host = 'sticky-host.example'
