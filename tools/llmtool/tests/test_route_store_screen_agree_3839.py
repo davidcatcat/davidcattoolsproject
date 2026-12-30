@@ -180,6 +180,38 @@ class AgreementTests(unittest.TestCase):
                         self.assertEqual(
                             task_store._artifact_refused_at_write(_context(value)), refused)
 
+    def test_route_and_store_agree_on_name_checks(self):
+        # #5182: a name in a check that assigns nothing, as a whole statement
+        # and as one line of a statement whose other lines are unchanged.
+        whole = 'def run(other):\n    result = load(\n        other,\n    )\n    return result\n'
+        # Here the line after the added header is already one level deeper.
+        deeper = whole.replace('    return', '        return')
+        for source, after, line, refused in (
+                (whole, 4, f'    if {KW}: load(other)', False),
+                (whole, 4, f'    if {KW}: {KW} = "{VALUE}"', True),
+                (deeper, 4, f'    if {KW}:', False),
+                (deeper, 4, f'    if "{VALUE}" == {KW}:', True),
+                (whole, 3, f'        {KW} == other,', False),
+                (whole, 3, f'        {KW} == "{VALUE}",', True),
+                (whole, 3, f'        lambda {KW}: other,', False),
+                (whole, 3, f'        lambda {KW}: "{VALUE}",', True)):
+            old = source.splitlines()
+
+            def reader(path, text=source):
+                return text
+
+            value = (f'diff --git a/{PY} b/{PY}\n--- a/{PY}\n+++ b/{PY}\n'
+                     f'@@ -{after},2 +{after},3 @@\n {old[after - 1]}\n+{line}\n {old[after]}\n')
+            added = _added_diff_content(value)
+            with self.subTest(line=line):
+                self.assertTrue(task_store._emitted_sensitive(added))
+                self.assertEqual(developer_diff_sensitive(
+                    value, added, _patch_paths, reader), refused)
+                with mock.patch.object(task_store, '_admission_sources',
+                                       return_value=reader):
+                    self.assertEqual(
+                        task_store._artifact_refused_at_write(_context(value)), refused)
+
     def test_previous_refusals_and_admissions_are_unchanged(self):
         cases = (
             (_diff(PY, [f'{KW} = "{VALUE}"']), PY, True),
