@@ -173,18 +173,36 @@ class ProjectCheckFailureTests(unittest.TestCase):
                     self.assertIn(f'##[error]end {number}\n', text)
                 self.assertTrue(text.endswith(SUMMARY_LOG.rstrip()))
 
-    def test_more_failed_jobs_than_logs_are_named_and_the_rest_counted(self):
-        self.jobs += [job(number, f'unit {number}') for number in range(100, 250)]
+    def test_five_failed_jobs_and_the_required_check_all_give_their_logs(self):
+        self.jobs += [job(number, f'unit {number}') for number in range(10, 15)]
         self.logs.update((number, log(f'##[error]end {number}'))
-                         for number in range(100, 250))
-        text = self.found()
-        self.assertEqual(sum(path.endswith('/logs') for path in self.paths),
-                         failure.MAX_LOGS)
-        self.assertIn('failed_job=unit 103\n##[error]end 103\n', text)
-        last = text.splitlines()[-1]
-        self.assertRegex(last, r'^Also failed, log not given here: unit 104; .*'
-                               r'; and [0-9]+ more$')
-        self.assertEqual(last.count('unit') + int(last.split()[-2]), 147)
+                         for number in range(10, 15))
+        self.assertEqual(self.found(), ''.join(
+            f'failed_job=unit {number}\n##[error]end {number}\n'
+            for number in range(10, 15)) + f'failed_job={CHECK}\n{SUMMARY_LOG}'.rstrip())
+
+    def test_jobs_beyond_the_bounds_are_named_and_the_rest_counted(self):
+        numbers = range(100, 250)
+        self.logs.update((number, log(*['x' * 80] * 9, f'##[error]end {number}'))
+                         for number in numbers)
+        # The line bound ends the logs of short names, the byte bound of long ones.
+        for filler, logs in (('', 9), ('n' * 300, 4)):
+            with self.subTest(logs=logs):
+                self.jobs = [job(REQUIRED, CHECK)] + [
+                    job(number, f'unit {number}{filler}') for number in numbers]
+                text = self.found()
+                self.assertEqual([path.split('/')[-2] for path in self.paths
+                                  if path.endswith('/logs')],
+                                 [str(number) for number in numbers[:logs]])
+                for number in numbers[:logs]:
+                    self.assertIn(f'##[error]end {number}\n', text)
+                self.assertLessEqual(len(text.splitlines()),
+                                     review_repair.CI_EXCERPT_MAX_LINES)
+                self.assertLessEqual(len(text.encode()), review_repair.MAX_EXCERPT_CHARS)
+                last = text.splitlines()[-1]
+                self.assertRegex(last, '^Also failed, log not given here: '
+                                       f'unit {numbers[logs]}.*; and [0-9]+ more$')
+                self.assertEqual(last.count('unit') + int(last.split()[-2]), 151 - logs)
 
     def test_refused_text_is_withheld_as_a_whole(self):
         self.jobs.append(job(8, 'unit'))
@@ -195,6 +213,28 @@ class ProjectCheckFailureTests(unittest.TestCase):
             with self.subTest(size=len(body)), screen:
                 self.logs[8] = log(body, '##[error]boom')
                 self.assertEqual(self.found(), failure.TEXT_WITHHELD)
+
+    def test_a_key_block_that_loses_its_opening_line_is_withheld(self):
+        # Synthetic, with the real screen: the body is a repeated made-up word.
+        opening = '-----'.join(('', ' '.join(('BEGIN', 'PRIVATE', 'KEY')), ''))
+        body = ['quokka' * 10] * 60
+        self.jobs.append(job(8, 'unit'))
+        self.logs[8] = log(*body, '##[error]boom')
+        self.assertIn(body[0], self.found())  # The screen does not know the body.
+        # The second log is also longer than the end the log cleaner keeps.
+        for lines in (body, body * 200):
+            with self.subTest(lines=len(lines)):
+                self.logs[8] = log(opening, *lines, '##[error]boom')
+                self.assertEqual(self.found(), failure.TEXT_WITHHELD)
+
+    def test_masked_checkout_lines_outside_the_given_end_do_not_withhold(self):
+        masked = [' '.join(parts) for parts in (
+            ('AUTHORIZATION:', 'basic', '***'), ('to' + 'ken:', '***'))]
+        for line in masked:
+            self.assertTrue(task_submission_cli._emitted_sensitive(line))
+        self.jobs.append(job(8, 'unit'))
+        self.logs[8] = log(*masked, *['step output'] * 60, '##[error]boom')
+        self.assertIn('step output\n##[error]boom\n', self.found())
 
     def test_both_modules_are_sensitive_paths(self):
         for name in ('github_check_fetch', 'project_check_failure'):

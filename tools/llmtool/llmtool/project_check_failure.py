@@ -15,13 +15,16 @@ each failed job of the same workflow run and the end of its log.
    text.
 3. The log of a failed job is given up to the last error line GitHub marks,
    since only clean-up steps follow it, or else up to its end.  The required
-   check comes last.  At most ``MAX_LOGS`` logs are read; further failed jobs
-   are only named, as far as the bound allows, and the rest are counted.
+   check comes last.  Logs are read for as many failed jobs as the total line
+   and byte bounds allow with a useful least share for each; further failed
+   jobs are only named, as far as the bound allows, and the rest are counted.
 
 The text is untrusted.  It is cleaned by the job log reader of ``task_advance``
 and held to the screen and the bounds of the CI repair excerpt in
-``review_repair``.  A refused text is withheld as a whole.  A log that cannot
-be read never changes the answer that the check failed.
+``review_repair``.  A refused text is withheld as a whole, and so is the text
+when a log that would be given holds a private-key block anywhere, since a cut
+could leave only the body of the block, which the screen does not know.  A log
+that cannot be read never changes the answer that the check failed.
 
 GitHub is reached only through the caller's read function.  Nothing is printed
 or stored, and the public entry never raises.
@@ -41,7 +44,6 @@ __all__ = [
     'CheckFailure',
     'LOG_TOO_LARGE',
     'LOG_UNREADABLE',
-    'MAX_LOGS',
     'PROJECT_CHECK_FAILURE_FOUND',
     'PROJECT_CHECK_FAILURE_INVALID',
     'PROJECT_CHECK_FAILURE_JOBS_MISMATCH',
@@ -76,12 +78,12 @@ TEXT_WITHHELD = (
     'The names and logs of the failed jobs were withheld: the check on emitted text '
     'refused them, because they may hold sensitive content. No text of them is given.')
 
-# Logs read for one answer.  More would leave each too few lines to be of use.
-MAX_LOGS = 4
 _NAME_MAX_BYTES = 200
 _OTHERS_MAX_BYTES = 500
 # The fewest lines worth giving one job, its name included.
 _JOB_MIN_LINES = 4
+# The bytes kept free for the log of each job, its name not included.
+_LOG_MIN_BYTES = 100
 
 _PAGE_SIZE = 100
 _MAX_PAGES = 1000
@@ -199,8 +201,11 @@ def _failed_jobs(jobs, check_run_id):
 
 
 def _log_lines(read, repository, job_id):
-    """The lines of one job log up to its last marked error, or a statement."""
-    from . import task_advance
+    """The lines of one job log up to its last marked error, or a statement.
+
+    None when the log holds the opening line of a private-key block.
+    """
+    from . import high_debug, task_advance
     limit = task_advance._CI_JOB_LOG_HARD_CAP_BYTES
     try:
         raw = read(f'repos/{repository}/actions/jobs/{job_id}/logs', limit)
@@ -209,7 +214,12 @@ def _log_lines(read, repository, job_id):
         if len(raw) > limit:
             return [LOG_TOO_LARGE]
         # GitHub starts a log with a byte order mark, which the screen refuses.
-        text = task_advance._ci_job_log_text(raw.decode('utf-8-sig'))
+        text = raw.decode('utf-8-sig')
+        # The cleaner also cuts the log to its end, so look before it does.
+        whole = task_advance._ANSI_ESCAPE_RE.sub('', text).replace('\x1b', '')
+        if dict(high_debug._SCREEN_RULES)['private_key'].search(whole):
+            return None
+        text = task_advance._ci_job_log_text(text)
     except Exception:
         return [LOG_UNREADABLE]
     lines = (text or '').rstrip().splitlines()
@@ -262,19 +272,25 @@ def _text(read, repository, failed):
     # as a byte bound this keeps the ends of the logs within every limit.
     max_bytes = min(review_repair.CI_EXCERPT_MAX_BYTES,
                     review_repair.MAX_EXCERPT_CHARS)
-    count = max(1, min(MAX_LOGS, max_lines // _JOB_MIN_LINES))
     names = [_job_name(job) for job in failed]
-    heads = [f'failed_job={_short_name(name)}' for name in names[:count]]
-    tail = ([_others_line([_short_name(name) for name in names[count:]])]
-            if names[count:] else [])
+    short = [_short_name(name) for name in names]
+    # The most jobs that leave each its least share; one job is always given.
+    for count in range(min(len(failed), max(1, max_lines // _JOB_MIN_LINES)), 0, -1):
+        heads = [f'failed_job={name}' for name in short[:count]]
+        tail = [_others_line(short[count:])] if short[count:] else []
+        # One more byte for each line break around the parts.
+        fixed = sum(_size(line) + 1 for line in heads + tail) + count
+        if (count * _JOB_MIN_LINES + len(tail) <= max_lines
+                and fixed + count * _LOG_MIN_BYTES <= max_bytes):
+            break
     logs = [_log_lines(read, repository, job['id']) for job in failed[:count]]
+    if None in logs:
+        return TEXT_WITHHELD
 
     shares = _shares([len(lines) for lines in logs],
                      max_lines - len(heads) - len(tail))
     logs = ['\n'.join(lines[len(lines) - share:])
             for lines, share in zip(logs, shares)]
-    # One more byte for each line break around the parts.
-    fixed = sum(_size(line) + 1 for line in heads + tail) + len(logs)
     shares = _shares([_size(log) for log in logs], max_bytes - fixed)
     parts = []
     for head, log, share in zip(heads, logs, shares):
