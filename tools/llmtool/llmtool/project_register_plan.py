@@ -82,7 +82,7 @@ from .project_legacy_separation import (
 from .project_mutation_preflight import verify_project_mutation_preflight
 from .project_paths import registry_paths
 from .project_registration_draft import build_registration_draft
-from .project_root_stat import observe_root_identity
+from .project_root_stat import ProjectRootStatError, observe_root_identity
 from .project_selection import check_project_selection
 from .project_trust_schema import validate_project_trust
 from .trust import TRUST_REFUSAL_CODES, TrustError
@@ -124,6 +124,9 @@ _TRUST_ANCESTOR_INVALID = "TRUST_ANCESTOR_INVALID"
 _LEGACY_MIGRATION_REQUIRED = "PROJECT_LEGACY_MIGRATION_REQUIRED"
 _DEFAULT_GIT = "/usr/bin/git"
 _REF_FORMAT_TIMEOUT = 10
+_ROOT_NOT_CHECKOUT_REASON = (
+    "the folder in canonical_root is not the main folder of a Git checkout "
+    "because it holds no .git folder of its own")
 
 REGISTER_PLAN_REFUSAL_CODES = frozenset({
     PLAN_CONFIG_INVALID,
@@ -761,7 +764,13 @@ def build_register_plan(key, config_path, *, home, readers=None,
     # (design section 4.2) is applied here, before any observation.
     _check_ref_format(check_ref_format, provisional, observed)
 
-    root_identity = observe_root_identity(provisional["canonical_root"])
+    try:
+        root_identity = observe_root_identity(provisional["canonical_root"])
+    except ProjectRootStatError as error:
+        if error.code != PROJECT_IDENTITY_UNVERIFIED:
+            raise
+        error.reason = _ROOT_NOT_CHECKOUT_REASON
+        raise
     repository_identity = _observed_repository_identity(
         readers.make_repository_reader(provisional),
         provisional["repository"]["slug"],

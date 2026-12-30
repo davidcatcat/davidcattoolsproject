@@ -1344,14 +1344,34 @@ class IdentityRefusalTests(RegisterPlanBase):
         self.assertEqual(err, "llmtool: PROJECT_IDENTITY_UNVERIFIED\n")
 
     def test_a_missing_git_directory_is_unverified(self):
+        reason = ("the folder in canonical_root is not the main folder of a "
+                  "Git checkout because it holds no .git folder of its own")
+        sample = "quietmeadowlantern"
         shutil.rmtree(self.repo / ".git")
-        self.write_config(self.config(tools={
-            "git": None, "gh_path": self.gh_folder(), "lsof": None}))
-        code, out, err = self.plan(
-            "demo", "--plan", "--config", str(self.config_path),
-            permission_probes=ALL_PASS)
-        self.assertEqual(code, 1)
-        self.assertEqual(err, "llmtool: PROJECT_IDENTITY_UNVERIFIED\n")
+        empty_gh = self.gh_folder("empty", with_gh=False)
+        self.write_config(self.config(
+            github_identity={"login": sample, "user_id": 7},
+            tools={"git": None, "gh_path": empty_gh, "lsof": None}))
+        before = _snapshot(self.home)
+        for form, argv in (
+                ("plan", ("demo", "--plan")),
+                ("apply", ("demo", "--apply",
+                           "--plan-digest", "0" * 64))):
+            with self.subTest(form=form):
+                code, out, err = self.plan(
+                    *argv, "--config", str(self.config_path),
+                    permission_probes=ALL_PASS)
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertEqual(
+                    err,
+                    "llmtool: PROJECT_IDENTITY_UNVERIFIED\n"
+                    "llmtool: " + reason + "\n")
+                self.assertNotIn(str(self.repo), err)
+                self.assertNotIn(empty_gh, err)
+                self.assertNotIn("gh", err)
+                self.assertNotIn(sample, err)
+        self.assertEqual(_snapshot(self.home), before)
 
     def test_a_wrong_git_top_level_is_refused(self):
         readers = self.readers()
