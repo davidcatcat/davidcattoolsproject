@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 import uuid
@@ -162,6 +163,35 @@ class ClaudeRouteTests(unittest.TestCase):
                 with self.assertRaises(RouteError) as caught:
                     route.build_env('/tmp/private')
             self.assertEqual(caught.exception.code, 'CLAUDE_ENV_INVALID')
+
+    def test_default_account_is_selected_by_home_alone(self):
+        base = self.temp_root.resolve()
+        home, other = base / 'user-home', base / 'other-account'
+        default = home / '.claude'
+        default.mkdir(parents=True)
+        other.mkdir()
+        link = base / 'link'
+        link.symlink_to(default, target_is_directory=True)
+        caller = {'HOME': str(base / 'caller-home'), 'CLAUDE_CONFIG_DIR': str(other)}
+
+        def build(folder):
+            route = ClaudeRoute({'executable': 'claude', 'config_dir': str(folder)})
+            with mock.patch.dict('os.environ', caller, clear=True):
+                return route.build_env('/tmp/private')
+
+        with mock.patch('llmtool.developer_routes.claude.pwd.getpwuid',
+                        return_value=SimpleNamespace(pw_dir=str(home))):
+            for folder in (default, link):
+                with self.subTest(folder=folder.name):
+                    env = build(folder)
+                    self.assertNotIn('CLAUDE_CONFIG_DIR', env)
+                    self.assertEqual(env['HOME'], str(home))
+            # The .claude folder of the caller's HOME is not the default account.
+            for folder in (other, base / 'caller-home' / '.claude'):
+                with self.subTest(folder=folder.name):
+                    env = build(folder)
+                    self.assertEqual(env['CLAUDE_CONFIG_DIR'], str(folder))
+                    self.assertEqual(env['HOME'], caller['HOME'])
 
     def test_invalid_envelopes_duplicate_and_quota_parse(self):
         invalid = [self.envelope(is_error=1), self.envelope(session_id='not-a-uuid'),

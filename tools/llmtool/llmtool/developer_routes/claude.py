@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import uuid
 
@@ -108,6 +109,33 @@ def _is_canonical_uuid(value):
         return str(uuid.UUID(value)) == value
     except (ValueError, AttributeError):
         return False
+
+
+def _is_env_path(value):
+    """An absolute path without control characters, fit for the child environment."""
+    return (type(value) is str and os.path.isabs(value) and
+            not any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in value))
+
+
+def _select_account(env):
+    """Select the account folder ``env`` names in the way Claude Code expects.
+
+    As in scripts/claude_bg_dispatch.py and review_session_stop: the default
+    account is selected by HOME alone, because Claude Code looks for its
+    sign-in only when CLAUDE_CONFIG_DIR is not set. Every other account keeps
+    the variable. The default folder is the one of the operating system user,
+    not of the caller's HOME.
+    """
+    try:
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        home = None
+    if not _is_env_path(home):
+        raise RouteError('CLAUDE_ENV_INVALID')
+    default_dir = os.path.join(home, '.claude')
+    if os.path.realpath(env['CLAUDE_CONFIG_DIR']) == os.path.realpath(default_dir):
+        env['HOME'] = home
+        del env['CLAUDE_CONFIG_DIR']
 
 
 def _quota_fallback():
@@ -486,10 +514,10 @@ class ClaudeRoute(DeveloperRoute):
             env['CLAUDE_CONFIG_DIR'] = self.config['config_dir']
         for key in ('HOME', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS',
                     'CLAUDE_CONFIG_DIR'):
-            if key in env and (type(env[key]) is not str or not os.path.isabs(env[key]) or
-                               any(ord(char) < 32 or 127 <= ord(char) <= 159
-                                   for char in env[key])):
+            if key in env and not _is_env_path(env[key]):
                 raise RouteError('CLAUDE_ENV_INVALID')
+        if config_dir_present:
+            _select_account(env)
         env['TMPDIR'] = tmpdir
         home = env.get('HOME') or str(Path.home())
         return github_identity.ai_github_env(env, home)
