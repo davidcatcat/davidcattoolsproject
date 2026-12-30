@@ -3,10 +3,11 @@
 ``github_check_reader`` judges a check from GitHub objects that a
 caller-supplied read function returns; it never reads GitHub itself.  This
 module is such a read function.  :func:`fetch_check_object` makes one
-``gh api --method GET`` request for one request path of the two forms the
-reader asks for (a check-runs page for one exact commit and check name, and a
-workflow-runs page for one check suite) and gives back what the reader
-accepts:
+``gh api --method GET`` request for one request path of a fixed form: the two
+the reader asks for (a check-runs page for one exact commit and check name, and
+a workflow-runs page for one check suite) and the two ``project_check_failure``
+asks for (a page of the job list of one workflow run, and the log of one job).
+It gives back what the reader accepts:
 
 * the raw answer bytes when ``gh`` succeeded and the answer is within the
   caller's byte bound;
@@ -22,7 +23,10 @@ It only reads: any other path or any method but ``GET`` is refused before
 ``gh`` is started.  A request that does not end within ``TIMEOUT_SECONDS`` is
 ended.  ``gh`` runs with exactly the environment mapping the caller gave and
 nothing of this process's own environment, so the choice of GitHub identity is
-made where this function is wired, not here.  Nothing is printed or stored,
+made where this function is wired, not here.  ``gh`` refuses to print an answer
+with terminal control sequences; only the request for a job log, which holds
+them as a rule, tells it to print them, so a log answer is raw and its caller
+must clean it.  Nothing is printed or stored,
 and no error carries ``gh`` output, a header or an environment value: an
 error's text is its code alone and it chains no other exception.
 
@@ -53,7 +57,7 @@ __all__ = [
     'github_check_read',
 ]
 
-# The request path is not one of the read forms the reader uses.
+# The request path is not one of the fixed read forms.
 GITHUB_CHECK_FETCH_PATH_REFUSED = 'GITHUB_CHECK_FETCH_PATH_REFUSED'
 # The method is anything but a read.
 GITHUB_CHECK_FETCH_METHOD_REFUSED = 'GITHUB_CHECK_FETCH_METHOD_REFUSED'
@@ -99,11 +103,17 @@ _REPOSITORY = rf'(?P<owner>{_NAME})/(?P<name>{_NAME})'
 _PAGING = r'&per_page=[1-9][0-9]{0,2}&page=[1-9][0-9]{0,3}'
 # The reader's percent-encoded check name: unreserved characters or %XX.
 _QUOTED = r'(?:[A-Za-z0-9._~-]|%[0-9A-F]{2}){1,600}'
+# The one form whose answer may hold terminal control sequences.
+_JOB_LOG_FORM = re.compile(
+    rf'repos/{_REPOSITORY}/actions/jobs/[1-9][0-9]{{0,18}}/logs\Z')
 _READ_FORMS = (
     re.compile(rf'repos/{_REPOSITORY}/commits/[0-9a-f]{{40}}/check-runs'
                rf'\?filter=all&check_name={_QUOTED}{_PAGING}\Z'),
     re.compile(rf'repos/{_REPOSITORY}/actions/runs'
                rf'\?check_suite_id=[1-9][0-9]{{0,18}}{_PAGING}\Z'),
+    re.compile(rf'repos/{_REPOSITORY}/actions/runs/[1-9][0-9]{{0,18}}/jobs'
+               rf'\?filter=latest{_PAGING}\Z'),
+    _JOB_LOG_FORM,
 )
 _HTTP_STATUS = re.compile(rb'\(HTTP ([1-5][0-9]{2})\)')
 
@@ -292,7 +302,7 @@ def fetch_check_object(path, max_bytes, env, *, method=_READ_METHOD,
                        popen=None):
     """Make one read-only ``gh api`` request for the GitHub check reader.
 
-    ``path`` is a request path of the forms ``github_check_reader`` asks for,
+    ``path`` is a request path of one of the fixed read forms,
     ``max_bytes`` the caller's bound in bytes and ``env`` the complete
     environment ``gh`` runs in (it must name ``PATH`` if ``gh`` is to be
     found).  ``popen`` replaces ``subprocess.Popen``, for tests.
@@ -312,7 +322,9 @@ def fetch_check_object(path, max_bytes, env, *, method=_READ_METHOD,
     if copied is None:
         raise GithubCheckFetchError(GITHUB_CHECK_FETCH_ENV_INVALID)
 
-    argv = [_GH, 'api', '--method', _READ_METHOD, path]
+    escapes = (['--allow-escape-sequences']
+               if _JOB_LOG_FORM.fullmatch(path) else [])
+    argv = [_GH, 'api', *escapes, '--method', _READ_METHOD, path]
     returncode, stdout, stderr, overflow = _run_gh(
         popen or subprocess.Popen, argv, copied, max_bytes)
     if overflow:
