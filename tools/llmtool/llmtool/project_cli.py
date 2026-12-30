@@ -270,12 +270,13 @@ def _register_refusal(error, home, config_path, *,
     """Print the refusal and, when the cause is one, one more hint line."""
     status = _refusal(error)
     reason = getattr(error, "reason", None)
-    if type(reason) is str and reason:
+    has_reason = type(reason) is str and bool(reason)
+    if has_reason:
         folder_mode_hint.write_line("llmtool: " + reason, sys.stderr)
     if error.code == "TRUST_ANCESTOR_INVALID":
         folder_mode_hint.write_line(
             folder_mode_hint.registry_line(home), sys.stderr)
-    elif error.code == "PROJECT_IDENTITY_UNVERIFIED":
+    elif error.code == "PROJECT_IDENTITY_UNVERIFIED" and not has_reason:
         folder_mode_hint.write_line(
             _missing_gh_hint(config_path), sys.stderr)
     elif error.code == PROJECT_INPUT_REQUIRED and include_missing_fields:

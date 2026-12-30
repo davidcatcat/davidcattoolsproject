@@ -1109,10 +1109,16 @@ Apart from the three folders (`canonical_root`, `workspace_root`, `tasks_root`),
 - `PLAN_CONFIG_INVALID` — `--config <file>` is missing, unreadable, not a private regular file, not strict JSON, inside `canonical_root` or `workspace_root`, has unknown or observed-only fields, or gives only one of `data_class` and `allowed_providers`. Fix the file path, permissions, location, or fields.
 - `TRUST_PATH_INVALID` — one of `canonical_root`, `workspace_root`, or `tasks_root` is missing, a symlink, not a directory, not owned by you, or group-/world-writable. Create or fix the directory and its permissions.
 - `TRUST_PATHS_OVERLAP` — `canonical_root` and `workspace_root` overlap, `tasks_root` is not a strict child of `workspace_root`, or a root equals home or overlaps `<home>/.config/llmtool`. Separate the directories and place `tasks_root` inside `workspace_root`.
-- `PROJECT_IDENTITY_UNVERIFIED` — GitHub could not be queried or returned an
-  invalid repository or user response. Check the AI account's `gh` sign-in in
-  `<home>/.config/gh-ai` (see "Set up your GitHub logins and AI sign-in" above),
-  `tools.gh_path`, and repository access.
+- `PROJECT_IDENTITY_UNVERIFIED` — the folder in `canonical_root` is not the
+  main folder of a Git checkout because it holds no `.git` folder of its own
+  (this also fits a linked worktree or a folder inside a checkout), or GitHub
+  could not be queried or returned an invalid repository or user response. For
+  the folder cause, one more line on standard error says in plain words that
+  the folder in `canonical_root` is not the main folder of a Git checkout
+  because it holds no `.git` folder of its own, and no line about `gh` is
+  shown; give the main folder of the checkout. Otherwise check the AI account's
+  `gh` sign-in in `<home>/.config/gh-ai` (see "Set up your GitHub logins and AI
+  sign-in" above), `tools.gh_path`, and repository access.
 - `PROJECT_GITHUB_IDENTITY_MISMATCH` — the authenticated AI GitHub user in
   `<home>/.config/gh-ai` does not match `github_identity` in the config file.
   Sign in as the matching AI account (see "Set up your GitHub logins and AI
