@@ -92,8 +92,11 @@ from .developer_routes.base import (_FIXED_CODE_RE as _SNAPSHOT_INNER_CODE,
                                     _GIT_SUBCOMMAND_RE as _SNAPSHOT_GIT_SUBCOMMAND)
 from .developer_routes.gw_agent import (_GATEWAY_DATA_CLASS, _normalize_gw_agent_usage,
                                         _normalize_gw_agent_partial_usage,
-                                        GATEWAY_SOURCE_DIR, GATEWAY_STALE_CODE,
-                                        cleanup_audit_copies, installed_gateway_stale)
+                                        GATEWAY_DIGEST, GATEWAY_SOURCE_DIR,
+                                        GATEWAY_STALE_CODE, GATEWAY_VERSION,
+                                        cleanup_audit_copies,
+                                        gateway_source_matches_fixed,
+                                        installed_gateway_stale)
 from .developer_routes.agy import _CONVERSATION as AGY_CONVERSATION
 from .developer_routes.claude import (CLAUDE_ROUTE_MAC, CLAUDE_ROUTE_REMOTE,
                                       REMOTE_OUTCOME_ACCEPTED, REMOTE_OUTCOME_FAILED,
@@ -13744,15 +13747,22 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
     # run ends with the gateway's definite TURN_BUDGET_EXCEEDED result. An
     # invalid policy refuses POLICY_INVALID here, before any Task mutation.
     max_turns = min(max_turns, repair_policy.gw_agent_max_turns())
-    # #2310: refuse before any Task mutation when the installed gateway differs
-    # from the gateway source this llmtool checkout ships; nothing is counted.
+    # #2310: refuse before any Task mutation when the installed gateway is not
+    # the version and digest llmtool states; nothing is counted.
     if installed_gateway_stale(route_config.get('package_path')):
-        raise LLMToolError(
-            GATEWAY_STALE_CODE + ': the installed gateway at ' +
-            str(route_config.get('package_path')) + ' differs from ' +
-            str(GATEWAY_SOURCE_DIR) + '; refresh it from main, for example: '
-            'rsync -a --delete --exclude __pycache__ ' + str(GATEWAY_SOURCE_DIR) +
-            '/ ' + str(route_config.get('package_path')) + '/' + GATEWAY_SOURCE_DIR.name + '/')
+        install = str(route_config.get('package_path'))
+        message = (GATEWAY_STALE_CODE + ': the installed gateway at ' + install +
+                   ' is not gateway version ' + GATEWAY_VERSION +
+                   ' (digest ' + GATEWAY_DIGEST + ')')
+        if gateway_source_matches_fixed():
+            message += ('; refresh it from main, for example: '
+                        'rsync -a --delete --exclude __pycache__ ' +
+                        str(GATEWAY_SOURCE_DIR) + '/ ' + install + '/' +
+                        GATEWAY_SOURCE_DIR.name + '/')
+        else:
+            message += ('; gateway version ' + GATEWAY_VERSION +
+                        ' has to be installed there')
+        raise LLMToolError(message)
     # #1502 WP-E, #1773 (CWE-863): after the gateway validation, the role
     # resolver checks the role model and supplies the effort, and the model the
     # gateway profile will actually serve is checked against allowed_models (or

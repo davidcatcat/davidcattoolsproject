@@ -214,8 +214,11 @@ def _scope_digest(task):
 
 # #2310: the gateway source that this llmtool checkout ships. The installed
 # copy at the route package_path is refreshed by hand, so a dispatch compares
-# the two before any Task mutation instead of failing later in the gateway.
+# it with the gateway version and digest stated here before any Task mutation
+# instead of failing later in the gateway.
 GATEWAY_SOURCE_DIR = Path(__file__).resolve().parents[3] / 'api-agent-gateway' / 'api_agent_gateway'
+GATEWAY_VERSION = '0.1.0'
+GATEWAY_DIGEST = '0b8cd30075cc418858cd5b6ff5b600541a58ab11687e0f891e9e11d429c6d32a'
 GATEWAY_STALE_CODE = 'DEVELOPER_GW_AGENT_GATEWAY_STALE'
 
 
@@ -239,23 +242,32 @@ def _gateway_tree_digest(directory):
     return digest.hexdigest()
 
 
-def installed_gateway_stale(package_path, source_dir=None):
-    """Return True when the installed gateway differs from the shipped source.
+def gateway_source_matches_fixed():
+    """Return True when the checkout gateway source has the fixed digest."""
+    try:
+        return (GATEWAY_SOURCE_DIR.is_dir() and
+                _gateway_tree_digest(GATEWAY_SOURCE_DIR) == GATEWAY_DIGEST)
+    except (OSError, ValueError):
+        return False
 
-    Returns False (no check) when either directory is absent: a missing install
-    is refused later by GwAgentRoute as GW_AGENT_CONFIG_INVALID, and a llmtool
-    copy without the gateway source has nothing to compare with. An unreadable
-    tree counts as stale, so the refusal stays definite.
+
+def installed_gateway_stale(package_path):
+    """Return True when the installed gateway differs from the fixed digest.
+
+    The comparison uses GATEWAY_DIGEST whether or not the gateway source folder
+    exists. Returns False (no check) when the package path is unusable or the
+    install directory is absent: a missing install is refused later by
+    GwAgentRoute as GW_AGENT_CONFIG_INVALID. An unreadable tree counts as
+    stale, so the refusal stays definite.
     """
-    source = Path(GATEWAY_SOURCE_DIR if source_dir is None else source_dir)
     if type(package_path) is not str or not package_path:
         return False
     expanded = os.path.expanduser(package_path) if package_path.startswith('~/') else package_path
     installed = Path(expanded) / 'api_agent_gateway'
-    if not source.is_dir() or not installed.is_dir():
+    if not installed.is_dir():
         return False
     try:
-        return _gateway_tree_digest(installed) != _gateway_tree_digest(source)
+        return _gateway_tree_digest(installed) != GATEWAY_DIGEST
     except (OSError, ValueError):
         return True
 
