@@ -215,6 +215,31 @@ class AgreementTests(unittest.TestCase):
                     self.assertEqual(
                         task_store._artifact_refused_at_write(_context(value)), refused)
 
+    def test_route_and_store_agree_on_dictionary_keys(self):
+        # #5182: a quoted key, as a whole statement and as one line of a
+        # dictionary whose other lines are unchanged.
+        source = 'result = {\n    "first": other,\n}\nlast = 1\n'
+        old = source.splitlines()
+
+        def reader(path):
+            return source
+
+        for entry, refused in ((f'"{KW}": other', False), (f"'x-{KW}': load(other)", False),
+                               (f'"{KW}": "{VALUE}"', True), (f'"{KW}": load(7)', True),
+                               (f'"x.{KW}": other', True)):
+            for after, line in ((3, f'head = {{{entry}}}'), (2, f'    {entry},')):
+                value = (f'diff --git a/{PY} b/{PY}\n--- a/{PY}\n+++ b/{PY}\n'
+                         f'@@ -{after},2 +{after},3 @@\n {old[after - 1]}\n+{line}\n {old[after]}\n')
+                added = _added_diff_content(value)
+                with self.subTest(line=line):
+                    self.assertTrue(task_store._emitted_sensitive(added))
+                    self.assertEqual(developer_diff_sensitive(
+                        value, added, _patch_paths, reader), refused)
+                    with mock.patch.object(task_store, '_admission_sources',
+                                           return_value=reader):
+                        self.assertEqual(
+                            task_store._artifact_refused_at_write(_context(value)), refused)
+
     def test_previous_refusals_and_admissions_are_unchanged(self):
         cases = (
             (_diff(PY, [f'{KW} = "{VALUE}"']), PY, True),

@@ -59,10 +59,25 @@ only the value counts: an entry with a written key that receives a plain
 variable keeps the proof. A sensitive name that such an assignment itself
 assigns to is also a match of its own and is judged as before.
 
+Quoted dictionary keys (#5182): code that builds request headers or a request
+body writes a sensitive-sounding name as a key and takes the value from a
+variable. Such a match is released only if Python syntax proves all of this:
+
+* it lies in the key of an entry of a dictionary display (not a comprehension),
+  which may stand anywhere an expression may stand;
+* the key is one plain text literal, without a prefix or an escape, made only
+  of ASCII letters, hyphens and underscores;
+* the value of that same entry is a name, attribute or call with no text, bytes
+  or number anywhere in it, or ``None`` or an empty text.
+
+The other entries are not part of the proof and are judged on their own. An
+entry stands whole inside its dictionary's braces, so a block that starts
+inside open brackets can prove this form: no line outside it can add to it.
+
 Each release removes only that one proven match. Every other shared pattern
 (private key, cloud key, provider keys, JWT, URL userinfo) and every other
-scheme word and keyword match still refuses. Keyword text in a string literal,
-f-string or comment has no proving syntax node, so it stays refused.
+scheme word and keyword match still refuses. Keyword text in any other string
+literal, f-string or comment has no proving syntax node, so it stays refused.
 
 Strings opened before the block: a block is parsed on its own, so the release
 also proves that the block does not start inside a string opened earlier in
@@ -108,11 +123,17 @@ from .test_output_excerpts import _SENSITIVE, _emitted_sensitive, _sensitive_jwt
 _DIFF_HEADER = re.compile(r'diff --git a/([^\r\n]+) b/([^\r\n]+)')
 # str.splitlines() breaks at these, but Git and the Python tokenizer do not.
 _FOREIGN_BREAKS = frozenset('\x0b\x0c\x1c\x1d\x1e\x85  ')
+_KEYWORDS = (r'(api[_-]?key|password|passwd|token|secret|access[_-]?token|'
+             r'client[_-]?secret|aws_secret_access_key)')
 # The unquoted keyword alternative of the shared pattern. A shared match is
-# releasable only if its whole text is this form; anything else stays refused.
-_KEYWORD_FORM = re.compile(
-    r'(api[_-]?key|password|passwd|token|secret|access[_-]?token|'
-    r'client[_-]?secret|aws_secret_access_key)\s*([:=])', re.IGNORECASE)
+# releasable only if its whole text is this form or one of the next two;
+# anything else stays refused.
+_KEYWORD_FORM = re.compile(_KEYWORDS + r'\s*([:=])', re.IGNORECASE)
+# The same alternative at the end of a quoted dictionary key. The opening quote
+# is absent when more of the key stands before the keyword.
+_KEY_FORM = re.compile(r'["\']?' + _KEYWORDS + r'["\']\s*(:)', re.IGNORECASE)
+_KEY_END = re.compile(_KEYWORDS, re.IGNORECASE)
+_KEY_TEXT = re.compile(r'[A-Za-z_-]+')
 # The scheme-word alternative of the shared pattern, with exactly one space.
 _SCHEME_FORM = re.compile(r'(bearer|basic)( )\S+', re.IGNORECASE | re.ASCII)
 # The source of a text literal that starts with a scheme word and one space.
@@ -473,11 +494,12 @@ def _escaped(text):
 
 def _released(layout, proofs, added, match, mapping, origins):
     form = (_KEYWORD_FORM.fullmatch(match.group(0))
+            or _KEY_FORM.fullmatch(match.group(0))
             or _SCHEME_FORM.fullmatch(match.group(0)))
     if form is None:
         return False
     keyword, delimiter = form.group(1), form.group(2)
-    start = match.start()
+    start = match.start() + form.start(1)
     if mapping is not None:
         span = mapping[start:start + len(keyword)]
         if (len(span) != len(keyword) or None in span
@@ -578,7 +600,7 @@ def _block_proofs(lines, closed):
 
 
 def _proven_positions(tree, source):
-    """Map (line, byte column) to each proven name or scheme word.
+    """Map (line, byte column) to each proven name, key word or scheme word.
 
     ``source`` is the parsed text, or None to prove no scheme word or check.
     """
@@ -665,6 +687,25 @@ def _roles(node):
         line, offset = getattr(node, 'lineno', None), getattr(node, 'col_offset', None)
         if node.arg is not None and line is not None and offset is not None and _plain(node.value):
             yield line, offset, node.arg, '='
+    elif isinstance(node, ast.Dict):
+        for key, value in zip(node.keys, node.values):
+            if _unwritten(value):
+                yield from _key(key)
+
+
+def _key(node):
+    """Yield each place in a plain dictionary key where a keyword ends the key."""
+    if (not isinstance(node, ast.Constant) or type(node.value) is not str
+            or _KEY_TEXT.fullmatch(node.value) is None
+            # Two quotes and nothing else: a prefix, an escape, a triple quote
+            # or a second part would make the source longer than the text.
+            or node.end_lineno != node.lineno
+            or node.end_col_offset - node.col_offset != len(node.value) + 2):
+        return
+    # The shared pattern can match one key twice, once from a word inside it.
+    for index in range(len(node.value)):
+        if _KEY_END.fullmatch(node.value, index):
+            yield node.lineno, node.col_offset + 1 + index, node.value[index:], ':'
 
 
 def _checks(node):
