@@ -153,6 +153,33 @@ class AgreementTests(unittest.TestCase):
                     self.assertTrue(task_store._artifact_refused_at_write(_context(value)))
                 self.assertTrue(developer_diff_sensitive(value, added, _patch_paths))
 
+    def test_route_and_store_agree_on_scheme_words(self):
+        # #5182: a scheme word whose value comes from a variable, as a whole
+        # statement and as one argument line of an unchanged call.
+        word = 'Bear' + 'er'
+        source = 'result = load(\n    other,\n)\n'
+
+        def reader(path):
+            return source
+
+        for form, refused in ((f'"{word} " + other', False), (f'f"{word} {{other}}"', False),
+                              (f'"{word} " + load(7)', True), (f'f"{word} {{other}}zq"', True)):
+            for before, line in ((3, f'head = {form}'), (2, f'    head={form},')):
+                old = source.splitlines()
+                tail = ''.join(f' {item}\n' for item in old[before:])
+                value = (f'diff --git a/{PY} b/{PY}\n--- a/{PY}\n+++ b/{PY}\n'
+                         f'@@ -1,3 +1,4 @@\n'
+                         + ''.join(f' {item}\n' for item in old[:before])
+                         + f'+{line}\n' + tail)
+                added = _added_diff_content(value)
+                with self.subTest(refused=refused, before=before):
+                    self.assertTrue(task_store._emitted_sensitive(added))
+                    self.assertEqual(developer_diff_sensitive(
+                        value, added, _patch_paths, reader), refused)
+                    with mock.patch.object(task_store, '_admission_sources', return_value=reader):
+                        self.assertEqual(
+                            task_store._artifact_refused_at_write(_context(value)), refused)
+
     def test_previous_refusals_and_admissions_are_unchanged(self):
         cases = (
             (_diff(PY, [f'{KW} = "{VALUE}"']), PY, True),

@@ -15,9 +15,24 @@ is plain code, never a hardcoded value:
   value at all (``None``) or an empty text (``''`` or ``b''``) (a bare
   annotation has no value; any annotation must itself be literal-free).
 
+Scheme words (#5182): a program that calls an API writes an authorization
+scheme word and takes the value from a variable. Such a match is released only
+if Python syntax proves one of two forms:
+
+* a text of exactly the scheme word and one space, joined by ``+`` to a value;
+* a formatted text of exactly the scheme word, one space and one inserted
+  value, with no conversion and no format instruction.
+
+The value is a name, attribute or call with no text, bytes or number anywhere
+in it. A form that is itself an operand of a further operator is not proven,
+because more text could be joined to it. The file, block and complete-file
+rules below apply unchanged, with one addition: a block that starts inside
+open brackets proves no scheme word, because an unchanged line after it could
+continue the text. Only the complete new file can prove that one.
+
 Each release removes only that one proven match. Every other shared pattern
-(private key, cloud key, provider keys, JWT, URL userinfo, auth schemes) and
-every other keyword match still refuses. Keyword text in a string literal,
+(private key, cloud key, provider keys, JWT, URL userinfo) and every other
+scheme word and keyword match still refuses. Keyword text in a string literal,
 f-string or comment has no proving syntax node, so it stays refused.
 
 Strings opened before the block: a block is parsed on its own, so the release
@@ -69,6 +84,11 @@ _FOREIGN_BREAKS = frozenset('\x0b\x0c\x1c\x1d\x1e\x85  ')
 _KEYWORD_FORM = re.compile(
     r'(api[_-]?key|password|passwd|token|secret|access[_-]?token|'
     r'client[_-]?secret|aws_secret_access_key)\s*([:=])', re.IGNORECASE)
+# The scheme-word alternative of the shared pattern, with exactly one space.
+_SCHEME_FORM = re.compile(r'(bearer|basic)( )\S+', re.IGNORECASE | re.ASCII)
+# The source of a text literal that starts with a scheme word and one space.
+_SCHEME_LITERAL = re.compile(
+    rb'(?:[ru]|fr?|rf)?(?:"""|\'\'\'|"|\')(bearer|basic)( )', re.IGNORECASE)
 _STRING_NODES = frozenset(('JoinedStr', 'TemplateStr', 'Interpolation'))
 _HUNK_RANGE = re.compile(r'@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?')
 _OPENERS = {'(': ')', '[': ']', '{': '}'}
@@ -342,31 +362,35 @@ def _cached_old(path, origins):
     return cache[path]
 
 
-def _opens_nothing(head, origins):
-    """True only if the lines before the block provably end outside strings."""
+def _open_before(head, origins):
+    """Return the open brackets before a block, or None if it has no proof.
+
+    A list (empty at the start of a statement) means that the lines before the
+    block provably end outside every string.
+    """
     path, events, upto = head
     paths, sources = origins[0], origins[1]
     old = _cached_old(path, origins)
     if sources is not None and old is None and paths.get(path) != 'new':
-        return False  # A source was promised for this file and is unavailable.
+        return None  # A source was promised for this file and is unavailable.
     prefix = _new_side_prefix(events, upto, old)
     if prefix is None:
-        return False
+        return None
     if not prefix:
-        return True
+        return []
     source = ''.join(line + '\n' for line in prefix)
     if '\r' in source or '\0' in source:
-        return False
+        return None
     stack = []
     state = _tokens_close(source, stack)
     if state is not False:
-        return state is True
+        return [] if state is True else None
     if not stack:
-        return False
+        return None
     # The prefix may end inside open brackets. Close them and tokenize again.
     # A string still open would absorb the closers and still be unterminated.
     closers = ''.join(_OPENERS[opener] for opener in reversed(stack))
-    return _tokens_close(source + closers + '\n', []) is True
+    return stack if _tokens_close(source + closers + '\n', []) is True else None
 
 
 def _tokens_close(source, stack):
@@ -417,7 +441,8 @@ def _escaped(text):
 
 
 def _released(layout, proofs, added, match, mapping, origins):
-    form = _KEYWORD_FORM.fullmatch(match.group(0))
+    form = (_KEYWORD_FORM.fullmatch(match.group(0))
+            or _SCHEME_FORM.fullmatch(match.group(0)))
     if form is None:
         return False
     keyword, delimiter = form.group(1), form.group(2)
@@ -442,8 +467,9 @@ def _released(layout, proofs, added, match, mapping, origins):
         return False
     if block not in proofs:
         # A block that may start inside an earlier string has no proof at all.
-        proofs[block] = (_block_proofs(blocks[block])
-                         if _opens_nothing(heads[block], origins) else None)
+        opened = _open_before(heads[block], origins)
+        proofs[block] = (None if opened is None else
+                         _block_proofs(blocks[block], schemes=not opened))
     proof = proofs[block]
     if proof is not None:
         indent, positions = proof
@@ -491,14 +517,18 @@ def _file_proof(head, origins):
                     with warnings.catch_warnings():
                         warnings.simplefilter('ignore')
                         tree = ast.parse(source)
-                    files[path] = (new, rows, _proven_positions(tree))
+                    files[path] = (new, rows, _proven_positions(tree, source))
                 except Exception:
                     files[path] = None
     return files[path]
 
 
-def _block_proofs(lines):
-    """Parse one added block; return its indent and proven keyword positions."""
+def _block_proofs(lines, schemes):
+    """Parse one added block; return its indent and proven positions.
+
+    ``schemes`` is False when the block starts inside open brackets: a line
+    after the block may then continue its last text, so no scheme word counts.
+    """
     indents = [line[:len(line) - len(line.lstrip(' \t'))]
                for line in lines if line.strip(' \t')]
     if not indents:
@@ -510,16 +540,26 @@ def _block_proofs(lines):
         with warnings.catch_warnings():
             warnings.simplefilter('ignore')
             tree = ast.parse(source)
-        return len(prefix), _proven_positions(tree)
+        return len(prefix), _proven_positions(tree, source if schemes else None)
     except Exception:
         return None
 
 
-def _proven_positions(tree):
+def _proven_positions(tree, source):
+    """Map (line, byte column) to each proven name or scheme word.
+
+    ``source`` is the parsed text, or None to prove no scheme word.
+    """
     positions = {}
-    pending = [tree]
+    lines = None if source is None else source.encode('utf-8').split(b'\n')
+    # The flag says that the node's value is an operand of a further operator.
+    pending = [(tree, False)]
     while pending:
-        node = pending.pop()
+        node, operand = pending.pop()
+        if lines is not None and not operand:
+            scheme = _scheme_word(node, lines)
+            if scheme is not None:
+                positions[scheme[0]] = scheme[1]
         if type(node).__name__ in _STRING_NODES:
             continue  # Code inside an f-string or t-string is string text here.
         for line, offset, name, delimiter in _roles(node):
@@ -528,8 +568,32 @@ def _proven_positions(tree):
                 positions[key] = None
             else:
                 positions[key] = (name, delimiter)
-        pending.extend(ast.iter_child_nodes(node))
+        operand = isinstance(node, ast.BinOp) or (
+            operand and isinstance(node, (ast.IfExp, ast.BoolOp, ast.NamedExpr)))
+        pending.extend((child, operand) for child in ast.iter_child_nodes(node))
     return positions
+
+
+def _scheme_word(node, lines):
+    """Return ((line, byte column), (word, ' ')) for a proven form, else None."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        text, value = node.left, node.right
+    elif (isinstance(node, ast.JoinedStr) and len(node.values) == 2
+          and isinstance(node.values[1], ast.FormattedValue)
+          and node.values[1].conversion == -1 and node.values[1].format_spec is None):
+        text, value = node.values[0], node.values[1].value
+    else:
+        return None
+    if (not isinstance(text, ast.Constant) or type(text.value) is not str
+            or not isinstance(value, (ast.Name, ast.Attribute, ast.Call))
+            or not _literal_free(value, (str, bytes, int, float, complex))):
+        return None
+    # Both forms start with their text. Python before 3.12 gives no exact place
+    # for a part of a formatted text, so the place comes from the source.
+    literal = _SCHEME_LITERAL.match(lines[node.lineno - 1], node.col_offset)
+    if literal is None or text.value != (literal[1] + literal[2]).decode('ascii'):
+        return None
+    return (node.lineno, literal.start(1)), (literal[1].decode('ascii'), ' ')
 
 
 def _roles(node):
@@ -583,10 +647,10 @@ def _plain(node):
     return isinstance(node, (ast.Name, ast.Attribute, ast.Call)) and _literal_free(node)
 
 
-def _literal_free(node):
+def _literal_free(node, kinds=(str, bytes)):
     for item in ast.walk(node):
         if type(item).__name__ in _STRING_NODES:
             return False
-        if isinstance(item, ast.Constant) and isinstance(item.value, (str, bytes)):
+        if isinstance(item, ast.Constant) and type(item.value) in kinds:
             return False
     return True
