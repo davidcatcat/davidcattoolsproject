@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 
 from .errors import LLMToolError
 from . import claude_stated_reset, developer_routes, github_identity, own_repository_rules, repair_policy, review_classify, reviewer_setting, role_config, skill_manifest, task_completion, trust, worker_availability, worker_dispatch
@@ -1507,6 +1508,53 @@ def _parse_codex_review(raw, *, task_id, run_id, contract_digest, head, version=
                 binding_diagnostic=binding_diagnostic)
 
 
+def _withheld_cause(value, refusal, limit):
+    """#5190: the text-free cause entry for a review text the screen refused.
+
+    ``refusal`` is the error of ``_screen_text`` for ``value``. Only its fixed
+    sensitive code is used; it has no code for its other reasons, so those are
+    checked again here in the same order. Nothing of the text, its length or
+    its digest is kept. A failure of any kind, or an entry the store would
+    refuse, gives the kind UNKNOWN and never raises, so the review is still
+    stored as withheld.
+    """
+    from . import task_store
+    try:
+        if getattr(refusal, 'code', None) == 'DELEGATE_TEXT_SENSITIVE':
+            from . import high_debug
+            hits = high_debug._screen_hits(value)
+            entry = {'kind': task_store.WITHHELD_SENSITIVE_PATTERN,
+                     'places': [[rule, line] for rule, line in
+                                hits[:task_store.WITHHELD_PLACE_LIMIT]],
+                     'total': len(hits)}
+        else:
+            entry = {'kind': _withheld_plain_kind(value, limit)}
+        if task_store.valid_withheld_cause(entry):
+            return entry
+    except Exception:
+        pass
+    return {'kind': task_store.WITHHELD_UNKNOWN}
+
+
+def _withheld_plain_kind(value, limit):
+    """The kind of a refusal that is not a sensitive pattern, in screen order."""
+    from . import task_store
+    if type(value) is not str:
+        return task_store.WITHHELD_TEXT_INVALID
+    if not value.strip():
+        return task_store.WITHHELD_TEXT_EMPTY
+    try:
+        size = len(value.encode('utf-8'))
+    except UnicodeError:
+        return task_store.WITHHELD_TEXT_INVALID
+    if size > limit:
+        return task_store.WITHHELD_TEXT_TOO_LARGE
+    if any(unicodedata.category(char) in ('Cc', 'Cf') and char not in '\t\n\r'
+           for char in value):
+        return task_store.WITHHELD_CONTROL_CHARACTER
+    return task_store.WITHHELD_UNKNOWN
+
+
 def _review_return(claim):
     """Return a COMPLETED claim's stored verdict with its text screened at the CLI boundary.
 
@@ -1522,6 +1570,9 @@ def _review_return(claim):
     reader returns only the fixed withheld fields and reads nothing from the
     claim, so a claim of any shape (including one that is not a dict) gives
     the withheld result instead of an error.
+
+    #5190: a stored withheld claim's ``withheld_cause`` stays in the answer,
+    beside the withheld code; an older claim without it has none.
     """
     category = review_classify.classify_stored_verdict(claim)
     version = review_classify.classify_item_version(claim)
@@ -4219,9 +4270,12 @@ def dispatch_review(*, store, task_id, executor_task, pr_number, version=1,
             from .task_submission_cli import _screen_text
             review_text = _screen_text(structured_result['review_text'], 65536)
             verdict = review_classify.formal_result_word(structured_result)
-        except LLMToolError:
+        except LLMToolError as refusal:
             # The claim schema has no separate withheld state. BLOCKED with
             # empty text is its durable, non-PASS withheld representation.
+            # #5190: the claim also keeps the text-free cause of the refusal.
+            dispatched['withheld_cause'] = _withheld_cause(
+                structured_result['review_text'], refusal, 65536)
             review_text = ''
             verdict = 'BLOCKED'
         dispatched['review_result'] = {
