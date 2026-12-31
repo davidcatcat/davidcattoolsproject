@@ -13748,10 +13748,16 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
     # #2310: refuse before any Task mutation when the installed gateway is not
     # the version and digest llmtool states; nothing is counted.
     if installed_gateway_stale(route_config.get('package_path')):
-        raise LLMToolError(
-            f'{GATEWAY_STALE_CODE}: required gateway version {GATEWAY_VERSION} '
-            f'(digest {GATEWAY_DIGEST}). Install or replace it with:\n' +
-            gateway_install_command(route_config['package_path']))
+        from .github_identity import GitHubIdentityError
+        reason = (f'{GATEWAY_STALE_CODE}: required gateway version {GATEWAY_VERSION} '
+                  f'(digest {GATEWAY_DIGEST}).')
+        try:
+            command = gateway_install_command(route_config['package_path'])
+        except GitHubIdentityError as exc:
+            raise LLMToolError(
+                f'{reason} {exc.code}: restore the GitHub owner configuration '
+                'and retry for the install command.') from None
+        raise LLMToolError(f'{reason} Install or replace it with:\n{command}')
     # #1502 WP-E, #1773 (CWE-863): after the gateway validation, the role
     # resolver checks the role model and supplies the effort, and the model the
     # gateway profile will actually serve is checked against allowed_models (or

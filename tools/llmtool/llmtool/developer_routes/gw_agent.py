@@ -216,8 +216,8 @@ def _scope_digest(task):
 # Pin the installed package tree separately from the wheel fetched by the PM.
 GATEWAY_VERSION = '0.2.0'
 GATEWAY_DIGEST = 'f7324c01561154dcd443fd4169ca3f457565ff7884bbafdb6712ebe9f2f9720c'
-_GATEWAY_WHEEL = (
-    f'https://github.com/davidcatcat/api-agent-gateway/releases/download/v{GATEWAY_VERSION}/'
+_GATEWAY_WHEEL_PATH = (
+    f'api-agent-gateway/releases/download/v{GATEWAY_VERSION}/'
     f'api_agent_gateway-{GATEWAY_VERSION}-py3-none-any.whl'
     '#sha256=39f067b86bc9e443e94d5789c81a8a3773bf7579c58f2250af77d0f1bdaba799'
 )
@@ -246,8 +246,9 @@ def _gateway_tree_digest(directory):
 
 def gateway_install_command(package_path):
     """Format the manual install command without invoking pip."""
+    wheel = f'https://github.com/{github_identity.owner_login()}/{_GATEWAY_WHEEL_PATH}'
     return shlex.join([sys.executable, '-m', 'pip', 'install', '--upgrade', '--no-deps',
-                       '--target', os.path.expanduser(package_path), _GATEWAY_WHEEL])
+                       '--target', os.path.expanduser(package_path), wheel])
 
 
 def installed_gateway_stale(package_path):

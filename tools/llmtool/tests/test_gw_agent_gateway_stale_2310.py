@@ -85,7 +85,8 @@ class GatewayStaleDelegateTests(unittest.TestCase):
     def _assert_refusal(self, configured, expected):
         self.harness.gateway_root = configured
         runner = Mock(side_effect=AssertionError('gateway run'))
-        with self.assertRaises(LLMToolError) as raised:
+        with patch.object(gw_agent.github_identity, 'owner_login', return_value='davidcatcat'), \
+                self.assertRaises(LLMToolError) as raised:
             self.harness._delegate('stale-gateway.md', route_runner=runner)
         message, command = str(raised.exception).split('\n')
         self.assertTrue(message.startswith('DEVELOPER_GW_AGENT_GATEWAY_STALE: '), message)
