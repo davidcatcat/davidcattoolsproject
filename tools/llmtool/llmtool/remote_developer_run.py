@@ -14,6 +14,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import time
 from typing import Any, Callable, Sequence
 
 from . import claude_run_commands
@@ -78,6 +79,11 @@ def received_sandbox_evidence(value: Any) -> dict[str, Any] | None:
 
 _HOST_CHECK_TIMEOUT_SECONDS = 30
 _HOST_CHECK_ANSWER_LIMIT = 4096
+# #5188: after a lost connection of a started run, wait briefly for the host's
+# own cleanup to finish and record termination (or for a host restart), so a
+# run whose cleanup takes a moment longer is not left unconfirmed and held.
+_CLEANUP_CONFIRMATION_WAIT_SECONDS = 15.0
+_CLEANUP_CONFIRMATION_POLL_SECONDS = 1.0
 # #3718: bound every host call by SSH's own liveness options, so a peer that
 # stops answering without closing ends the call well before the run's limit.
 # ConnectTimeout is the remote test route's default; ServerAliveInterval with
@@ -801,6 +807,50 @@ def _check_host_hold_clearance(
     if data is None or set(data) != {'ok', 'state'}:
         return False
     return data.get('state') in ('CANCELLED', 'TERMINATED', 'REBOOTED')
+
+
+def _wait_for_host_hold_clearance(
+    *,
+    host: str,
+    user: str,
+    port: int | None,
+    launch_record_path: str,
+    timeout: int | float,
+    process_transport: Callable[..., Any] | None,
+    use_user_ssh_config: bool = False,
+    wait_seconds: float = _CLEANUP_CONFIRMATION_WAIT_SECONDS,
+    poll_seconds: float = _CLEANUP_CONFIRMATION_POLL_SECONDS,
+) -> bool:
+    """Wait briefly for a started run's termination record or host restart.
+
+    Returns True only when the host proves the run ended (TERMINATED) or the
+    host restarted (REBOOTED). Returns False immediately if the host cannot be
+    reached or answers unexpectedly, or once ``wait_seconds`` elapses without
+    proof (including SAME_BOOT, RECORD_ABSENT, or any other non-proof state).
+    """
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        data = _run_host_check_script(
+            host=host,
+            user=user,
+            port=port,
+            launch_record_path=launch_record_path,
+            script=_HOST_HOLD_CHECK_SCRIPT,
+            timeout=timeout,
+            process_transport=process_transport,
+            use_user_ssh_config=use_user_ssh_config,
+        )
+        if data is None or set(data) != {'ok', 'state'}:
+            return False
+        state = data.get('state')
+        if state in ('TERMINATED', 'REBOOTED'):
+            return True
+        if state != 'SAME_BOOT':
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(poll_seconds, remaining))
 
 
 def _attempt_cancel_claim(
@@ -1711,7 +1761,18 @@ def run_remote_developer(
                         # The host holds a launch decision, or its launch
                         # record could not be read: never proof of a non-launch.
                         call_launch_states.append(LAUNCH_STATE_UNCERTAIN)
-                    if claim_state == 'CANCELLED':
+                    confirmed_end = claim_state == 'CANCELLED' or (
+                        claim_state == 'LAUNCHED' and _wait_for_host_hold_clearance(
+                            host=entry['host'],
+                            user=entry['user'],
+                            port=effective_port,
+                            launch_record_path=launch_record_path,
+                            timeout=timeout,
+                            process_transport=process_transport,
+                            use_user_ssh_config=entry.get('ssh_config', False),
+                        )
+                    )
+                    if confirmed_end:
                         try:
                             _clear_host_hold(host_key, place)
                             cleanup_uncertain = False
