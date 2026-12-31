@@ -326,20 +326,37 @@ where it is found. When every check run was started by something other than a
   `unknown`, never passed.
 
 A check that is `failed`, `pending`, `missing` or `unknown` is not a passed
-required check, so the automatic merge is not allowed. After a failed check,
-fix the code and let GitHub run it again on the new head; while a check is
-still running, wait for it to finish and run the advance again; for a missing
-check, confirm the workflow actually runs on that head and that the configured
-`github_check` name, workflow path, runner and app id match it. For an unknown
-result caused by `GITHUB_RUN_BINDING_EVENT_NOT_PUSH` (`REQUIRED_CHECK_UNKNOWN`),
-two cases apply: if the workflow has no `push` trigger that covers the
-branches of Tasks, change the workflow trigger on the target branch to `push`
-(covering Task branches) and start a new Task from there, because the commit
-of the old Task still holds the old workflow file and no `push` run can come
-for it; if the workflow already has such a `push` trigger but its `push` run
-has not appeared at the head yet, wait for it and run
-`llmtool task advance <task-id>` again. For any other unknown result, check
-the AI account's `gh` sign-in and access to the repository, then try the
+required check, so the automatic merge is not allowed. When a required GitHub
+check has conclusion `failure` with a readable cause at the published commit of
+the pull request (`project_check_failure.py` `read_check_failure`), `llmtool
+task advance <task-id>` starts the Task's one automatic check repair
+(`REPAIR_PROJECT_CHECK` / `WAITING_REPAIR`; `task_advance.py`
+`_project_required_check_failed`, `review_repair.py` `repair_project_check`)
+and pushes the repaired commit to the same pull request after any declared
+local checks pass on it—unless the Task's one check repair is already used (for
+a local or GitHub check), the review repair is already used, a review of that
+commit is still running, or the Developer route is `company-gw`, `claude`
+without `CLI_REPORTED_SESSION_ID`, or an unknown route. If it stops with
+`REQUIRED_CHECK_FAILED`, read `message` first (see
+[Section 8 of the first Task guide](./a13-first-project-task.md#8-check-what-comes-next-with---plan-and-advance-step-by-step)
+and [Section 8 of the refusal guide](./a13-project-refusals.md#8-the-local-and-the-github-checks)).
+A check that timed out (`timed_out`) or whose failure has no readable cause
+(`PROJECT_CHECK_FAILURE_NO_CAUSE`, `PROJECT_CHECK_FAILURE_RUN_NOT_FINISHED`,
+`PROJECT_CHECK_FAILURE_JOBS_MISMATCH`, `PROJECT_CHECK_FAILURE_JOBS_UNREADABLE`,
+or `PROJECT_CHECK_FAILURE_INVALID`) starts no automatic repair: fix the code
+and publish a new head. While a check is still running (`pending`), wait for it
+to finish and run the advance again; for a `missing` or `cancelled` check
+(neither starts a repair), confirm the workflow actually runs on that head and
+that the configured `github_check` name, workflow path, runner and app id
+match it. For an unknown result caused by `GITHUB_RUN_BINDING_EVENT_NOT_PUSH`
+(`REQUIRED_CHECK_UNKNOWN`), two cases apply: if the workflow has no `push`
+trigger that covers the branches of Tasks, change the workflow trigger on the
+target branch to `push` (covering Task branches) and start a new Task from
+there, because the commit of the old Task still holds the old workflow file
+and no `push` run can come for it; if the workflow already has such a `push`
+trigger but its `push` run has not appeared at the head yet, wait for it and
+run `llmtool task advance <task-id>` again. For any other unknown result,
+check the AI account's `gh` sign-in and access to the repository, then try the
 advance again.
 
 ## When a check does not count: `check_causes`
