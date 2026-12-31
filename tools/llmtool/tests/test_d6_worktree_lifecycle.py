@@ -29,6 +29,12 @@ import worktree_env as worktreeenv  # noqa: E402
 REPO = Path(__file__).resolve().parents[3]
 TREEGUARD_SOURCE = Path(__file__).resolve().parents[2] / "treeguard"
 
+# d6_worktree_env starts exactly this program; a remote test host may lack it.
+needs_make = unittest.skipUnless(
+    os.path.isfile("/usr/bin/make"),
+    "no /usr/bin/make on this computer (real env-bootstrap); covered in CI",
+)
+
 
 def _actual_cache_fingerprint():
     return worktreeenv.fingerprint_id({
@@ -1540,6 +1546,7 @@ class D6WorktreeLifecycleTests(unittest.TestCase):
         self.assertEqual(json.loads(record_path.read_text()), expected)
         self.assertEqual(list(registry.glob(".atomic-record.json.*.tmp")), [])
 
+    @needs_make
     def test_treeguard_create_bootstraps_and_both_records_agree(self):
         # #3989: a real TreeGuard run creates the tree; ENV-2 then accepts the
         # marked record, and TreeGuard's own verify still agrees with the
@@ -1582,6 +1589,7 @@ class D6WorktreeLifecycleTests(unittest.TestCase):
         answer = json.loads(verified.stdout)
         self.assertEqual((answer["kind"], answer["code"]), ("ok", "VERIFIED"))
 
+    @needs_make
     def test_create_register_lock_and_real_bootstrap_happen_before_ready(self):
         output = io.StringIO()
         trusted_lifecycle = (self.source / "tools" / "llmtool" / "scripts" /
@@ -1732,6 +1740,7 @@ class D6WorktreeLifecycleTests(unittest.TestCase):
                 self.assertEqual(raised.exception.code, expected)
                 self.assertEqual(error_output.getvalue(), "")
 
+    @needs_make
     def test_integrator_approval_bootstraps_exact_helper_blob_from_shared_store(self):
         task_id = "d6-approved-source-test"
         trusted_lifecycle = (self.source / "tools" / "llmtool" / "scripts" /
@@ -1810,6 +1819,7 @@ class D6WorktreeLifecycleTests(unittest.TestCase):
                 lifecycle._bootstrap(root, task_id)
         self.assertEqual(raised.exception.code, "ENV_BOOTSTRAP_SOURCE_UNTRUSTED")
 
+    @needs_make
     def test_execute_approved_lifecycle_runs_exact_blob_and_rejects_task_path(self):
         task_id = "d6-approved-lifecycle-runner-test"
         trusted_lifecycle = (self.source / "tools" / "llmtool" / "scripts" /
