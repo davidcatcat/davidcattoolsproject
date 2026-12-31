@@ -6,7 +6,7 @@ once and uses that descriptor for both request and reply. It never follows
 a replacement or addresses a process.
 """
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 import fcntl
 from functools import wraps
@@ -46,33 +46,49 @@ class Run:
             self.path = _path(root, task_id, developer['assignment_id'])
 
     def poll(self):
-        if self.fd is not None and os.pread(self.fd, 1, 1) == b'S':
-            self.requested = True
+        with suppress(OSError):
+            if self.fd is not None and os.pread(self.fd, 1, 1) == b'S':
+                self.requested = True
         return self.requested
 
-    @contextmanager
-    def active(self, *, remote):
-        if self.path is None:
-            yield
-            return
+    def _publish(self, remote):
         fd, name = tempfile.mkstemp(dir=self.path.parent, prefix='.run-')
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            os.write(fd, b'R' if remote else b'L')
+            if os.write(fd, b'R' if remote else b'L') != 1:
+                return
             os.replace(name, self.path)
             self.fd = fd
-            try:
-                yield
-            finally:
-                self.path.unlink(missing_ok=True)
+        finally:
+            if self.fd is None:
+                with suppress(OSError):
+                    os.close(fd)
+                with suppress(OSError):
+                    Path(name).unlink(missing_ok=True)
+
+    def close(self):
+        if self.fd is not None:
+            fd, self.fd = self.fd, None
+            with suppress(OSError):
+                os.close(fd)
+
+    @contextmanager
+    def active(self, *, remote):
+        # Only channel I/O is optional. Never catch or retry the delegate.
+        if self.path is not None:
+            with suppress(OSError):
+                self._publish(remote)
+        try:
+            yield
+        finally:
+            if self.fd is not None:
+                with suppress(OSError):
+                    self.path.unlink(missing_ok=True)
                 # A stop racing the last frame still vetoes collection.
                 if remote:
                     self.poll()
-        finally:
-            Path(name).unlink(missing_ok=True)
-            if not self.requested:
-                self.fd = None
-                os.close(fd)
+                if not self.requested:
+                    self.close()
 
     def reply(self):
         if self.fd is not None:
@@ -93,8 +109,7 @@ def supervised(delegate):
             return delegate(*args, **kwargs)
         finally:
             _current.reset(previous)
-            if run.fd is not None:
-                os.close(run.fd)
+            run.close()
     return invoke
 
 
@@ -110,10 +125,14 @@ def local_call(call, *args, **kwargs):
         return call(*args, **kwargs)
 
 
-def unsupported_call(store, task_id, developer, call, *args, **kwargs):
+def unsupported_place(store, task_id, developer):
     run = Run()
     run.bind(store, task_id, developer)
-    with run.active(remote=False):
+    return run.active(remote=False)
+
+
+def unsupported_call(store, task_id, developer, call, *args, **kwargs):
+    with unsupported_place(store, task_id, developer):
         return call(*args, **kwargs)
 
 

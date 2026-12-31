@@ -14071,18 +14071,18 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
         if command_decision is not None:
             route_kwargs['command_decision'] = command_decision
         try:
-            result = developer_run_stop.unsupported_call(
-                store, task['task_id'], developer, _run_local_developer_route, 'gw-agent', route, {
-                'root': registration.root, 'model': model, 'effort': effort,
-                'expected_branch': registration.branch, 'expected_head': snapshot.head,
-                'read_paths': read_paths, 'write_paths': write_paths, 'executable': sys.executable,
-                'prompt': prompt, 'task': task_input, 'timeout': timeout,
-                'state_dirs': (), **site.route_fields()},
-                prompt_limit=prompt_limit, diff_limit=diff_limit, config=config,
-                run_route=execute, gate=route_gate,
-                boundary=(for_platform(common_dir=registration.common_dir)
-                          if project_worktree else for_platform()),
-                **route_kwargs, on_launch=on_launch)
+            with developer_run_stop.unsupported_place(store, task['task_id'], developer):
+                result = _run_local_developer_route('gw-agent', route, {
+                    'root': registration.root, 'model': model, 'effort': effort,
+                    'expected_branch': registration.branch, 'expected_head': snapshot.head,
+                    'read_paths': read_paths, 'write_paths': write_paths, 'executable': sys.executable,
+                    'prompt': prompt, 'task': task_input, 'timeout': timeout,
+                    'state_dirs': (), **site.route_fields()},
+                    prompt_limit=prompt_limit, diff_limit=diff_limit, config=config,
+                    run_route=execute, gate=route_gate,
+                    boundary=(for_platform(common_dir=registration.common_dir)
+                              if project_worktree else for_platform()),
+                    **route_kwargs, on_launch=on_launch)
         except BaseException as exc:
             # #3963: an injected runner reports no child; the refusal's own
             # process facts then show that the program ran.

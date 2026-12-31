@@ -58,6 +58,46 @@ class ChannelTests(unittest.TestCase):
         result = json.loads(out.getvalue())
         return result['codes'][0] if status else result['code']
 
+    def test_missing_store_directory_runs_once_without_a_channel(self):
+        self.store.root = self.root / 'missing'
+        call = mock.Mock()
+        result = stop.unsupported_call(self.store, 'one', self.dev, call)
+        self.assertIs(result, call.return_value)
+        call.assert_called_once_with()
+        self.assertEqual(self.command(), stop.NO_RUN)
+        self.assertFalse(self.store.root.exists())
+
+    def test_failed_publication_releases_file_before_run(self):
+        create = tempfile.mkstemp
+        for module, operation in ((stop.fcntl, 'flock'), (os, 'write'), (os, 'replace')):
+            with self.subTest(operation=operation):
+                opened = []
+
+                def capture(**kwargs):
+                    fd, name = create(**kwargs)
+                    opened.append(fd)
+                    return fd, name
+
+                with mock.patch.object(tempfile, 'mkstemp', capture), \
+                        mock.patch.object(module, operation, side_effect=OSError()), \
+                        self.run.active(remote=True):
+                    self.assertIsNone(self.run.fd)
+                    self.assertEqual(list(self.root.iterdir()), [])
+                    with self.assertRaises(OSError):
+                        os.fstat(opened[0])
+                    self.assertEqual(stop.request(self.store, 'one', OWNER), stop.NO_RUN)
+
+    def test_failed_removal_preserves_run_error_and_releases_lock(self):
+        self.dev['provider_profile'] = 'gw-agent'
+        for error in (OSError(), KeyboardInterrupt()):
+            with self.subTest(error=type(error)), self.assertRaises(type(error)) as caught:
+                with mock.patch.object(Path, 'unlink', side_effect=OSError()), \
+                        stop.unsupported_place(self.store, 'one', self.dev):
+                    self.assertEqual(stop.request(self.store, 'one', OWNER), stop.UNSUPPORTED)
+                    raise error
+            self.assertIs(caught.exception, error)
+            self.assertEqual(self.command(), stop.NO_RUN)
+
     def test_refusals_write_nothing_and_stale_file_is_inactive(self):
         self.assertEqual(self.command(), stop.NO_RUN)
         with self.run.active(remote=False):
