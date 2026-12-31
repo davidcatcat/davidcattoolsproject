@@ -12,8 +12,8 @@ cross-check reads owner anchors through the reader.
 
 Today's hits sit on an exact, labelled allowlist. A new hit fails, and so does
 an allowlist entry that no longer matches any line. The list only shrinks,
-apart from the lines of ``npm/package.json`` that are the public name of the
-product.
+apart from llmtool's public name and repository in ``npm/package.json``
+and the public release URL of the API Agent Gateway used by llmtool.
 """
 
 import hashlib
@@ -75,6 +75,10 @@ ALLOWLIST = {
     # The public name and the public repository of the product.
     (_PACKAGE_JSON, '"name": "@davidcatcat/llmtool",'): RETAIN_RELEASE_REFS,
     (_PACKAGE_JSON, '"url": "git+https://github.com/davidcatcat/llmtool.git"'):
+        RETAIN_RELEASE_REFS,
+    # The gateway publisher hosts the release wheel for all llmtool users.
+    ('tools/llmtool/llmtool/developer_routes/gw_agent.py',
+     "f'https://github.com/davidcatcat/api-agent-gateway/releases/download/v{GATEWAY_VERSION}/'"):
         RETAIN_RELEASE_REFS,
 }
 

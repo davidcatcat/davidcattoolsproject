@@ -85,8 +85,7 @@ class GatewayStaleDelegateTests(unittest.TestCase):
     def _assert_refusal(self, configured, expected):
         self.harness.gateway_root = configured
         runner = Mock(side_effect=AssertionError('gateway run'))
-        with patch.object(gw_agent.github_identity, 'owner_login', return_value='davidcatcat'), \
-                self.assertRaises(LLMToolError) as raised:
+        with self.assertRaises(LLMToolError) as raised:
             self.harness._delegate('stale-gateway.md', route_runner=runner)
         message, command = str(raised.exception).split('\n')
         self.assertTrue(message.startswith('DEVELOPER_GW_AGENT_GATEWAY_STALE: '), message)
@@ -106,13 +105,18 @@ class GatewayStaleDelegateTests(unittest.TestCase):
         self.assertEqual(task['state'], 'PM_RESPONDED')
         self.assertIsNone(task.get('developer'))
 
-    def test_first_install_expands_tilde(self):
-        self._assert_refusal('~/install', self.harness.base / 'install')
+    def test_first_install_expands_tilde_without_owner(self):
+        with patch.object(gw_agent.github_identity, 'owner_login',
+                          side_effect=gw_agent.github_identity.GitHubIdentityError()) as lookup:
+            self._assert_refusal('~/install', self.harness.base / 'install')
+        lookup.assert_not_called()
 
-    def test_replacing_old_install_preserves_spaces(self):
+    def test_replacing_old_install_preserves_spaces_with_other_owner(self):
         install = self.harness.base / 'gateway install'
         _copy_source(install / PKG)
-        self._assert_refusal(install, install)
+        with patch.object(gw_agent.github_identity, 'owner_login', return_value='other-owner') as lookup:
+            self._assert_refusal(install, install)
+        lookup.assert_not_called()
 
     def test_release_digest_is_accepted(self):
         with patch.object(gw_agent, '_gateway_tree_digest', return_value=(
