@@ -1433,8 +1433,13 @@ def _shorter_job_logs(text, chars):
     """``text`` of project_check_failure in at most ``chars`` characters.
 
     The longest log loses its start first: a job keeps its name, and the end of
-    its log, where the error stands.
+    its log, where the error stands. A list of failing tests is shortened only
+    when no end of a log is left, and its error lines go before its names.
     """
+    from . import project_check_failure
+    shorter = project_check_failure.shorter_text(text, chars)
+    if shorter is not None:
+        return shorter
     parts = re.split(r'(?m)^(?=failed_job=)', text)
     while (over := sum(map(len, parts)) - chars) > 0:
         index = max(range(len(parts)), key=lambda item: len(parts[item]))
