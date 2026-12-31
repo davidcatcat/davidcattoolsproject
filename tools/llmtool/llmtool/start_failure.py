@@ -1459,10 +1459,16 @@ def repair_packet_matches(packet, claim, root, store=None, profile=_PROFILE_UNSE
 def check_repair_packet_matches(packet, entry, root, store=None):
     """True only when packet P is bound to the check repair entry of root R (#5112).
 
-    The entry has no pull request, review version or verdict comment, so the packet
-    must name none; the rules are those of a test-failure claim.
+    The entry has no review version or verdict comment, so the packet must name
+    none; the rules are those of a test-failure claim. It has no pull request
+    either: the packet names 0 for a failed local check, or the pull request of R
+    for a failed GitHub check (#5187), and the digest of the entry binds which.
     """
+    published = root.get('published_pr') if type(root) is dict else None
+    number = packet.get('pr') if type(packet) is dict else None
+    if number != 0 and (type(published) is not dict or number != published.get('pr')):
+        return False
     return type(entry) is dict and repair_packet_matches(
-        packet, {'pr': 0, 'executor_task': entry.get('executor_task'),
+        packet, {'pr': number, 'executor_task': entry.get('executor_task'),
                  'head_sha': entry.get('head_sha'), 'comment_id': None,
                  'packet_sha256': entry.get('packet_sha256')}, root, store)

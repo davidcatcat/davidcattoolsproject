@@ -197,8 +197,8 @@ class _Index:
                 if (type(claim) is dict and type(claim.get('repair_task_id')) is str and
                         _valid_number(claim.get('pr'))):
                     self.claims.setdefault(claim['repair_task_id'], set()).add(claim['pr'])
-            # #5112: a project's check repair names no PR; its work is in the one the
-            # repaired Task published afterwards.
+            # #5112, #5187: the entry of a project's check repair names no PR; its work
+            # is in the one the repaired Task published, before or after the repair.
             entry, published = record.get('project_check_repair'), record.get('published_pr')
             if (type(entry) is dict and type(entry.get('repair_task_id')) is str and
                     type(published) is dict and _valid_number(published.get('pr'))):

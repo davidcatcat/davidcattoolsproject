@@ -219,6 +219,27 @@ def _judge_with_github(*, repository, head, checks_result, ci_trust,
         causes=tuple(causes))
 
 
+def read_failed_github_check(*, repository, head, checks_result, ci_trust):
+    """(declared name, untrusted text) of the first required GitHub check that really
+    failed at ``head``, or None (#5187).
+
+    Only the answer PROJECT_CHECK_FAILURE_FOUND of ``project_check_failure`` counts.
+    A check that passed, is running, was stopped or could not be read gives nothing.
+    The checks, their app and workflows are those of the user's trust file.
+    """
+    from . import github_check_flow, project_check_failure
+    planned = github_check_flow.plan_github_checks(checks_result, ci_trust)
+    if not planned.items:
+        return None
+    read = _github_read()
+    for item in planned.items:
+        failure = project_check_failure.read_check_failure(
+            read, repository, head, item.github_check, item.app_id, item.workflow_path)
+        if failure.found:
+            return item.configured_check.name, failure.text
+    return None
+
+
 def decide_project_github_only_checks(*, project, task, head, trust_digest,
                                       repository, checks_result, ci_trust,
                                       formal_pass=None,

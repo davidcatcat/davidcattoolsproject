@@ -6049,8 +6049,11 @@ PROJECT_DECLARED_CHECKS_REFUSED = 'PROJECT_DECLARED_CHECKS_REFUSED'
 PROJECT_STEP_UNSUPPORTED = 'PROJECT_STEP_UNSUPPORTED'
 PROJECT_REPAIR_CHAIN_UNSUPPORTED = 'PROJECT_REPAIR_CHAIN_UNSUPPORTED'
 PROJECT_CHECK_FAILED = 'PROJECT_CHECK_FAILED'
-# The step that hands the first failed declared local check of a project's Task
-# back to its Developer once, before anything is pushed (#5112).
+# The merge gate's code for a required GitHub check that failed at the head.
+REQUIRED_CHECK_FAILED = 'REQUIRED_CHECK_FAILED'
+# The step that hands a failed check of a project's Task back to its Developer
+# once: a declared local check before anything is pushed (#5112), or a required
+# GitHub check of its pull request (#5187).
 REPAIR_PROJECT_CHECK = 'REPAIR_PROJECT_CHECK'
 PROJECT_GUIDANCE_UNSUPPORTED = 'PROJECT_GUIDANCE_UNSUPPORTED'
 PROJECT_GITHUB_CLI_UNSUPPORTED = 'PROJECT_GITHUB_CLI_UNSUPPORTED'
@@ -6673,9 +6676,44 @@ def _check_repair_refusal(record, message):
                 message=message)
 
 
+def _check_repair_words(record):
+    """(what failed, what is true of the push), before and after there is a pull request."""
+    published = record.get('published_pr')
+    if published is None:
+        return 'A declared check of the project failed', 'Nothing was pushed.'
+    number = published['pr']
+    return (f'A required GitHub check of pull request #{number} failed',
+            f'Pull request #{number} is open and unchanged.')
+
+
+def _check_repair_used(record, failed=None):
+    """The stop at a failed check when the one check repair of the Task is used."""
+    named, kept = _check_repair_words(record)
+    return f'{failed or named}. The one automatic repair of this Task is used. {kept}'
+
+
+def _repaired_check_failed(record):
+    """What a failed declared check on the repaired commit is called."""
+    return ('A declared check of the project failed again' if record.get('published_pr') is None
+            else 'A declared check of the project failed on the repaired commit')
+
+
+def _check_repair_ended(record):
+    """The stop at the same failed check after a check repair that changed nothing."""
+    failed, kept = _check_repair_words(record)
+    kept = ('Nothing was pushed, and the first commit is as it was.'
+            if record.get('published_pr') is None else kept)
+    return (f'{failed}, and the one automatic repair of this Task ended without a usable '
+            f'change. That repair is used. {kept}')
+
+
 def _check_repair_waiting(record, repair_task_id):
-    message = ('A declared check of the project failed. Its one automatic repair is running, '
-               'and this Task waits for it. Nothing is pushed until the checks pass.')
+    failed, kept = _check_repair_words(record)
+    kept = ('Nothing is pushed until the checks pass.' if record.get('published_pr') is None
+            else 'The pull request stays as it is until the declared checks pass on the '
+                 'repaired commit.')
+    message = (f'{failed}. Its one automatic repair is running, '
+               f'and this Task waits for it. {kept}')
     return dict(task_id=record['task_id'], step='WAITING_REPAIR', next='ADVANCE', codes=[],
                 acked=[], message=message,
                 result={'repair_task_id': repair_task_id, 'message': message})
@@ -6691,31 +6729,36 @@ def _check_repair_stopped(record, entry, member, executor):
             start_failure.QUOTA_STOP_CODES.get(developer.get('provider_profile'), '')):
         first = 'The quota of its AI program is used up, so wait for the quota first. '
     command = (f'llmtool task retry-start {member["task_id"]} --executor-task {executor}')
+    failed, kept = _check_repair_words(record)
+    code = PROJECT_CHECK_FAILED if record.get('published_pr') is None else REQUIRED_CHECK_FAILED
     return dict(
-        _advance_refused(record['task_id'], PROJECT_CHECK_FAILED),
-        codes=[PROJECT_CHECK_FAILED, 'DEVELOPER_START_FAILED'], next=command,
+        _advance_refused(record['task_id'], code),
+        codes=[code, 'DEVELOPER_START_FAILED'], next=command,
         result={'repair_task_id': member['task_id'], 'next_command': command},
         check=entry['check'], head=entry['head_sha'],
-        message=('A declared check of the project failed, and its one automatic repair was '
-                 f'stopped before it did any work. Nothing was pushed. {first}Start the same '
+        message=(f'{failed}, and its one automatic repair was '
+                 f'stopped before it did any work. {kept} {first}Start the same '
                  f'repair again with: {command}. After that llmtool task advance goes on.'))
 
 
 def _project_check_repair_step(project, record, store, guard, plan, d6, executor,
                                git_runner, record_result_call):
-    """What the recorded check repair (#5112) of a Task without a pull request asks for.
+    """What the recorded check repair (#5112, #5187) of the failed head asks for.
 
-    None lets the ordinary publish go on at the first result: the repair was never
+    None lets the ordinary step go on at the failed head: the repair was never
     started, or it ended without a usable change and left the worktree clean.
-    A usable result is committed over the failed head and published from here.
+    A usable result is committed over the failed head and published from here; a
+    Task that has a pull request already gets it on that same pull request.
     """
+    published = record.get('published_pr')
+    kept = _check_repair_words(record)[1]
     try:
         entry, member = task_submission_cli._project_check_repair_member(
             record, store, executor)
     except Exception:
         return _check_repair_refusal(record, (
             'The record of the automatic repair of this Task, or its repair Task, cannot be '
-            'read or does not belong to this worktree. Nothing was pushed.'))
+            f'read or does not belong to this worktree. {kept}'))
     failed, developer = entry['head_sha'], member.get('developer')
     clean = (not d6['dirty'] and d6['result_head'] == failed and
              d6['recorded_result_head'] == failed)
@@ -6731,7 +6774,7 @@ def _project_check_repair_step(project, record, store, guard, plan, d6, executor
         if not clean:
             return _check_repair_refusal(record, (
                 'The automatic repair of the failed check gave no result, but the worktree is '
-                'not as the first result left it. Nothing was committed or pushed. Look at '
+                'not as the failed commit left it. Nothing was committed or pushed. Look at '
                 f'the worktree of this Task and at: llmtool task brief {member["task_id"]}'))
         if reading == 'START_FAILED':
             return _check_repair_stopped(record, entry, member, executor)
@@ -6749,16 +6792,26 @@ def _project_check_repair_step(project, record, store, guard, plan, d6, executor
     if plan:
         return (_planned_project_check(project, record, store, d6, executor) or
                 _plan_action(record, 'PUBLISH', []))
+    # On a pull request the same rules hold as for its review repair: one commit over
+    # the failed head, pushed only while the pull request stands at one of the two.
+    repaired = (dict(check_repair=(failed, developer)) if published is None else
+                dict(repair_developer=developer))
     try:
         result = _publish_task(
-            record, d6, executor, project=project, check_repair=(failed, developer),
+            record, d6, executor, project=project, **repaired,
             git_runner=git_runner,
             gh_runner=_guarded_runner(guard, _project_publish_gh, gh=True),
             record_result_call=record_result_call)
     except _PublishRefusal as exc:
         refused = _publish_refusal_result(store, record['task_id'], exc)
         if exc.code == PROJECT_CHECK_FAILED:
-            refused['message'] = _CHECK_REPAIR_USED
+            refused['message'] = _check_repair_used(record, _repaired_check_failed(record))
+        elif published is not None and exc.code in (
+                PROJECT_REPAIR_CHAIN_UNSUPPORTED, 'PUBLISH_NON_FAST_FORWARD'):
+            refused['message'] = (
+                'Nothing was pushed. The repair is pushed only as one commit over the failed '
+                f'commit, and only while the branch of pull request #{published["pr"]} stands '
+                'at the failed commit or at the repair commit.')
         elif exc.code == PROJECT_REPAIR_CHAIN_UNSUPPORTED:
             refused['message'] = (
                 'The worktree does not hold the first result plus exactly the one recorded '
@@ -6776,13 +6829,6 @@ def _project_check_repair_step(project, record, store, guard, plan, d6, executor
                 acked=[])
 
 
-_CHECK_REPAIR_USED = (
-    'A declared check of the project failed again. The one automatic repair of this Task is '
-    'used. Nothing was pushed.')
-_CHECK_REPAIR_ENDED = (
-    'A declared check of the project failed, and the one automatic repair of this Task ended '
-    'without a usable change. That repair is used. Nothing was pushed, and the first commit '
-    'is as it was.')
 _CHECK_REPAIR_STARTED = (
     'A declared check of the project failed. Its result went back once to the same Developer '
     'for an automatic repair. The checks run again on the repaired commit before anything is '
@@ -6807,9 +6853,9 @@ def _project_check_failed(project, store, guard, task_id, executor, refusal):
                              'so no repair was started. Nothing was pushed.'))
     if entry is not None:
         if entry['head_sha'] != head:
-            return dict(refused, message=_CHECK_REPAIR_USED)
+            return dict(refused, message=_check_repair_used(record, _repaired_check_failed(record)))
         if member.get('developer') is not None or member.get('abandonment') is not None:
-            return dict(refused, message=_CHECK_REPAIR_ENDED)
+            return dict(refused, message=_check_repair_ended(record))
     guard()
     try:
         with contextlib.redirect_stdout(io.StringIO()):
@@ -6856,16 +6902,165 @@ def _planned_project_check(project, record, store, d6, executor):
     except Exception:
         return dict(stop, codes=[PROJECT_CHECK_FAILED, PROJECT_REPAIR_CHAIN_UNSUPPORTED])
     if entry is not None and entry['head_sha'] != head:
-        return dict(stop, message=_CHECK_REPAIR_USED)
+        return dict(stop, message=_check_repair_used(record, _repaired_check_failed(record)))
     if entry is not None and (member.get('developer') is not None or
                               member.get('abandonment') is not None):
-        return dict(stop, message=_CHECK_REPAIR_ENDED)
+        return dict(stop, message=_check_repair_ended(record))
     refusal = external_action_refusal(record)
     if refusal is not None:
         return {'step': 'REFUSED', 'codes': [refusal]}
     return {'step': REPAIR_PROJECT_CHECK, 'codes': [], 'check': name, 'head': head, 'message': (
         'A declared check of the project failed. The next advance gives it back once to the '
         'same Developer for an automatic repair.')}
+
+
+def _published_check_repair_step(project, record, store, guard, plan, record_result_call):
+    """What a check repair of the published head (#5187) asks for, or None to go on.
+
+    None also when the entry belongs to an earlier head, or when the review
+    repair of the pull request, which starts only after a check repair ended,
+    works on this head. A damaged entry is refused.
+    """
+    from .task_store import project_check_repair
+    if 'project_check_repair' not in record:
+        return None
+    try:
+        entry = project_check_repair(record)
+    except Exception:
+        return _check_repair_refusal(record, (
+            'The record of the automatic repair of this Task cannot be read. '
+            f'{_check_repair_words(record)[1]}'))
+    if (entry['head_sha'] != record['published_pr']['head_sha'] or
+            record.get('review_repair_claims')):
+        return None
+    executor = (record.get('completion') or {}).get('executor_task_id')
+    if type(executor) is not str:
+        return _advance_refused(record['task_id'], 'D6_BINDING_UNAVAILABLE')
+    d6 = _d6_snapshot(record, executor, project=project)
+    if d6.get('state') == 'D6_BINDING_UNAVAILABLE':
+        return _advance_refused(record['task_id'], d6['code'])
+    return _project_check_repair_step(
+        project, record, store, guard, plan, d6, executor,
+        _guarded_runner(guard, _project_git_runner(project, d6), gh=False),
+        record_result_call)
+
+
+def _review_running_at(record, head):
+    """True when a review of ``head`` may still be running; doubt counts as running.
+
+    The newest formal and the newest security review decide: a later version is
+    the documented way on after a review whose program is gone. Any other claim
+    at this head counts for itself.
+    """
+    newest = {}
+    for claim in _claims(record):
+        if type(claim) is not dict:
+            return True
+        if claim.get('head_sha') != head:
+            continue
+        kind = review_classify.classify_item_kind(claim)
+        version = review_classify.classify_item_version(claim)
+        if (kind not in (review_classify.KIND_FORMAL, review_classify.KIND_SECURITY) or
+                version == review_classify.UNKNOWN):
+            if _reviewer_process_live(claim):
+                return True
+        elif kind not in newest or version > newest[kind][0]:
+            newest[kind] = version, claim
+    return any(_reviewer_process_live(claim) for _version, claim in newest.values())
+
+
+def _project_required_check_failed(project, record, store, guard, plan, refused):
+    """Answer REQUIRED_CHECK_FAILED at the published head (#5187).
+
+    ``refused`` is the answer without a repair. The first GitHub check that
+    really failed starts the one check repair of the Task. Everything else gives
+    ``refused`` back: a used repair, a used review repair and a refusal before
+    the start with plain words, a failure without a cause unchanged.
+    """
+    from . import project_merge_decision, project_publish
+    task_id, published = record['task_id'], record['published_pr']
+    number, head = published['pr'], published['head_sha']
+    failed, kept = _check_repair_words(record)
+    if record.get('review_repair_claims'):
+        return dict(refused, message=(
+            f'{failed}. The one repair of this pull request after a review is used, so no '
+            f'automatic repair of the check starts. {kept}'))
+    if record.get('merge_attempt'):
+        return refused
+    executor = (record.get('completion') or {}).get('executor_task_id')
+    try:
+        entry, member = task_submission_cli._project_check_repair_member(
+            record, store, executor)
+    except Exception:
+        return dict(refused, codes=[*refused['codes'], PROJECT_REPAIR_CHAIN_UNSUPPORTED],
+                    message=('The record of the automatic repair of this Task cannot be read, '
+                             f'so no repair was started. {kept}'))
+    if entry is not None:
+        if entry['head_sha'] != head:
+            return dict(refused, message=_check_repair_used(record))
+        if member.get('developer') is not None or member.get('abandonment') is not None:
+            return dict(refused, message=_check_repair_ended(record))
+    if _review_running_at(record, head):
+        return dict(refused, message=(
+            f'{failed}. A review of this commit is not finished, so no automatic repair '
+            f'starts. {kept}'))
+    found = project_merge_decision.read_failed_github_check(
+        repository=project.slug, head=head, checks_result=project.declared_checks,
+        ci_trust=project.ci_trust)
+    if found is None:
+        return refused
+
+    def not_started(code, resume=None):
+        return dict(refused, codes=[*refused['codes'], code], message=(
+            f'{failed}. Its automatic repair did not start ({code}), so it is not used. {kept} '
+            + (f'{resume} ' if type(resume) is str and resume else '') +
+            f'Run llmtool task advance {task_id} again when it can start.'))
+
+    d6 = _d6_snapshot(record, executor, project=project)
+    if d6.get('state') == 'D6_BINDING_UNAVAILABLE':
+        return not_started(d6['code'])
+    if d6['dirty'] or d6['result_head'] != head or d6['recorded_result_head'] != head:
+        return not_started('REPAIR_HEAD_MOVED')
+    try:
+        # A repair of a pull request that has moved on could never be pushed.
+        project_publish.require_open_pull_request(
+            _project_target(project, d6['root'], d6['common_dir'], d6['branch']),
+            number=number, repository=project.slug, target_branch=project.target_branch,
+            head=head)
+    except project_publish.ProjectGitError as exc:
+        return dict(refused, codes=[*refused['codes'], exc.code], message=(
+            f'{failed}. Its automatic repair did not start ({exc.code}), so it is not used. '
+            f'Pull request #{number} could not be read as open at the failed commit.'))
+    if plan:
+        refusal = external_action_refusal(record)
+        if refusal is not None:
+            return {'step': 'REFUSED', 'codes': [refusal]}
+        return {'step': REPAIR_PROJECT_CHECK, 'codes': [], 'check': found[0], 'head': head,
+                'message': (f'{failed}. The next advance gives it back once to the same '
+                            f'Developer for an automatic repair. {kept}')}
+    guard()
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            started = review_repair.repair_project_check(
+                store=store, project=project, task_id=task_id, executor_task=executor,
+                head=head, github_failure=found)
+    except Exception as exc:
+        code = _refusal(exc, 'review_repair_code')
+        if code == review_repair.PROJECT_CHECK_REPAIR_NOT_DUE:
+            return refused
+        if code == review_repair.PROJECT_CHECK_REPAIR_BUSY:
+            # Another call holds or has just made the start.
+            try:
+                repair_id = task_submission_cli._project_check_repair_id(store.get(task_id))
+            except Exception:
+                repair_id = None
+            return _check_repair_waiting(record, repair_id)
+        return not_started(code, getattr(exc, 'route_pause_resume_step', None))
+    message = (f'{failed}. Its result went back once to the same Developer for an automatic '
+               f'repair. {kept} The repaired commit goes to the same pull request after the '
+               'declared checks passed on it.')
+    return dict(task_id=task_id, step=REPAIR_PROJECT_CHECK, next='ADVANCE', codes=[], acked=[],
+                message=message, result=dict(started, message=message))
 
 
 def _project_check_repair_refusal(project, record, store):
@@ -7020,7 +7215,9 @@ def _advance_project_merge(project, record, store, guard, plan, dispatch, repair
     is recorded. With the formal review off, the security gate is
     asked first; with it on, the start of that review asks the same gate. With
     both, a security FAIL at the published head starts the one repair of the
-    pull request, whatever its checks on GitHub say.
+    pull request, whatever its checks on GitHub say. A required GitHub check
+    that failed there starts the one check repair of the Task (#5187), with
+    either setting and only when no review of that head failed or is running.
     """
     from . import project_merge_decision, project_publish
     from .task_store import MAX_PUBLISH_OPERATIONS
@@ -7035,6 +7232,12 @@ def _advance_project_merge(project, record, store, guard, plan, dispatch, repair
         pull = project_publish.read_merged_pull_request(project.slug, number, head=head)
     except project_publish.ProjectGitError as exc:
         refused = _advance_refused(task_id, exc.code)
+        if exc.code != project_publish.PULL_REQUEST_CLOSED:
+            # A plan of the step only reads: it says whether a repair is running.
+            step = _published_check_repair_step(
+                project, record, store, guard, True, record_result_call)
+            if step is not None and step.get('step') == 'WAITING_REPAIR':
+                return step
         if exc.code == project_publish.PULL_REQUEST_CONFLICT:
             refused['message'] = (
                 f"Pull request #{number} conflicts with the project's target branch "
@@ -7046,6 +7249,10 @@ def _advance_project_merge(project, record, store, guard, plan, dispatch, repair
         return _record_found_project_merge(project, record, store, guard, plan, pull)
     if prior is not None and prior['state'] != 'UNKNOWN':
         return _advance_refused(task_id, 'MERGE_ALREADY_CLAIMED')
+    step = _published_check_repair_step(
+        project, record, store, guard, plan, record_result_call)
+    if step is not None:
+        return step
     code = _project_check_repair_refusal(project, record, store)
     if code is not None:
         return _advance_refused(task_id, code)
@@ -7113,6 +7320,9 @@ def _advance_project_merge(project, record, store, guard, plan, dispatch, repair
             return step
         step, passed = _advance_project_review(project, record, store, plan, dispatch, repair)
         if step is not None:
+            if step.get('codes') == [REQUIRED_CHECK_FAILED]:
+                return _project_required_check_failed(
+                    project, record, store, guard, plan, step)
             return step
         decision = project_merge_decision.decide_project_task_merge(**inputs, formal_pass=passed)
     elif (decision.allowed or decision.code == NOT_TESTED_AUTO_MERGE_FORBIDDEN or
@@ -7128,6 +7338,9 @@ def _advance_project_merge(project, record, store, guard, plan, dispatch, repair
             return _advance_project_repair(project, record, store, plan, failed, repair)
     if not decision.allowed:
         refused = _advance_refused(task_id, decision.code)
+        if decision.code == REQUIRED_CHECK_FAILED:
+            return _project_required_check_failed(
+                project, record, store, guard, plan, refused)
         if decision.code == NOT_TESTED_AUTO_MERGE_FORBIDDEN:
             refused['message'] = (
                 f'This project has no checks, so llmtool does not merge pull request '
@@ -7600,7 +7813,9 @@ def _publish_task(record, d6, executor_task, *, git_runner=None,
     #5112: ``check_repair`` is the (failed head, repair Developer) of a project's
     check repair. HEAD must then be the failed head plus exactly that repair's
     captured change, committed here or by an interrupted earlier call; the
-    declared checks run on the new head and both commits are published.
+    declared checks run on the new head and both commits are published. With
+    ``repair_developer`` the repair, after a review or a failed GitHub check
+    (#5187), goes over the published head to the pull request that has it.
     """
     push_denial = None
     if project is not None:
@@ -13569,8 +13784,9 @@ def plan_advance(*, task_id, store=None, merge=False, owner_acceptance=None,
                 type(result.get('message')) is str):
             planned['message'] = result['message']
         if (PROJECT_CHECK_FAILED in planned['codes'] or
+                REQUIRED_CHECK_FAILED in planned['codes'] or
                 planned['step'] in (REPAIR_PROJECT_CHECK, 'WAITING_REPAIR')):
-            # #5112: the failed check and its repair, in the words of the real advance.
+            # #5112, #5187: the failed check and its repair, in the words of the real advance.
             planned.update({key: result[key] for key in ('check', 'head', 'message')
                             if type(result.get(key)) is str})
         if ('MERGE_PR_CONFLICT' in planned['codes'] and
