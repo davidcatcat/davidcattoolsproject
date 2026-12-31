@@ -7197,7 +7197,8 @@ def _project_security_refusal(project, record, number, head):
         refused['message'] = (
             f'Pull request #{number} needs a security review before the merge: a rule file '
             'is changed (AGENTS.md, CLAUDE.md or a file under .claude/skills/), or this '
-            'review was asked for earlier. Start the security review with a version from '
+            "review was asked for earlier, or a file that the project's settings name is "
+            'changed. Start the security review with a version from '
             f'{FORMAL_REVIEW_MAX_VERSION + 1} on: llmtool task review-dispatch {task_id} '
             f'--executor-task {executor} --pr {number} '
             f'--version {_security_dispatch_version(record)}. '

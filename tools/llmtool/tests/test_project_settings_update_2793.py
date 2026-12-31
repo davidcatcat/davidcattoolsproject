@@ -20,7 +20,8 @@ from test_trust import TrustFixture
 
 CHECKS = [{"name": "unit", "mode": "local", "command": ["make", "test"]}]
 CHANGES = {"checks": CHECKS, "data_class": "PUBLIC",
-           "allowed_providers": ["claude", "codex"]}
+           "allowed_providers": ["claude", "codex"],
+           "security_files": ["src/sign_in.py", ".github/workflows/"]}
 
 
 class Interrupted(BaseException):
@@ -135,11 +136,12 @@ class SettingsUpdateTests(TrustFixture, unittest.TestCase):
                 before = self.tree()
                 plan = self.plan({name: CHANGES[name]})
                 self.assertEqual(self.tree(), before)
-                for label, value in (("before", old[name]),
-                                     ("after", CHANGES[name])):
-                    self.assertIn("%s %s=%s" % (name, label, json.dumps(
-                        value, sort_keys=True, separators=(",", ":"))),
-                        plan.text.splitlines())
+                for label, fields in (("before", old), ("after", CHANGES)):
+                    shown = json.dumps(
+                        fields[name], sort_keys=True, separators=(",", ":")
+                    ) if name in fields else "(not set)"
+                    self.assertIn("%s %s=%s" % (name, label, shown),
+                                  plan.text.splitlines())
                 for other in set(update.UPDATE_FIELDS) - {name}:
                     self.assertNotIn(other + " before=", plan.text)
                 self.assertIn("consent for external writes", plan.text)
@@ -161,6 +163,8 @@ class SettingsUpdateTests(TrustFixture, unittest.TestCase):
         self.assertEqual(selected.checks[0]["command"], ("make", "test"))
         self.assertEqual(selected.data_class, "PUBLIC")
         self.assertEqual(selected.allowed_providers, ("claude", "codex"))
+        self.assertEqual(selected.security_files,
+                         ("src/sign_in.py", ".github/workflows/"))
         self.assertEqual(beta.read_bytes(), beta_raw)
         self.assertEqual(sorted(p.name for p in beta.parent.iterdir()),
                          ["trust.json"])
