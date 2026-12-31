@@ -394,11 +394,11 @@ entry. Codes in one row are handled the same way.
 
 ## What cannot be changed later with `project update`
 
-`llmtool project update` can change only `checks`, `data_class` and
-`allowed_providers` (`project_settings_update.UPDATE_FIELDS`). It cannot
+`llmtool project update` can change only `checks`, `data_class`,
+`allowed_providers` and `security_files` (`project_settings_update.py` `UPDATE_FIELDS`). It cannot
 change `ci_trust`: a config file that names `ci_trust` is refused with
 `PLAN_CONFIG_INVALID`. If you see that refusal, remove `ci_trust` from the
-update config and keep only `checks`, `data_class` or `allowed_providers`.
+update config and keep only `checks`, `data_class`, `allowed_providers` or `security_files`.
 Therefore `ci_trust` (the mode, app id, trusted workflow paths, workflow covers
 and runner settings) has to be right at registration; only the `checks` list
 can be changed later by an update. A project registered with a workflow entry
