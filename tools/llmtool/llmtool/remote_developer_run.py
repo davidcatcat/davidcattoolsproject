@@ -18,6 +18,7 @@ import time
 from typing import Any, Callable, Sequence
 
 from . import claude_run_commands
+from . import developer_run_stop
 from . import remote_run_dir
 from . import remote_run_process
 from . import remote_run_result
@@ -1448,6 +1449,7 @@ def run_remote_developer(
     remote_dir: str | None = None
     call_launch_states: list[str] = []
     stop_extra = {}
+    pm_run = developer_run_stop.current() if cli in ('claude', 'opencode') else None
     requests = remote_run_test_request.Requests(request_tests) if request_tests is not None else None
     launch_record_path: str | None = None
     removed_by_step = False
@@ -1525,7 +1527,10 @@ def run_remote_developer(
                 )
                 hold_persisted = True
                 transport_calls += 1
-                return base_process_transport(ssh_argv, script, call_timeout)
+                if pm_run is None:
+                    return base_process_transport(ssh_argv, script, call_timeout)
+                with pm_run.active(remote=True):
+                    return base_process_transport(ssh_argv, script, call_timeout)
 
             raw_runner = remote_run_process.build_remote_runner(
                 host=entry['host'],
@@ -1560,6 +1565,8 @@ def run_remote_developer(
             ) -> tuple[int, bytes, bytes]:
                 nonlocal cleanup_uncertain, last_runner_error_code
                 nonlocal last_log_bytes, last_log_relative, last_sandbox_evidence
+                if pm_run is not None and pm_run.requested:
+                    raise RouteError(developer_run_stop.REQUESTED)
                 if cleanup_uncertain:
                     runner.last_cleanup_status = 'UNKNOWN'
                     raise RouteError(REMOTE_PROCESS_CLEANUP_UNCONFIRMED, facts={'result_known': False})
@@ -1626,6 +1633,11 @@ def run_remote_developer(
                 failure_code = exc.code
             except Exception:
                 failure_code = REMOTE_CALLER_FAILED
+
+            if pm_run is not None and pm_run.requested:
+                # Even a caught transport error or a racing successful frame
+                # must not allow a collect, timeout snapshot or another call.
+                failure_code = developer_run_stop.REQUESTED
 
             # Only a host timeout frame proves a stop. A late normal exit can
             # also raise TimeoutError but has no stop report.
@@ -1822,6 +1834,11 @@ def run_remote_developer(
                 _release_host_lock(host_key, held_fd, place)
             _release_host_gate(host_key, lock_fds[0], shared=place is not None)
 
+    if pm_run is not None and pm_run.requested:
+        pm_run.process_ended = not cleanup_uncertain
+        pm_run.proven = pm_run.process_ended and removal_confirmed
+        if pm_run.proven:
+            failure_code = developer_run_stop.STOPPED
     launch_state = _combined_launch_state(call_launch_states)
     log_text = ''
     if cli == 'agy' and last_log_bytes is not None:

@@ -25,6 +25,7 @@ import time
 from . import authorization_workflow_grant
 from .errors import LLMToolError
 from . import developer_stderr
+from . import developer_run_stop
 from . import opencode_run_commands
 from . import worker_dispatch
 from .opencode_worker import _observe_exit_without_reap, _path
@@ -1563,6 +1564,9 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
                 required_points=points, record_decision=record_decision,
                 command_tool=command_tool, commands_code=commands_code)
         except DirectOpenCodeError as exc:
+            run_stop = developer_run_stop.current()
+            if run_stop is not None and run_stop.requested:
+                raise
             # #3987: only a connection failure or a timeout that proved nothing
             # started on the host is remade on the Mac, in this same call. The
             # remote attempt already authorized the Task once and started no
@@ -1620,7 +1624,7 @@ def run(*, root, read_paths, write_paths, prompt, prelaunch_validate,
                 else place_run.PLACE_RUN_EXECUTOR_FAILED)
 
     executor = place_run.DirectLocalExecutor(run_local, error_code=local_error_code)
-    record = place_run.run(place_run.RunRequest(
+    record = developer_run_stop.local_call(place_run.run, place_run.RunRequest(
         role='opencode-developer', route='opencode', d6_root=root,
         head_sha=head_sha, ref=ref, write_paths=write_paths, prompt=payload,
         bounds={

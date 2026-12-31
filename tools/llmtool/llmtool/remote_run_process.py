@@ -22,6 +22,7 @@ from . import (
     remote_sandbox_evidence,
 )
 from . import remote_run_test_request
+from . import developer_run_stop
 from .developer_routes.base import MAX_STDERR_BYTES, MAX_STDOUT_BYTES, RouteError
 
 # #4139: the command limits the host script and the receipt filter keep a
@@ -2504,6 +2505,21 @@ def _ssh_transport(argv: Sequence[str], script: str, timeout: int | float) -> su
     )
 
 
+def _owned_connection(argv, source, script, write_fd, deadline, state):
+    """Expose only this worker's SSH child to its supervising reader."""
+    with subprocess.Popen(argv, stdin=subprocess.PIPE if source is None else source,
+                          stdout=write_fd, stderr=subprocess.PIPE, shell=False) as child:
+        state['child'] = child
+        try:
+            _, stderr = child.communicate(
+                input=script if source is None else None,
+                timeout=max(deadline - time.monotonic(), 0.001))
+        except BaseException:
+            child.kill()
+            raise
+        return subprocess.CompletedProcess(argv, child.returncode, None, stderr)
+
+
 def _start_anchored_transport(
     argv: Sequence[str],
     script: str,
@@ -2511,7 +2527,7 @@ def _start_anchored_transport(
 ) -> subprocess.CompletedProcess[bytes]:
     """Run ``argv`` with ``script`` on stdin; follow the host's start report.
 
-    The command runs in a worker thread through ``subprocess.run`` bounded by
+    The command runs in a worker thread bounded by
     the call's fixed maximum (``wait.final_deadline``), with its stdout sent
     to a pipe that this thread reads as the host writes it. This thread waits
     for the host's start report (the STARTED header) until
@@ -2520,7 +2536,7 @@ def _start_anchored_transport(
     and never past ``wait.final_deadline``. When a deadline passes first, it
     raises ``subprocess.TimeoutExpired`` carrying the output received so far
     (the caller then treats the cleanup as unknown). The command itself is
-    then still ended by ``subprocess.run`` at the fixed maximum at the latest;
+    then still ended by the worker at the fixed maximum at the latest;
     the caller no longer waits for it.
     """
     argv_list = list(argv)
@@ -2529,12 +2545,18 @@ def _start_anchored_transport(
     read_fd, write_fd = os.pipe()
     state: dict[str, Any] = {}
     done = threading.Event()
+    run = developer_run_stop.current()
+    supervised = run is not None and run.fd is not None
 
     def _work() -> None:
         source = None
         try:
             if channel is not None:
                 source = channel.start(script_bytes)
+            if supervised:
+                state['result'] = _owned_connection(
+                    argv_list, source, script_bytes, write_fd, wait.final_deadline, state)
+                return
             state['result'] = subprocess.run(
                 argv_list,
                 **({'input': script_bytes} if source is None else {'stdin': source}),
@@ -2567,9 +2589,17 @@ def _start_anchored_transport(
     started = False
     deadline = min(wait.start_deadline, wait.final_deadline)
     eof = False
+    disconnected = False
     try:
         while True:
             finished = done.is_set()
+            if supervised and not disconnected and not finished and run.poll():
+                child = state.get('child')
+                if child is not None:
+                    # Popen checks whether its own child has already exited.
+                    # The worker still owns communicate/wait and reaping.
+                    child.kill()
+                    disconnected = True
             if finished:
                 poll = 0.0
             else:
