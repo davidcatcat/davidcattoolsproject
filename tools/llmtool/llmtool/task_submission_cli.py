@@ -44,6 +44,7 @@ from .task_store import (TaskStore, TaskStoreConflict, new_id, _json_bytes,
                          SANDBOX_EVIDENCE_FIELD, valid_gw_agent_commands,
                          RUN_COUNTS_FIELD, valid_run_counts)
 from . import active_pm_inbox
+from . import developer_run_stop
 from . import ci_profile
 from . import remote_test
 from . import review_classify
@@ -406,11 +407,13 @@ def _with_quota_observation(store, task_id, call):
                 pass
             elif counted:
                 count, record = store.developer_write(task_id)
-                if count != before and type(record) is dict:
+                if (count != before and type(record) is dict and
+                        not developer_run_stop.is_stop(record.get('developer'))):
                     worker_availability.observe(store, record)
             else:
                 record = store.get(task_id)
-                if type(record) is dict and record.get('developer') != before:
+                if (type(record) is dict and record.get('developer') != before and
+                        not developer_run_stop.is_stop(record.get('developer'))):
                     worker_availability.observe(store, record)
         except Exception:
             pass
@@ -1446,6 +1449,10 @@ def add_task_submission_parsers(actions):
     second_look.add_argument('--execute', action='store_true', default=False,
                              help=('remove what the cleanup would remove; without it '
                                    'nothing changes'))
+    stop = actions.add_parser('stop-run', help='Stop this Task’s live remote Claude or OpenCode run')
+    stop.add_argument('task_id')
+    stop.add_argument('--reason', required=True)
+    stop.add_argument('--pm-session')
     delegate = actions.add_parser('delegate', help='Dispatch an explicitly selected Developer for an existing task')
     delegate.add_argument('task_id', help='existing durable Task ID')
     delegate.add_argument('--provider', required=True,
@@ -1757,6 +1764,26 @@ def _command_store(store, task_id=None):
     if task_id is not None and hasattr(type(store), 'check_command_project'):
         store.check_command_project(task_id)
     return store
+
+
+def run_task_stop_run(args, *, store=None, stdout=None):
+    from . import pm_caller
+    store = _command_store(store, args.task_id)
+    try:
+        owner = pm_caller.check_caller(store, args.task_id, getattr(args, 'pm_session', None))
+        # The reason is operator input. Never copy it into a channel or output.
+        code = (developer_run_stop.request(store, args.task_id, owner)
+                if args.reason.strip() else 'STOP_RUN_REASON_REQUIRED')
+    except pm_caller.PMCallerRefused as exc:
+        code = exc.code
+    except (OSError, LLMToolError):
+        code = 'STOP_RUN_UNAVAILABLE'
+    if code not in (developer_run_stop.STOPPED, developer_run_stop.UNPROVEN,
+                    developer_run_stop.ENDING):
+        _print(pm_caller.refusal(args.task_id, code), stdout)
+        return 1
+    _print({'task_id': args.task_id, 'code': code}, stdout)
+    return 0
 
 
 def run_task_status(args, *, store=None, stdout=None):
@@ -9834,7 +9861,28 @@ class _OpenCodeRunPlace:
             return None
 
 
+def _record_pm_stop(store, task_id, developer, expected, place):
+    from . import remote_developer_run
+    run = developer_run_stop.current()
+    # There is no provider answer, even when the process end is proven.
+    execution = dict.fromkeys(_DIRECT_EXECUTION_FIELDS)
+    execution.update(status='FAILED' if run.proven else 'UNKNOWN', usage_source='UNKNOWN',
+                     cleanup_status='CONFIRMED' if run.process_ended else 'UNKNOWN')
+    code = developer_run_stop.STOPPED
+    if not run.proven:
+        code = (remote_developer_run.REMOTE_REMOVAL_UNCONFIRMED if run.process_ended
+                else remote_developer_run.REMOTE_PROCESS_CLEANUP_UNCONFIRMED)
+        developer['error_cause'] = developer_run_stop.REQUESTED
+    developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', execution=execution, error_code=code)
+    _record_run_place(developer, place)
+    saved = store.compare_and_update(task_id, expected={'developer': expected}, developer=developer)
+    run.reply()
+    _print(_task_view(saved))
+    return 1
+
+
 @_serialize_direct_dispatch
+@developer_run_stop.supervised
 def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_path=None,
                                remote_dir_transport=None, remote_process_transport=None):
     """Claim one PM-bound OpenCode run and capture its real scoped workspace diff.
@@ -10155,6 +10203,7 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
         # its host-bound D6 base commit, never from Developer or provider
         # output. ``issue`` is written only by the Task creation paths
         # (submit/record-pm); a Task without one leaves the W1 grant check closed.
+        developer_run_stop.current().bind(store, task['task_id'], developer)
         result = opencode_direct_developer.run(
             root=registration.root, read_paths=read_paths,
             write_paths=write_paths, prompt=prompt,
@@ -10179,6 +10228,9 @@ def run_task_opencode_delegate(args, *, store, d6_binding=None, route_setting_pa
         _record_skill_delivery(task, registration, snapshot, 'opencode', model,
                                card_prefix_sha256, result)
     except opencode_direct_developer.DirectOpenCodeError as exc:
+        if developer_run_stop.current().requested:
+            return _record_pm_stop(store, task['task_id'], developer, expected_developer,
+                                   run_place.place(exc))
         if exc.attempted and type(exc.native_session_id) is str and exc.native_session_id:
             # The provider ran and reported a session, so the cards were sent.
             _record_skill_delivery(
@@ -11021,7 +11073,8 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
         # #4478: a project run checks its worktree before and after the run.
         execute = _with_worktree_check(execute, task, registration, project_worktree)
         diff_limit = resolve_route_max_diff_bytes('agy', config=config)
-        result = _run_local_developer_route('agy', route, {
+        result = developer_run_stop.unsupported_call(
+            store, task['task_id'], developer, _run_local_developer_route, 'agy', route, {
             'root': registration.root, 'model': model, 'effort': effort,
             'expected_branch': registration.branch, 'expected_head': snapshot.head,
             'read_paths': read_paths, 'write_paths': write_paths, 'executable': executable,
@@ -12146,6 +12199,7 @@ def _claude_signin_failed():
         'give the same command again; steps: llmtool guide ai-program-sign-in', code)
 
 
+@developer_run_stop.supervised
 def run_task_claude_delegate(args, *, store, route_runner=None,
                              expected_failed_developer=None, d6_unchanged=None,
                              route_setting_path=None, remote_dir_transport=None,
@@ -12482,6 +12536,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
     # compare-and-set write of this run expects it, while every write stores
     # ``developer``, which never carries the child launch facts.
     expected_developer = copy.deepcopy(developer)
+    developer_run_stop.current().bind(store, task['task_id'], developer)
     spawn_refusal = None
 
     def authorize_claude_spawn():
@@ -12608,6 +12663,9 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                     selection=selection, position=position, **command_options)
                 if spawn_refusal is not None:
                     raise spawn_refusal
+                if developer_run_stop.current().requested:
+                    return _record_pm_stop(store, task['task_id'], developer,
+                                           expected_developer, place_record)
                 if remote_run.get('refused_before_host'):
                     place_record = None
                 if not remote_no_free_place(remote_run):
@@ -12696,7 +12754,7 @@ def run_task_claude_delegate(args, *, store, route_runner=None,
                 route=route, route_request=route_request, gate=route_gate,
                 boundary=GatedBoundary(), snapshot=capture_snapshot, run_route=execute,
                 delegate_checks_diff=True, on_launch=authorize_claude_spawn, **launch_kwargs)
-            record = place_run.run(place_run.RunRequest(
+            record = developer_run_stop.local_call(place_run.run, place_run.RunRequest(
                 role='claude-developer', route='claude', d6_root=registration.root,
                 head_sha=snapshot.head, ref=registration.branch, write_paths=write_paths,
                 prompt=prompt, bounds={
@@ -14013,7 +14071,8 @@ def run_task_gw_agent_delegate(args, *, store, route_runner=None,
         if command_decision is not None:
             route_kwargs['command_decision'] = command_decision
         try:
-            result = _run_local_developer_route('gw-agent', route, {
+            result = developer_run_stop.unsupported_call(
+                store, task['task_id'], developer, _run_local_developer_route, 'gw-agent', route, {
                 'root': registration.root, 'model': model, 'effort': effort,
                 'expected_branch': registration.branch, 'expected_head': snapshot.head,
                 'read_paths': read_paths, 'write_paths': write_paths, 'executable': sys.executable,
@@ -14935,7 +14994,8 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
                 return exc.direct_codex_code
             return codex_direct_developer.adapter_error_code(exc)
 
-        record = place_run.run(place_run.RunRequest(
+        record = developer_run_stop.unsupported_call(
+            store, task['task_id'], developer, place_run.run, place_run.RunRequest(
             role='codex-developer', route='codex', d6_root=registration.root,
             head_sha=snapshot.head, ref=registration.branch, write_paths=write_paths,
             prompt=prompt, bounds={
@@ -15951,6 +16011,8 @@ def _repair_run_stamp(task_id, developer, d6_unchanged):
     )
     if (known_prelaunch_refusal and known_empty and
             changed_files_empty and 'progress' not in developer):
+        return None
+    if developer_run_stop.is_stop(developer):
         return None
     if _launched_run_did_no_work(developer, d6_unchanged):
         return None

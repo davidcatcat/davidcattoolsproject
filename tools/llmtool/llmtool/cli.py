@@ -104,6 +104,7 @@ TASK_ACTIONS = {
     'show': ('run_task_show', False),
     'split': ('run_task_split', False),
     'status': ('run_task_status', False),
+    'stop-run': ('run_task_stop_run', False),
     'submit': ('run_task_submit', False),
     # #3364 B: a local TaskStore abandonment for Tasks of a PR closed without merge;
     # GitHub is only read. It never runs a Developer, so it needs no fresh source.
