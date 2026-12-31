@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import time
 
-from . import worker_dispatch
+from . import developer_run_stop, worker_dispatch
 from .config import CODEX_DIRECT_MAX_TIMEOUT_SECONDS, codex_direct_timeout
 from .errors import LLMToolError
 from .providers.cli_lifecycle import CLIHostTermination, CLIProcessLifecycle
@@ -475,12 +475,15 @@ def run(*, root, prompt, model, reasoning_effort, dispatch_store, dispatch_task_
     lifecycle = CLIProcessLifecycle('codex-direct-developer', deadline=deadline + 5)
     lifecycle.__enter__()
     lifecycle_closed = False
+    channel = developer_run_stop.local_channel()
 
     def close_lifecycle(kind=None, value=None, traceback=None):
         nonlocal lifecycle_closed
         if not lifecycle_closed:
             lifecycle_closed = True
             lifecycle.__exit__(kind, value, traceback)
+            if channel is not None and channel.requested:
+                channel.proven = lifecycle.cleanup_confirmed is True
 
     try:
         with tempfile.TemporaryDirectory(prefix='llmtool-codex-direct-') as tmpdir:
@@ -502,9 +505,11 @@ def run(*, root, prompt, model, reasoning_effort, dispatch_store, dispatch_task_
                 except worker_dispatch.WorkerDispatchDenied as exc:
                     raise DirectCodexError(exc.dispatch_code) from None
                 try:
+                    argv = _argv(executable, root, model, reasoning_effort,
+                                 pycache_prefix=tmpdir)
+                    developer_run_stop.check_local(channel)
                     process = subprocess.Popen(
-                        _argv(executable, root, model, reasoning_effort,
-                              pycache_prefix=tmpdir), cwd=str(root), env=env,
+                        argv, cwd=str(root), env=env,
                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                         bufsize=0, shell=False, close_fds=True, start_new_session=True)
                 except OSError:
@@ -530,6 +535,7 @@ def run(*, root, prompt, model, reasoning_effort, dispatch_store, dispatch_task_
                     offset = 0
                     while selector.get_map():
                         lifecycle.check()
+                        developer_run_stop.check_local(channel, process)
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             raise DirectCodexError('CODEX_TIMEOUT')
@@ -555,10 +561,7 @@ def run(*, root, prompt, model, reasoning_effort, dispatch_store, dispatch_task_
                                     if len(errors) + len(chunk) > MAX_STDERR_BYTES:
                                         _fail('CODEX_STDERR_TOO_LARGE')
                                     errors.extend(chunk)
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise DirectCodexError('CODEX_TIMEOUT')
-                    process.wait(timeout=remaining)
+                    developer_run_stop.wait_local(channel, process, deadline)
                 except subprocess.TimeoutExpired:
                     raise DirectCodexError('CODEX_TIMEOUT') from None
                 finally:
