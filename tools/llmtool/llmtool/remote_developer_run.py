@@ -830,13 +830,16 @@ def _wait_for_host_hold_clearance(
     """
     deadline = time.monotonic() + wait_seconds
     while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
         data = _run_host_check_script(
             host=host,
             user=user,
             port=port,
             launch_record_path=launch_record_path,
             script=_HOST_HOLD_CHECK_SCRIPT,
-            timeout=timeout,
+            timeout=min(timeout, remaining),
             process_transport=process_transport,
             use_user_ssh_config=use_user_ssh_config,
         )
@@ -844,7 +847,7 @@ def _wait_for_host_hold_clearance(
             return False
         state = data.get('state')
         if state in ('TERMINATED', 'REBOOTED'):
-            return True
+            return time.monotonic() <= deadline
         if state != 'SAME_BOOT':
             return False
         remaining = deadline - time.monotonic()

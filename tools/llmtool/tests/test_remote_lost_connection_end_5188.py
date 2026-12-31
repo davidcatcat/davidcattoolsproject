@@ -87,7 +87,7 @@ class LostConnectionEndTests(unittest.TestCase):
 
     def _run(self, *, host: str, process_transport, dir_transport=None,
              write_paths=('work.txt',), places: int | None = None,
-             run_fn=None):
+             ssh_config: bool | None = None, run_fn=None):
         with tempfile.TemporaryDirectory() as tmp:
             d6 = (Path(tmp).resolve()) / 'd6'
             d6.mkdir()
@@ -104,7 +104,12 @@ class LostConnectionEndTests(unittest.TestCase):
             if run_fn is None:
                 def run_fn(runner, _mapper):
                     return runner([EXECUTABLE, '-p', 'hi'], str(d6), {}, 30)
-            entry = _host_entry(host, **({'places': places} if places is not None else {}))
+            entry_overrides: dict = {}
+            if places is not None:
+                entry_overrides['places'] = places
+            if ssh_config is not None:
+                entry_overrides['ssh_config'] = ssh_config
+            entry = _host_entry(host, **entry_overrides)
             res = rdr.run_remote_developer(
                 host_entry=entry,
                 d6_root=d6,
@@ -303,6 +308,50 @@ class LostConnectionEndTests(unittest.TestCase):
                 self.assertTrue(rdr._host_hold_path(host.casefold()).exists())
                 self.assertEqual(clock.sleeps, [])
                 self.assertEqual(work_bytes, b'original\n')
+
+    def test_ssh_config_hold_checks_are_bounded_by_remaining_wait(self):
+        host = self._fresh_host('lost-ssh-config-bounded-wait.example')
+        clock = _FakeClock()
+        wait_start: float | None = None
+        recorded_calls: list[tuple[float, float]] = []
+
+        def proc_t(argv, script, call_timeout):
+            nonlocal wait_start
+            if script == rdr._HOST_CANCEL_CLAIM_SCRIPT:
+                return _json_process(argv, {'ok': True, 'state': 'LAUNCHED', 'boot_id': 'boot-1'})
+            if script == rdr._HOST_HOLD_CHECK_SCRIPT:
+                if wait_start is None:
+                    wait_start = clock.now
+                time_left = (wait_start + rdr._CLEANUP_CONFIRMATION_WAIT_SECONDS) - clock.now
+                recorded_calls.append((call_timeout, time_left))
+                if len(recorded_calls) == 1:
+                    clock.now += 4.0
+                    return _json_process(argv, {'ok': True, 'state': 'SAME_BOOT'})
+                clock.now += call_timeout
+                raise subprocess.TimeoutExpired(cmd=list(argv), timeout=call_timeout)
+            raise subprocess.TimeoutExpired(
+                cmd=list(argv), timeout=10, output=STARTED + b'B boot-1\nS\n')
+
+        with mock.patch.object(rdr, 'time', clock):
+            res, work_bytes, dir_t = self._run(
+                host=host,
+                process_transport=proc_t,
+                ssh_config=True,
+            )
+
+        self.assertEqual(len(recorded_calls), 2)
+        for call_timeout, time_left in recorded_calls:
+            self.assertLessEqual(call_timeout, time_left)
+        self.assertIsNotNone(wait_start)
+        assert wait_start is not None
+        self.assertLessEqual(clock.now - wait_start, rdr._CLEANUP_CONFIRMATION_WAIT_SECONDS)
+        self.assertFalse(res['ok'])
+        self.assertEqual(res['code'], rdr.REMOTE_PROCESS_CLEANUP_UNCONFIRMED)
+        self.assertFalse(res['process_cleanup_confirmed'])
+        self.assertEqual(res['underlying_code'], rrp.REMOTE_CONNECTION_LOST)
+        self.assertTrue(rdr._host_hold_path(host.casefold()).exists())
+        self.assertEqual(work_bytes, b'original\n')
+        self.assertEqual(dir_t.ops, ['prepare', 'remove'])
 
     def test_normal_and_never_started_runs_do_not_check_hold_or_wait(self):
         cases = (
