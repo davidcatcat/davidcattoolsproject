@@ -62,10 +62,6 @@ KNOWN_PACKED_LOOKUPS: dict[tuple[str, str], LookupEntry] = {
         mark=CHECKOUT_ONLY,
         reason="Looks up developer-routes.json in the checkout; not packed by build_tree.py.",
     ),
-    ("llmtool/developer_routes/gw_agent.py", "<module>"): LookupEntry(
-        mark=CHECKOUT_ONLY,
-        reason="GATEWAY_SOURCE_DIR points to the home LLM gateway's Python source folder in a checkout.",
-    ),
     ("llmtool/doctor.py", "_check_install_mode"): LookupEntry(
         mark=CHECKOUT_ONLY,
         reason="Checks for .git in checkout ancestor directory to distinguish checkout from installed mode.",

@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import stat
 import sys
@@ -212,13 +213,14 @@ def _scope_digest(task):
     return hashlib.sha256(_canonical(scope)).hexdigest()
 
 
-# #2310: the gateway source that this llmtool checkout ships. The installed
-# copy at the route package_path is refreshed by hand, so a dispatch compares
-# it with the gateway version and digest stated here before any Task mutation
-# instead of failing later in the gateway.
-GATEWAY_SOURCE_DIR = Path(__file__).resolve().parents[3] / 'api-agent-gateway' / 'api_agent_gateway'
-GATEWAY_VERSION = '0.1.0'
-GATEWAY_DIGEST = '0b8cd30075cc418858cd5b6ff5b600541a58ab11687e0f891e9e11d429c6d32a'
+# Pin the installed package tree separately from the wheel fetched by the PM.
+GATEWAY_VERSION = '0.2.0'
+GATEWAY_DIGEST = 'f7324c01561154dcd443fd4169ca3f457565ff7884bbafdb6712ebe9f2f9720c'
+_GATEWAY_WHEEL_URL = (
+    f'https://github.com/davidcatcat/api-agent-gateway/releases/download/v{GATEWAY_VERSION}/'
+    f'api_agent_gateway-{GATEWAY_VERSION}-py3-none-any.whl'
+    '#sha256=39f067b86bc9e443e94d5789c81a8a3773bf7579c58f2250af77d0f1bdaba799'
+)
 GATEWAY_STALE_CODE = 'DEVELOPER_GW_AGENT_GATEWAY_STALE'
 
 
@@ -242,32 +244,20 @@ def _gateway_tree_digest(directory):
     return digest.hexdigest()
 
 
-def gateway_source_matches_fixed():
-    """Return True when the checkout gateway source has the fixed digest."""
-    try:
-        return (GATEWAY_SOURCE_DIR.is_dir() and
-                _gateway_tree_digest(GATEWAY_SOURCE_DIR) == GATEWAY_DIGEST)
-    except (OSError, ValueError):
-        return False
+def gateway_install_command(package_path):
+    """Format the manual install command without invoking pip."""
+    return shlex.join([sys.executable, '-m', 'pip', 'install', '--upgrade', '--no-deps',
+                       '--target', os.path.expanduser(package_path), _GATEWAY_WHEEL_URL])
 
 
 def installed_gateway_stale(package_path):
-    """Return True when the installed gateway differs from the fixed digest.
-
-    The comparison uses GATEWAY_DIGEST whether or not the gateway source folder
-    exists. Returns False (no check) when the package path is unusable or the
-    install directory is absent: a missing install is refused later by
-    GwAgentRoute as GW_AGENT_CONFIG_INVALID. An unreadable tree counts as
-    stale, so the refusal stays definite.
-    """
+    """A configured install must contain the pinned package before dispatch."""
     if type(package_path) is not str or not package_path:
-        return False
-    expanded = os.path.expanduser(package_path) if package_path.startswith('~/') else package_path
-    installed = Path(expanded) / 'api_agent_gateway'
-    if not installed.is_dir():
-        return False
+        return False  # Leave invalid route settings to GwAgentRoute.
+    installed = Path(os.path.expanduser(package_path)) / 'api_agent_gateway'
     try:
-        return _gateway_tree_digest(installed) != GATEWAY_DIGEST
+        return (installed.is_symlink() or not installed.is_dir() or
+                _gateway_tree_digest(installed) != GATEWAY_DIGEST)
     except (OSError, ValueError):
         return True
 
