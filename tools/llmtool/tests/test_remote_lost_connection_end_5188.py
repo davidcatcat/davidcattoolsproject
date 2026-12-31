@@ -280,7 +280,8 @@ class LostConnectionEndTests(unittest.TestCase):
         )
         for label, outcome in non_proof_cases:
             with self.subTest(case=label):
-                host = self._fresh_host(f'lost-nonproof-{label}.example')
+                host = self._fresh_host(
+                    f'lost-nonproof-{label.replace("_", "-")}.example')
                 clock = _FakeClock()
 
                 def proc_t(argv, script, _timeout, out=outcome):
@@ -310,7 +311,8 @@ class LostConnectionEndTests(unittest.TestCase):
         )
         for label, frames, expected_ok, expected_code in cases:
             with self.subTest(case=label):
-                host = self._fresh_host(f'no-wait-{label}.example')
+                host = self._fresh_host(
+                    f'no-wait-{label.replace("_", "-")}.example')
                 clock = _FakeClock()
                 seen_scripts: list[str] = []
 
