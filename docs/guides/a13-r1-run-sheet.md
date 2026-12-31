@@ -256,8 +256,8 @@ All three project files 1b, 1c and 1d are validated by
 `tools/llmtool/llmtool/project_checks.py` `validate_project_checks`. The three
 folders named in `canonical_root`, `workspace_root` and `tasks_root` must exist
 on disk as the install guide describes. For `project update` in Step 6, use a
-separate file that names only `checks` (and optionally `data_class` and
-`allowed_providers`), copying those fields from the chosen example; any other
+separate file that names only `checks` (and optionally `data_class`,
+`allowed_providers` and `security_files`), copying those fields from the chosen example; any other
 field is refused with `PLAN_CONFIG_INVALID`. In `tools`, `gh_path` stays `null`:
 `llmtool` then looks for `gh` in its fixed list (`project_observers.py`
 `make_github_user_reader`), and a folder that another account owns or that a
@@ -537,8 +537,8 @@ Guide: [install guide draft](a13-install-guide-draft.md), "Changing a
 registered project's settings" and "Step 7: Grant consent interactively".
 
 Make `<update-file>` hold only the `checks` field copied from
-`project-fail-check.json` (the check that fails on purpose; plus `data_class`
-or `allowed_providers` if those are changed); `project update` refuses any
+`project-fail-check.json` (the check that fails on purpose; plus `data_class`,
+`allowed_providers` or `security_files` if those are changed); `project update` refuses any
 other field with `PLAN_CONFIG_INVALID`.
 
 ```sh
@@ -553,7 +553,7 @@ llmtool consent grant <key> --operation branch_push --operation pull_request_wri
 re-grant.
 
 Must be seen: `project update --plan/--apply` exits `0`, updates `checks`
-(and `data_class` or `allowed_providers` if changed) and writes
+(and `data_class`, `allowed_providers` or `security_files` if changed) and writes
 `trust.previous.json`; `consent show` prints
 `state: lapsed (the project trust file changed)`; `consent grant` re-grants
 consent after typing `yes <key>`.

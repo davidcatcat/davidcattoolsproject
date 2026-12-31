@@ -7,12 +7,13 @@ network and no credential-shaped string is used.
 """
 
 import copy
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from llmtool import formal_review_setting, project_check_store as checks
+from llmtool import formal_review_setting, own_repository_trust, project_check_store as checks
 from llmtool import project_merge_decision, project_publish, project_remote_checks
-from llmtool import review_dispatch, review_repair, task_advance
+from llmtool import review_dispatch, review_repair, task_advance, trust
 
 import test_project_publish_advance_2793 as base
 from test_project_merge_decision_2793 import CI, GITHUB
@@ -40,6 +41,14 @@ class ProjectConflictStopTests(base._Base):
         self.store_double.compare_and_update = self.update
         self.states = []
         self.enterContext(self.stand_ins())
+        # The project's registered settings are readable and name no security file.
+        self.enterContext(mock.patch.object(trust, 'load_trust', return_value=SimpleNamespace(
+            project_id=base.KEY, canonical_root=str(self.fx.repo),
+            repository={'slug': base.SLUG}, security_files=())))
+        self.enterContext(mock.patch.object(
+            own_repository_trust, 'load_own_repository_trust', return_value=SimpleNamespace(
+                canonical_root=str(self.fx.base / 'llmtool-own'),
+                repository={'slug': base.OWN_SLUG})))
 
         def patch(owner, name, **kwargs):
             return self.enterContext(mock.patch.object(owner, name, **kwargs))
