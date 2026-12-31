@@ -62,9 +62,14 @@ class ProjectSquashEvidenceTests(unittest.TestCase):
             ci_trust=None, target_branch='main', permissions={})
         store = SimpleNamespace(compare_and_update=(
             lambda task_id, *, expected, **changes: record.update(changes)))
-        with mock.patch.object(
-                project_merge_decision, 'decide_project_task_merge',
-                return_value=SimpleNamespace(formal_review_required=False, allowed=True)), \
+        # The project's registered settings are readable and name no security file.
+        settings = SimpleNamespace(
+            project_id=KEY, canonical_root=str(self.repo),
+            repository={'slug': SLUG}, security_files=())
+        with mock.patch.object(trust, 'load_trust', return_value=settings), \
+                mock.patch.object(
+                    project_merge_decision, 'decide_project_task_merge',
+                    return_value=SimpleNamespace(formal_review_required=False, allowed=True)), \
                 mock.patch.object(task_advance, '_d6_snapshot', return_value={
                     'root': str(self.root), 'common_dir': str(self.repo / '.git'),
                     'branch': fixture.BRANCH}), \

@@ -178,6 +178,32 @@ def _is_security_rule_file(path, own_project=False):
     return None
 
 
+def _project_security_files(record):
+    """The files and folders the Task's project names, or None when not known.
+
+    They come only from the registered settings of the project the Task names,
+    never from the pull request, a worktree or the Task. No project, or
+    settings without the field, is the same as an empty list.
+    """
+    key = record.get('project_id')
+    if key is None:
+        return ()
+    from . import trust
+    try:
+        settings = trust.load_trust()
+        if settings.project_id != key:
+            return None
+        return tuple(getattr(settings, 'security_files', ()))
+    except Exception:
+        return None
+
+
+def _is_named(path, security_files):
+    """True when path is a named file or lies below a named folder (``name/``)."""
+    return any(path.startswith(entry) if entry.endswith('/') else path == entry
+               for entry in security_files)
+
+
 _LOST_ATTEMPT_FAILURE_FIELDS = ('failure_reason', 'bind_failure_reason',
                                 'binding_mismatch_keys', 'review_result',
                                 'comment_result')
@@ -223,8 +249,15 @@ def is_lost_security_attempt(claims, claim):
 
 
 def security_required(record, number, head, github_get=None):
-    """Return True if (number, head) requires security review, False if not, or None if unknown."""
+    """Return True if (number, head) requires security review, False if not, or None if unknown.
+
+    When the Task names a project whose registered settings cannot be read, the
+    answer is unknown before anything else is asked.
+    """
     if type(record) is not dict or type(number) is not int or type(head) is not str:
+        return None
+    security_files = _project_security_files(record)
+    if security_files is None:
         return None
     raw_claims = record.get('review_dispatch_claim')
     if raw_claims is None:
@@ -289,7 +322,8 @@ def security_required(record, number, head, github_get=None):
                 return None
             paths.append(prev)
         for path in paths:
-            matched = _is_security_rule_file(path, own_project)
+            matched = (_is_named(path, security_files) or
+                       _is_security_rule_file(path, own_project))
             if matched is True:
                 any_rule = True
             elif matched is None:

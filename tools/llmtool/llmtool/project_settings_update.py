@@ -1,8 +1,9 @@
 """Plan and commit an update of a registered project's settings (#2793).
 
-An update may change only ``checks``, ``data_class`` and
-``allowed_providers``.  Every other field of the project trust file stays as
-it was registered, and a config file that names another field is refused.
+An update may change only ``checks``, ``data_class``, ``allowed_providers``
+and ``security_files`` (an empty list turns that one off).  Every other field
+of the project trust file stays as it was registered, and a config file that
+names another field is refused.
 
 ``build_settings_update_plan`` writes nothing.  It reads the registered
 settings with the existing readers, puts in the new values, judges the result
@@ -79,7 +80,8 @@ from .project_trust_schema import validate_project_trust
 from .trust import TrustError
 
 # The only fields an update may change, in the order the plan shows them.
-UPDATE_FIELDS = ("checks", "data_class", "allowed_providers")
+UPDATE_FIELDS = ("checks", "data_class", "allowed_providers",
+                 "security_files")
 SETTINGS_COPY_NAME = "trust.previous.json"
 
 PROJECT_SETTINGS_UNCHANGED = "PROJECT_SETTINGS_UNCHANGED"

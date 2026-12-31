@@ -11,10 +11,11 @@ import contextlib
 import copy
 import io
 from argparse import Namespace
+from types import SimpleNamespace
 from unittest import mock
 
 from llmtool import (formal_review_setting, review_repair, task_advance, task_completion,
-                     task_submission_cli)
+                     task_submission_cli, trust)
 
 import test_project_publish_advance_2793 as base
 import test_project_review_repair_2793 as formal
@@ -31,6 +32,10 @@ class ProjectSecurityRepairTests(formal.ProjectRepairTests):
 
     def setUp(self):
         super().setUp()
+        # The project's registered settings are readable and name no security file.
+        self.enterContext(mock.patch.object(trust, 'load_trust', return_value=SimpleNamespace(
+            project_id=base.KEY, canonical_root=str(self.fx.repo),
+            repository={'slug': base.SLUG}, security_files=())))
         self.setting = self.enterContext(mock.patch.object(formal_review_setting, 'required'))
         # The security reader forwards the store itself, by position.
         families = task_completion._head_writer_families.side_effect.func

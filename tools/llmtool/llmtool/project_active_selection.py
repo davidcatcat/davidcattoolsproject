@@ -18,6 +18,9 @@ class ProjectTrustConfig(trust.TrustConfig):
     # without the other.
     data_class: Optional[str]
     allowed_providers: Optional[tuple]
+    # Files and folders whose change needs a security review; empty when the
+    # settings do not have the field.
+    security_files: tuple = ()
 
 
 def load_selected(key, home, uid):
@@ -50,4 +53,5 @@ def load_selected(key, home, uid):
         binding.trust_sha256, binding.trust_binding_sha256, binding.project_id,
         trust._readonly(value["checks"]),
         data_class=value.get("data_class"),
-        allowed_providers=trust._readonly(value.get("allowed_providers")))
+        allowed_providers=trust._readonly(value.get("allowed_providers")),
+        security_files=trust._readonly(value.get("security_files", [])))

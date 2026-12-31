@@ -32,6 +32,9 @@ _TOP_LEVEL_KEYS = frozenset({
     "tools",
 })
 _DECLARED_KEYS = _TOP_LEVEL_KEYS | {"data_class", "allowed_providers"}
+# Optional with or without the declaration above: the files and folders of the
+# project whose change needs a security review.
+SECURITY_FILES = "security_files"
 _DATA_CLASSES = frozenset({"PUBLIC", "INTERNAL", "RESTRICTED", "LOCAL_ONLY"})
 # Project code routes named by worker_dispatch.worker_key_for, excluding
 # the retired direct gateway route. Reviewer identities are not provider names.
@@ -154,6 +157,37 @@ def _validate_declaration(value):
         if type(provider) is not str or provider not in PROJECT_PROVIDERS or provider in seen:
             _schema_invalid(_refused("allowed_providers"))
         seen.add(provider)
+
+
+def _validate_security_files(entries):
+    """Refuse anything but a list of paths inside the project, each named once.
+
+    A folder ends with one slash. A path with an empty or ``.`` part is refused
+    too: GitHub never reports such a path, so the entry would protect nothing.
+    """
+    if type(entries) is not list:
+        _schema_invalid(_refused(SECURITY_FILES))
+    seen = set()
+    for entry in entries:
+        if type(entry) is not str or "\\" in entry or entry in seen:
+            _schema_invalid(_refused(SECURITY_FILES))
+        # An empty text and a path from the root leave an empty part here.
+        if any(part in ("", ".", "..")
+               for part in entry.removesuffix("/").split("/")):
+            _schema_invalid(_refused(SECURITY_FILES))
+        seen.add(entry)
+
+
+def validate_optional_fields(value):
+    """Check the key set of a settings mapping and its optional fields."""
+    keys = _DECLARED_KEYS if "data_class" in value else _TOP_LEVEL_KEYS
+    if SECURITY_FILES in value:
+        keys = keys | {SECURITY_FILES}
+    _exact(value, keys, "the fields of the project settings were refused")
+    if "data_class" in value:
+        _validate_declaration(value)
+    if SECURITY_FILES in value:
+        _validate_security_files(value[SECURITY_FILES])
 
 
 def _project_ci_trust_for_legacy(ci_trust):
@@ -287,13 +321,9 @@ def _resolve_uid_and_home(uid, home):
 
 def validate_project_trust(value, *, uid=None, home=None):
     """Validate in place without adding defaults to undeclared records."""
-    if type(value) is dict and "data_class" in value:
-        _exact(value, _DECLARED_KEYS,
-               "the fields of the project settings were refused")
-        _validate_declaration(value)
-    else:
-        _exact(value, _TOP_LEVEL_KEYS,
-               "the fields of the project settings were refused")
+    if type(value) is not dict:
+        _schema_invalid("the fields of the project settings were refused")
+    validate_optional_fields(value)
     if type(value["schema_version"]) is not int or value["schema_version"] != 1:
         trust._fail("TRUST_SCHEMA_VERSION_UNSUPPORTED")
 

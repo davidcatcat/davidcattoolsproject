@@ -32,7 +32,9 @@ RULE_CHANGES = {
 }
 
 
-class ProjectSecurityGateTests(base._Base):
+class _Gate(base._Base):
+    """The merge of one made-up project; test_project_security_files_5194 uses it too."""
+
     def setUp(self):
         super().setUp()
         self.project.permissions = dict(self.project.permissions, merge=True)
@@ -45,9 +47,10 @@ class ProjectSecurityGateTests(base._Base):
             return self.enterContext(mock.patch.object(owner, name, **kwargs))
 
         self.review = patch(formal_review_setting, 'required', return_value=False)
-        patch(trust, 'load_trust', return_value=SimpleNamespace(
+        self.settings = SimpleNamespace(
             project_id=base.KEY, canonical_root=str(self.fx.repo),
-            repository={'slug': base.SLUG}))
+            repository={'slug': base.SLUG})
+        self.load = patch(trust, 'load_trust', return_value=self.settings)
         patch(own_repository_trust, 'load_own_repository_trust', side_effect=lambda: self.own)
         patch(project_publish, 'project_publish_gh', side_effect=self.github)
         patch(task_completion, '_github_get', side_effect=self.fail_if_called('_github_get'))
@@ -135,6 +138,8 @@ class ProjectSecurityGateTests(base._Base):
         self.assertEqual({method for _path, method in self.calls}, {'GET'})
         return result
 
+
+class ProjectSecurityGateTests(_Gate):
     def test_an_ordinary_change_merges_also_without_the_list(self):
         self.files = [{'filename': LISTED}, {'filename': 'docs/AGENTS.md'}]
         for name in ('list present', 'list missing'):
@@ -152,6 +157,8 @@ class ProjectSecurityGateTests(base._Base):
                 self.new_task()
                 message = self.assert_refused(REQUIRED)['message']
                 self.assertIn('a rule file is changed', message)
+                self.assertIn('or this review was asked for earlier', message)
+                self.assertIn("a file that the project's settings name", message)
                 self.assertIn('with a version from 91 on', message)
                 self.assertIn(
                     f'llmtool task review-dispatch {base.TASK_ID} --executor-task '

@@ -6,12 +6,13 @@ fixture repository with GitHub simulated as in the plain merge tests.
 """
 
 import contextlib
+from types import SimpleNamespace
 from unittest import mock
 
-from llmtool import formal_review_setting, local_check_runner
+from llmtool import formal_review_setting, local_check_runner, own_repository_trust
 from llmtool import project_check_store as store
 from llmtool import project_publish, project_remote_checks, remote_check_runner
-from llmtool import review_dispatch, task_advance
+from llmtool import review_dispatch, task_advance, trust
 
 import test_project_publish_advance_2793 as base
 
@@ -49,6 +50,14 @@ class RemoteChecksOpenTests(base._Base):
         self.store_double.compare_and_update = self.update
         self.states = []
         self.enterContext(self.stand_ins())
+        # The project's registered settings are readable and name no security file.
+        self.enterContext(mock.patch.object(trust, 'load_trust', return_value=SimpleNamespace(
+            project_id=base.KEY, canonical_root=str(self.fx.repo),
+            repository={'slug': base.SLUG}, security_files=())))
+        self.enterContext(mock.patch.object(
+            own_repository_trust, 'load_own_repository_trust', return_value=SimpleNamespace(
+                canonical_root=str(self.fx.base / 'llmtool-own'),
+                repository={'slug': base.OWN_SLUG})))
         self.review = self.enterContext(mock.patch.object(
             formal_review_setting, 'required', return_value=False))
         self.api = self.enterContext(mock.patch.object(

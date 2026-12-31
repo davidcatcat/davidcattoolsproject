@@ -124,18 +124,13 @@ def _trust_document_error(document):
     validator. Host-environment root resolution is left to the selection
     binding; it needs the filesystem and is not part of a listing.
 
-    A record carrying a ``data_class`` is checked against the declared key
-    set and the schema's own declaration check, exactly as
-    :func:`llmtool.project_trust_schema.validate_project_trust` does; any
-    other record is checked against the undeclared key set.
+    The key set and the optional fields are checked by the schema's own
+    ``validate_optional_fields``, exactly as
+    :func:`llmtool.project_trust_schema.validate_project_trust` does.
     """
     schema = project_trust_schema
     try:
-        if "data_class" in document:
-            trust._exact(document, schema._DECLARED_KEYS)
-            schema._validate_declaration(document)
-        else:
-            trust._exact(document, schema._TOP_LEVEL_KEYS)
+        schema.validate_optional_fields(document)
         if (type(document["schema_version"]) is not int
                 or document["schema_version"] != 1):
             trust._fail("TRUST_SCHEMA_VERSION_UNSUPPORTED")

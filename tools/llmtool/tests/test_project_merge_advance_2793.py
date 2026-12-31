@@ -1,10 +1,11 @@
 """Plain project advance with a private check store and simulated GitHub."""
 
 import contextlib
+from types import SimpleNamespace
 from unittest import mock
 
-from llmtool import formal_review_setting, project_check_store as checks
-from llmtool import project_publish, review_dispatch, task_advance
+from llmtool import formal_review_setting, own_repository_trust, project_check_store as checks
+from llmtool import project_publish, review_dispatch, task_advance, trust
 
 import test_project_publish_advance_2793 as base
 from test_project_merge_decision_2793 import CI
@@ -22,6 +23,14 @@ class ProjectMergeAdvanceTests(base._Base):
         self.store_double.compare_and_update = self.update
         self.states = []
         self.enterContext(self.stand_ins())
+        # The project's registered settings are readable and name no security file.
+        self.enterContext(mock.patch.object(trust, 'load_trust', return_value=SimpleNamespace(
+            project_id=base.KEY, canonical_root=str(self.fx.repo),
+            repository={'slug': base.SLUG}, security_files=())))
+        self.enterContext(mock.patch.object(
+            own_repository_trust, 'load_own_repository_trust', return_value=SimpleNamespace(
+                canonical_root=str(self.fx.base / 'llmtool-own'),
+                repository={'slug': base.OWN_SLUG})))
         self.review = self.enterContext(mock.patch.object(
             formal_review_setting, 'required', return_value=False))
         # GitHub answers that the pull request is open unless a test says otherwise.
