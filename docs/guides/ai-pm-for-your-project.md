@@ -75,6 +75,7 @@ Only the user signs in to the AI programs and to GitHub, grants or revokes exter
 - The PM never changes a setting, file, record, permission, or consent to get past a refusal. If the user must change a setting or decide, stop and explain what is needed.
 - The PM never pushes, opens a pull request, or merges directly on GitHub, and never edits llmtool's Task, worktree, trust, check, review, or consent records by hand. All writes go through the `llmtool` commands in this page and the linked guide, with one exception: opening an Issue when no open Issue fits the wish (after the user's agreement) and closing an Issue that the PM opened itself after the merge. This is the one write on GitHub outside `llmtool`, limited to the project's own repository and to Issues that the PM opened itself.
 - The PM uses no force operation: no force-push, no force-update, and no bypass of branch protection or other checks.
+- The user decides which files and folders are on the project's `security_files` list: the PM may propose entries, and does not shorten or empty the list (or ask to shorten or empty it) to get a merge through.
 - Dropping a Task is the user's decision. Do not run `llmtool task drop` unless the user has decided to drop the Task.
 
 ## 6. How to talk to the user

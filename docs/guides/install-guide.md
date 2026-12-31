@@ -1163,15 +1163,25 @@ llmtool project update <key> --apply --config <file> --plan-digest <digest>
 
 Neither form prompts or needs a terminal (`project_cli.py` `run_project_update`). Running `project update` without `--plan` or `--apply` writes nothing and refuses with `PROJECT_INPUT_REQUIRED`.
 
-**What can change:** an update can change only three fields of a registered project's settings (`project_settings_update.py` `UPDATE_FIELDS`):
+**What can change:** an update can change only four fields of a registered project's settings (`project_settings_update.py` `UPDATE_FIELDS`):
 
 - `checks` — the list of configured validation checks (or `[]` for `NOT_TESTED`).
 - `data_class` — the declared kind of data (`"PUBLIC"`, `"INTERNAL"`, `"RESTRICTED"`, or `"LOCAL_ONLY"`).
 - `allowed_providers` — a non-empty list of unique allowed provider names (`"claude"`, `"codex"`, `"opencode"`, `"agy"`, or `"gw-agent"`).
+- `security_files` — an optional list of files and folders of the project whose change needs a security review before the merge (`project_trust_schema.py` `SECURITY_FILES`; version `0.1.1` and older do not know this setting).
 
-Every other field of the registered trust file stays as it was registered. A config file that names any other field is refused with `PLAN_CONFIG_INVALID`; a config file whose values do not change any of the three fields compared to the registered settings is refused with `PROJECT_SETTINGS_UNCHANGED`.
+Every other field of the registered trust file stays as it was registered. A config file that names any other field is refused with `PLAN_CONFIG_INVALID`; a config file whose values do not change any of the four fields compared to the registered settings is refused with `PROJECT_SETTINGS_UNCHANGED`.
 
-**Config file and synthetic example:** put one or more of the three fields in a strict JSON regular file owned by you, outside the project's repository and workspace (`project_settings_update.py` `build_settings_update_plan`):
+**Setting, changing, and turning off `security_files`:**
+
+- **Given only with `project update`:** `llmtool project register` does not take `security_files` (`project_register_plan.py` `CONFIG_FIELDS`). Set it with `llmtool project update` after registration; if a project is registered again (for example under a new key), `security_files` must be set again with `llmtool project update`. Like every update, setting, changing, or turning off `security_files` makes existing external-write consent lapse, so consent must be granted again with `llmtool consent grant`.
+- **Set or change:** put `"security_files"` with the list of paths in the update config file (for example `{"security_files": ["src/sign_in.py", ".github/workflows/"]}`).
+- **Turn off:** set `"security_files"` to an empty list (`{"security_files": []}`).
+- **Form of each entry (`project_trust_schema.py` `_validate_security_files`):** each entry must be a unique path from the top of the repository (relative to the repository root), written with forward slashes `/`. A folder ends with a single slash (`/`), such as `.github/workflows/`. Matching uses exact spelling (exact file path, or prefix for a folder ending with `/`), with no pattern or wildcard. An entry that is not a string, is empty, starts with `/`, has a `.` or `..` part, has an empty part (such as `//`), has a backslash `\`, or repeats another entry is refused with `TRUST_SCHEMA_INVALID` before anything is written.
+- **No existence check:** `llmtool` does not check whether a named path exists in the repository, so a mistyped entry protects nothing.
+- **Rule files stay protected:** `AGENTS.md`, `CLAUDE.md`, files under `.claude/skills/`, and any pull request where a security review was already started still need a security review whatever `security_files` holds (`review_result.py` `security_required`).
+
+**Config file and synthetic example:** put one or more of the four fields in a strict JSON regular file owned by you, outside the project's repository and workspace (`project_settings_update.py` `build_settings_update_plan`):
 
 ```json
 {
@@ -1183,7 +1193,8 @@ Every other field of the registered trust file stays as it was registered. A con
     }
   ],
   "data_class": "INTERNAL",
-  "allowed_providers": ["claude", "codex"]
+  "allowed_providers": ["claude", "codex"],
+  "security_files": ["src/sign_in.py", "deploy/"]
 }
 ```
 
