@@ -1449,7 +1449,7 @@ def add_task_submission_parsers(actions):
     second_look.add_argument('--execute', action='store_true', default=False,
                              help=('remove what the cleanup would remove; without it '
                                    'nothing changes'))
-    stop = actions.add_parser('stop-run', help='Stop this Task’s live remote Claude or OpenCode run')
+    stop = actions.add_parser('stop-run', help='Stop local AGY or Codex, or remote Claude or OpenCode')
     stop.add_argument('task_id')
     stop.add_argument('--reason', required=True)
     stop.add_argument('--pm-session')
@@ -1778,8 +1778,8 @@ def run_task_stop_run(args, *, store=None, stdout=None):
         code = exc.code
     except (OSError, LLMToolError):
         code = 'STOP_RUN_UNAVAILABLE'
-    if code not in (developer_run_stop.STOPPED, developer_run_stop.UNPROVEN,
-                    developer_run_stop.ENDING):
+    if code not in (developer_run_stop.STOPPED, developer_run_stop.LOCAL_STOPPED,
+                    developer_run_stop.UNPROVEN, developer_run_stop.ENDING):
         _print(pm_caller.refusal(args.task_id, code), stdout)
         return 1
     _print({'task_id': args.task_id, 'code': code}, stdout)
@@ -9861,6 +9861,41 @@ class _OpenCodeRunPlace:
             return None
 
 
+def _record_local_stop(store, task, developer, expected, registration, start_head,
+                       write_paths, child_started, project_worktree):
+    run = developer_run_stop.current()
+    run.process_ended = run.proven
+    if run.proven and child_started:
+        route = developer['provider_profile']
+        reason = 'D6_BINDING_CHANGED'
+        try:
+            if project_worktree and _project_check_refusal(registration, task.get('project_id')):
+                reason = 'PROJECT_CHECK_REFUSED'
+            elif task_completion.read_d6_registration(
+                    registration.task_id, registration.common_dir) == registration:
+                after = task_completion.collect_git_snapshot(registration.root)
+                if after.head != start_head:
+                    reason = 'D6_HEAD_MOVED'
+                elif (after.root == registration.root and after.common_dir == registration.common_dir
+                      and after.branch == registration.branch):
+                    reason = 'SETTLE_REFUSED'
+                    if route == 'agy':
+                        changed, _ = task_completion._worktree_diff(registration.root, start_head)
+                        _settle_marker_stop(route, store, task, developer, registration.root,
+                                            start_head, write_paths, changed, 'CONFIRMED')
+                    else:
+                        _settle_codex_blocked(store, task, developer, registration.root,
+                                              start_head, write_paths, 'CONFIRMED')
+                    reason = None
+        except Exception:
+            pass
+        if reason:
+            developer.update(error_cause=route.upper() + '_BLOCKED_D6_DIRTY',
+                             error_cause_detail=route.upper() + '_SETTLE_' + reason)
+    return _record_pm_stop(store, task['task_id'], developer, expected,
+                           developer_run_place.local(started=child_started))
+
+
 def _record_pm_stop(store, task_id, developer, expected, place):
     from . import remote_developer_run
     run = developer_run_stop.current()
@@ -9868,10 +9903,15 @@ def _record_pm_stop(store, task_id, developer, expected, place):
     execution = dict.fromkeys(_DIRECT_EXECUTION_FIELDS)
     execution.update(status='FAILED' if run.proven else 'UNKNOWN', usage_source='UNKNOWN',
                      cleanup_status='CONFIRMED' if run.process_ended else 'UNKNOWN')
-    code = developer_run_stop.STOPPED
-    if not run.proven:
+    if developer.get('provider_profile') in ('agy', 'codex'):
+        code = (developer_run_stop.LOCAL_STOPPED if run.proven
+                else developer_run_stop.LOCAL_UNCONFIRMED)
+    elif run.proven:
+        code = developer_run_stop.STOPPED
+    else:
         code = (remote_developer_run.REMOTE_REMOVAL_UNCONFIRMED if run.process_ended
                 else remote_developer_run.REMOTE_PROCESS_CLEANUP_UNCONFIRMED)
+    if not run.proven:
         developer['error_cause'] = developer_run_stop.REQUESTED
     developer.update(state='DEVELOPER_OUTCOME_UNKNOWN', execution=execution, error_code=code)
     _record_run_place(developer, place)
@@ -10773,6 +10813,7 @@ def _run_local_developer_route(name, route, request, *, prompt_limit, diff_limit
 
 
 @_serialize_direct_dispatch
+@developer_run_stop.supervised
 def run_task_agy_delegate(args, *, store, route_runner=None,
                           expected_failed_developer=None, d6_unchanged=None):
     """Run the provider-neutral AGY adapter against its registered D6 task.
@@ -11073,7 +11114,7 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
         # #4478: a project run checks its worktree before and after the run.
         execute = _with_worktree_check(execute, task, registration, project_worktree)
         diff_limit = resolve_route_max_diff_bytes('agy', config=config)
-        result = developer_run_stop.unsupported_call(
+        result = developer_run_stop.stoppable_call(
             store, task['task_id'], developer, _run_local_developer_route, 'agy', route, {
             'root': registration.root, 'model': model, 'effort': effort,
             'expected_branch': registration.branch, 'expected_head': snapshot.head,
@@ -11167,6 +11208,9 @@ def run_task_agy_delegate(args, *, store, route_runner=None,
                                  developer['direct_result_callback']['evidence']):
                     evidence['executor_native_session_id'] = registration.native_session_id
                     evidence['executor_native_session'] = 'VERIFIED'
+    except developer_run_stop.LocalStop:
+        return _record_local_stop(store, task, developer, expected_developer, registration,
+                                  snapshot.head, write_paths, child_started, project_worktree)
     except RouteError as exc:
         _record_run_place(developer, developer_run_place.local(exc, started=child_started))
         _persist_agy_route_refusal(
@@ -14719,6 +14763,7 @@ def _settle_route_timeout(route, store, task, developer, exc, *, root, start_hea
         facts.get('changed_files'), cleanup_status)
 
 
+@developer_run_stop.supervised
 def run_task_codex_delegate(args, *, store, d6_binding=None):
     """Run Codex's own agent loop inside the assigned D6 workspace."""
     task = store.get(args.task_id)
@@ -14994,7 +15039,7 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
                 return exc.direct_codex_code
             return codex_direct_developer.adapter_error_code(exc)
 
-        record = developer_run_stop.unsupported_call(
+        record = developer_run_stop.stoppable_call(
             store, task['task_id'], developer, place_run.run, place_run.RunRequest(
             role='codex-developer', route='codex', d6_root=registration.root,
             head_sha=snapshot.head, ref=registration.branch, write_paths=write_paths,
@@ -15007,6 +15052,9 @@ def run_task_codex_delegate(args, *, store, d6_binding=None):
                 'changed_bytes': _CODEX_DIFF_LIMIT,
             }), place_run.DirectLocalExecutor(run_codex, error_code=codex_error_code))
         result = _local_route_result(record, codex_direct_developer.DirectCodexError)
+    except developer_run_stop.LocalStop:
+        return _record_local_stop(store, task, developer, expected_developer, registration,
+                                  snapshot.head, write_paths, child_started, project_worktree)
     except worker_dispatch.WorkerDispatchDenied as exc:
         developer.update(state='DEVELOPER_UNAVAILABLE', provider_type='codex-cli',
                          model=provider['model'], error_code=exc.dispatch_code)

@@ -25,6 +25,7 @@ from typing import Any, Mapping
 from ..errors import LLMToolError
 from ..providers.cli_lifecycle import CLIProcessLifecycle
 from .. import authorization_workflow_grant
+from .. import developer_run_stop
 from .. import developer_stderr
 from .. import task_completion
 
@@ -587,8 +588,11 @@ def _default_runner(argv, cwd, env, timeout, *, on_child=None, stdout_collector=
     lifecycle = CLIProcessLifecycle('direct-developer-route', deadline=deadline + 5)
     out, err = bytearray(), bytearray()
     process = None
+    # The boundary probes use this runner too, without a child callback.
+    channel = developer_run_stop.local_channel() if on_child is not None else None
     lifecycle.__enter__()
     try:
+        developer_run_stop.check_local(channel)
         process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    shell=False, close_fds=True, start_new_session=True)
@@ -602,6 +606,7 @@ def _default_runner(argv, cwd, env, timeout, *, on_child=None, stdout_collector=
                 selector.register(stream, selectors.EVENT_READ, name)
             while selector.get_map():
                 lifecycle.check()
+                developer_run_stop.check_local(channel, process)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError from None
@@ -617,10 +622,7 @@ def _default_runner(argv, cwd, env, timeout, *, on_child=None, stdout_collector=
                         if len(target) + len(chunk) > cap:
                             raise RouteError('ROUTE_OUTPUT_TOO_LARGE')
                         target.extend(chunk)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError from None
-            process.wait(timeout=remaining)
+            developer_run_stop.wait_local(channel, process, deadline)
             stdout_bytes = (stdout_collector.finish()
                             if stdout_collector is not None else bytes(out))
             return process.returncode, stdout_bytes, bytes(err)
@@ -630,6 +632,8 @@ def _default_runner(argv, cwd, env, timeout, *, on_child=None, stdout_collector=
             process.stderr.close()
     finally:
         lifecycle.__exit__(None, None, None)
+        if channel is not None and channel.requested:
+            channel.proven = lifecycle.cleanup_confirmed is True
         _default_runner.last_cleanup_status = 'CONFIRMED' if lifecycle.cleanup_confirmed else 'UNKNOWN'
 
 

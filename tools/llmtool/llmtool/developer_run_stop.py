@@ -14,10 +14,13 @@ import hashlib
 import os
 from pathlib import Path
 import stat
+import subprocess
 import tempfile
 import time
 
 STOPPED = 'REMOTE_RUN_STOPPED_BY_PM'
+LOCAL_STOPPED = 'LOCAL_RUN_STOPPED_BY_PM'
+LOCAL_UNCONFIRMED = 'LOCAL_PROCESS_CLEANUP_UNCONFIRMED'
 REQUESTED = 'PM_STOP_REQUESTED'
 NO_RUN = 'STOP_RUN_NOT_ACTIVE'
 UNSUPPORTED = 'STOP_RUN_UNSUPPORTED_PLACE'
@@ -39,6 +42,7 @@ class Run:
         self.requested = False
         self.process_ended = False
         self.proven = False
+        self.local = False
 
     def bind(self, store, task_id, developer):
         root = getattr(store, 'root', None)
@@ -55,7 +59,9 @@ class Run:
         fd, name = tempfile.mkstemp(dir=self.path.parent, prefix='.run-')
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if os.write(fd, b'R' if remote else b'L') != 1:
+            # L includes older local delegates which cannot honor a request.
+            marker = b'R' if remote else (b'M' if self.local else b'L')
+            if os.write(fd, marker) != 1:
                 return
             os.replace(name, self.path)
             self.fd = fd
@@ -117,6 +123,52 @@ def current():
     return _current.get()
 
 
+class LocalStop(BaseException):
+    """Unwind through adapter cleanup without becoming a provider failure."""
+
+
+def stoppable_call(store, task_id, developer, call, *args, **kwargs):
+    run = current()
+    run.bind(store, task_id, developer)
+    run.local = True
+    try:
+        return local_call(call, *args, **kwargs)
+    finally:
+        run.local = False
+
+
+def local_channel():
+    run = current()
+    return run if run and run.local and run.fd is not None else None
+
+
+def check_local(run, process=None):
+    if run is None or not run.poll():
+        return
+    # Only check for a natural exit once a request arrives. A live child
+    # remains unreaped so the lifecycle still owns its process group.
+    if process is not None and process.poll() is not None:
+        run.requested = False
+        return
+    raise LocalStop()
+
+
+def wait_local(run, process, deadline):
+    """Keep listening after both pipes reach EOF, within the original budget."""
+    while True:
+        check_local(run, process)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(process.args, 0)
+        if run is None:
+            return process.wait(timeout=remaining)
+        try:
+            return process.wait(timeout=min(remaining, 0.1))
+        except subprocess.TimeoutExpired:
+            # A request can land during the last slice of the wait.
+            continue
+
+
 def local_call(call, *args, **kwargs):
     run = current()
     if run is None:
@@ -167,8 +219,13 @@ def request(store, task_id, owner):
                 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
                 or not _live(fd)):
             return NO_RUN
-        if (dev.get('provider_profile') not in ('claude', 'opencode')
-                or os.pread(fd, 1, 0) != b'R'):
+        profile = dev.get('provider_profile')
+        marker = os.pread(fd, 1, 0)
+        if marker == b'M' and profile in ('agy', 'codex'):
+            stopped = LOCAL_STOPPED
+        elif marker == b'R' and profile in ('claude', 'opencode'):
+            stopped = STOPPED
+        else:
             return UNSUPPORTED
         os.pwrite(fd, b'S', 1)
         deadline = time.monotonic() + WAIT_SECONDS
@@ -176,7 +233,7 @@ def request(store, task_id, owner):
             live = _live(fd)
             answer = os.pread(fd, 1, 2)
             if answer == b'P':
-                return STOPPED
+                return stopped
             if answer == b'U' or not live:
                 return UNPROVEN
             remaining = deadline - time.monotonic()
@@ -188,12 +245,19 @@ def request(store, task_id, owner):
 
 
 def is_stop(dev):
-    if (type(dev) is not dict or dev.get('provider_profile') not in ('claude', 'opencode')
+    if (type(dev) is not dict
             or dev.get('state') != 'DEVELOPER_OUTCOME_UNKNOWN'
             or dev.get('artifact') is not None or dev.get('changed_files')):
         return False
     execution = dev.get('execution')
     if type(execution) is not dict:
+        return False
+    if dev.get('provider_profile') in ('agy', 'codex'):
+        if dev.get('error_code') == LOCAL_STOPPED:
+            return execution.get('cleanup_status') == 'CONFIRMED'
+        return (dev.get('error_code') == LOCAL_UNCONFIRMED
+                and dev.get('error_cause') == REQUESTED)
+    if dev.get('provider_profile') not in ('claude', 'opencode'):
         return False
     if dev.get('error_code') == STOPPED:
         return execution.get('cleanup_status') == 'CONFIRMED'
