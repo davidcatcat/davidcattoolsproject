@@ -31,6 +31,26 @@ def log(*lines):
     return ('\ufeff' + ''.join(f'{STAMP}{line}\n' for line in lines)).encode()
 
 
+def failed_test(name, error, kind='FAIL', note=()):
+    """The lines unittest prints for one failure."""
+    return ['=' * 70, f'{kind}: {name}', *note, '-' * 70, _TRACEBACK,
+            '  File "/work/tests/test_plum.py", line 3, in test', '    self.check()',
+            error, 'more of the message', '']
+
+
+def unittest_log(failures, *, filler=60):
+    """A log whose failures stand ``filler`` lines before its last error."""
+    lines = [line for failure_ in failures for line in failed_test(*failure_)]
+    return log('Run the tests', *lines, '-' * 70, 'Ran 99 tests in 1.234s', '',
+               f'FAILED (failures={len(failures)})', *['step output'] * filler,
+               '##[error]Process completed with exit code 1.', 'Post job cleanup.')
+
+
+_TRACEBACK = 'Traceback (most recent call last):'
+NINE = [(f'test_quokka_{number} (tests.test_plum.Tree.test_quokka_{number})',
+         f'AssertionError: {number} plums are missing') for number in range(9)]
+
+
 class ProjectCheckFailureTests(unittest.TestCase):
     def setUp(self):
         self.check = {'id': REQUIRED, 'name': CHECK, 'head_sha': HEAD,
@@ -204,6 +224,136 @@ class ProjectCheckFailureTests(unittest.TestCase):
                 self.assertRegex(last, '^Also failed, log not given here: '
                                        f'unit {numbers[logs]}.*; and [0-9]+ more$')
                 self.assertEqual(last.count('unit') + int(last.split()[-2]), 151 - logs)
+
+    # Logs that hold the results of a test run.
+
+    def matrix(self, *logs):
+        self.jobs = [job(REQUIRED, CHECK)]
+        for number, given in enumerate(logs, 10):
+            self.jobs.append(job(number, f'unit {number}'))
+            self.logs[number] = given
+
+    def test_jobs_with_the_same_failures_share_one_list(self):
+        # An older Python names a test without its method in the brackets.
+        older = [(name.rpartition('.')[0] + ')', error) for name, error in NINE]
+        # The results of the last job stand before the end that the log cleaner keeps.
+        self.matrix(unittest_log(NINE), unittest_log(older),
+                    unittest_log(NINE[::-1], filler=60000))
+        self.assertGreater(len(self.logs[12]), 1024 * 1024)
+        tests = ''.join(f'- tests.test_plum.Tree.test_quokka_{number}\n'
+                        f'  AssertionError: {number} plums are missing\n'
+                        for number in range(9))
+        self.assertEqual(self.found(), (
+            'failed_job=unit 10\nfailed_job=unit 11\nfailed_job=unit 12\n'
+            f'failing_tests=9 left_out=0\n{tests}'
+            f'failed_job={CHECK}\n{SUMMARY_LOG}').rstrip())
+
+    def test_an_address_or_temporary_name_makes_no_other_failure(self):
+        self.matrix(*(unittest_log([(NINE[0][0], f'OSError: <Plum at {address}> /tmp/{name}')])
+                      for address, name in (('0x7f01', 'tmpabcd1234'), ('0x7f02', 'tmpefgh5678'))))
+        self.assertEqual(self.found().count('failing_tests='), 1)
+
+    def test_jobs_with_different_failures_have_their_own_lists(self):
+        self.matrix(unittest_log(NINE[:1]), log('bad style', '##[error]lint'),
+                    unittest_log([(NINE[0][0], 'OSError: no plum')]))
+        self.assertEqual(self.found(), (
+            'failed_job=unit 10\nfailing_tests=1 left_out=0\n'
+            '- tests.test_plum.Tree.test_quokka_0\n  AssertionError: 0 plums are missing\n'
+            'failed_job=unit 12\nfailing_tests=1 left_out=0\n'
+            '- tests.test_plum.Tree.test_quokka_0\n  OSError: no plum\n'
+            'failed_job=unit 11\nbad style\n##[error]lint\n'
+            f'failed_job={CHECK}\n{SUMMARY_LOG}').rstrip())
+
+    def test_the_forms_of_unittest(self):
+        name = 'test_wombat (tests.test_plum.Tree.test_wombat)'
+        lines = [
+            *failed_test(f'{name} [note] (tree=1)', 'AssertionError: 1', note=['A docstring.']),
+            *failed_test(f'{name} (tree=2)', 'AssertionError: 2'),
+            *failed_test(f'{name} (tree=3)', 'AssertionError: 2'),
+            *failed_test(name, 'KeyError: 3', 'ERROR')[:-1], '',
+            'During handling of the above exception, another exception occurred:', '',
+            *failed_test(name, 'OSError: the last one')[3:],
+            '=' * 70, 'ERROR: tests.test_fig (unittest.loader._FailedTest.tests.test_fig)',
+            '-' * 70, 'ImportError: Failed to import test module: tests.test_fig',
+            _TRACEBACK, '  File "x.py", line 1', 'ModuleNotFoundError: No fig', '',
+            '=' * 70, 'UNEXPECTED SUCCESS: test_fern (tests.test_plum.Tree.test_fern)',
+            '-' * 70, 'Ran 4 tests in 0.1s', '', 'FAILED (failures=3, errors=2)',
+            # Printed text that only looks like a failure.
+            'FAIL: test_printed (tests.test_plum.Tree.test_printed)']
+        self.matrix(log(*lines))
+        self.assertTrue(self.found().startswith(
+            'failed_job=unit 10\nfailing_tests=3 left_out=0\n'
+            '- tests.test_plum.Tree.test_wombat\n'
+            '  AssertionError: 1\n  AssertionError: 2\n  OSError: the last one\n'
+            '- tests.test_fig\n  ModuleNotFoundError: No fig\n'
+            '- tests.test_plum.Tree.test_fern\n  unexpected success\n'
+            f'failed_job={CHECK}\n'))
+
+    def test_the_forms_of_pytest(self):
+        self.matrix(log(
+            '===== test session starts =====', 'collected 9 items',
+            '===== ERRORS =====', '___ ERROR collecting tests/test_fig.py ___',
+            'E     File "/work/tests/test_fig.py", line 1', 'E       plum plum',
+            'E   SyntaxError: invalid syntax',
+            '===== FAILURES =====', '____ Tree.test_wombat[a - b] ____',
+            '    def test_wombat(self):', '>       check()', 'E       KeyError: 1', '',
+            'During handling of the above exception, another exception occurred:', '',
+            '_ _ _ _ _ _ _ _', 'E       ValueError: a long line about plums',
+            '---- Captured stdout call ----', 'E   printed',
+            '____ Tree.test_sub (tree=1) ____', 'E       AssertionError: 1 is no plum',
+            '===== short test summary info =====',
+            'FAILED tests/test_plum.py::Tree::test_wombat[a - b] - ValueError: a lo...',
+            'SUBFAILED(tree=1) tests/test_plum.py::Tree::test_sub - AssertionError: 1 is...',
+            'SUBFAILED[note] (tree=2) tests/test_plum.py::Tree::test_sub - OSError: 2',
+            'FAILED tests/test_plum.py::test_fern - OSError: a - b',
+            'more of the message', 'ERROR tests/test_fig.py',
+            '===== 4 failed, 1 error in 0.12s =====',
+            # A second run without the short summary.
+            '===== FAILURES =====', '____ test_alone ____', 'E   OSError: alone',
+            '1 failed in 0.10s', *['step output'] * 60, '##[error]end'))
+        self.assertTrue(self.found().startswith(
+            'failed_job=unit 10\nfailing_tests=5 left_out=0\n'
+            '- tests/test_plum.py::Tree::test_wombat[a - b]\n'
+            '  ValueError: a long line about plums\n'
+            '- tests/test_plum.py::Tree::test_sub\n'
+            '  AssertionError: 1 is no plum\n  OSError: 2\n'
+            '- tests/test_plum.py::test_fern\n  OSError: a - b\n'
+            '- tests/test_fig.py\n  SyntaxError: invalid syntax\n'
+            '- test_alone\n  OSError: alone\n'
+            f'failed_job={CHECK}\n'))
+
+    def test_names_come_before_error_lines_and_the_rest_is_counted(self):
+        def many(count, width):
+            return [(f'test_{number}_{"n" * width} (tests.Tree)', 'OSError: ' + 'é' * 300)
+                    for number in range(count)]
+
+        # The line bound ends the names of the first case, the byte bound of the second.
+        for count, width, errors in ((60, 1, False), (60, 80, False), (12, 40, True)):
+            with self.subTest(count=count, width=width):
+                self.matrix(unittest_log(many(count, width)))
+                text = self.found()
+                lines = text.splitlines()
+                self.assertLessEqual(len(lines), review_repair.CI_EXCERPT_MAX_LINES)
+                self.assertLessEqual(len(text.encode()), review_repair.MAX_EXCERPT_CHARS)
+                named = [line for line in lines if line.startswith('- ')]
+                self.assertEqual(named, [f'- tests.Tree.test_{number}_{"n" * width}'
+                                         for number in range(len(named))])
+                self.assertEqual(
+                    lines[1], f'failing_tests={count} left_out={count - len(named)}')
+                self.assertEqual(any(line.startswith('  OSError: é') for line in lines), errors)
+                if errors:
+                    self.assertEqual(len(named), count)
+                self.assertIn(f'failed_job={CHECK}', lines)
+
+    def test_the_new_lines_are_screened_uncut(self):
+        screen = mock.patch.object(task_submission_cli, '_emitted_sensitive',
+                                   side_effect=lambda text: 'Wallaby' in text)
+        name = NINE[0][0]
+        for failed in ((name, 'OSError: Wallaby'), (name, 'x' * 5000 + 'Wallaby'),
+                       ('test_Wallaby (tests.Tree)', 'OSError')):
+            with self.subTest(size=len(failed[1])), screen:
+                self.matrix(unittest_log([failed]))
+                self.assertEqual(self.found(), failure.TEXT_WITHHELD)
 
     def test_refused_text_is_withheld_as_a_whole(self):
         self.jobs.append(job(8, 'unit'))

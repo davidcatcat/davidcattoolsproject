@@ -570,6 +570,97 @@ class GithubCheckRepairTests(local.CheckRepairTests):
         self.delegate.assert_called_once()
 
 
+class FailingTestsPacketTests(unittest.TestCase):
+    """The packet of three jobs with the same nine failures; needs no project."""
+
+    HEAD = 'a' * 40
+
+    def text(self, error='{} plums are missing', others='##[error]exit code 1.'):
+        """What the real cause reader gives for made-up logs of a long run."""
+        lines = []
+        for number in range(9):
+            lines += ['=' * 70, f'FAIL: test_quokka_{number} (tests.test_plum.Tree)', '-' * 70,
+                      'Traceback (most recent call last):', '  File "x.py", line 1',
+                      'AssertionError: ' + error.format(number), '']
+        lines += ['-' * 70, 'Ran 99 tests in 1.0s', '', 'FAILED (failures=9)']
+        lines += ['step output'] * 500 + ['##[error]Process completed with exit code 1.']
+        names = {7: 'build', 8: 'unit (3.11)', 9: 'unit (3.12)', 10: 'unit (3.13)'}
+
+        def read(path, max_bytes):
+            if path.endswith('/logs'):
+                return ('\n'.join(lines) if '/jobs/7/' not in path else others).encode()
+            repo = {'full_name': base.SLUG}
+            key, items = (
+                ('check_runs', [dict(id=7, name='build', head_sha=self.HEAD, status='completed',
+                                     conclusion='failure', app={'id': 15368},
+                                     check_suite={'id': SUITE})])
+                if '/check-runs?' in path else
+                ('jobs', [dict(id=number, run_id=RUN, head_sha=self.HEAD, name=name,
+                               status='completed', conclusion='failure')
+                          for number, name in names.items()])
+                if '/jobs?' in path else
+                ('workflow_runs', [dict(
+                    id=RUN, check_suite_id=SUITE, head_sha=self.HEAD, event='push',
+                    path='.github/workflows/example.yml', status='completed',
+                    repository=repo, head_repository=repo)]))
+            return GithubCheckRepairTests.page(key, items)
+
+        answer = project_check_failure.read_check_failure(
+            read, base.SLUG, self.HEAD, 'build', 15368, '.github/workflows/example.yml')
+        self.assertTrue(answer.found, answer)
+        return answer.text
+
+    def packet(self, text):
+        packet = review_repair._github_check_packet(
+            {'task_id': base.TASK_ID, 'published_pr': {'pr': 17}}, base.EXECUTOR,
+            self.HEAD, 'ci', text)
+        self.assertLessEqual(len(start_failure.canonical(packet)), 8192)
+        excerpt = packet['reviewer_text_excerpt_untrusted_data']
+        self.assertLessEqual(len(excerpt), review_repair.MAX_EXCERPT_CHARS)
+        return excerpt
+
+    def assert_named(self, excerpt, tests=9):
+        lines = excerpt.splitlines()
+        for job in ('unit (3.11)', 'unit (3.12)', 'unit (3.13)', 'build'):
+            self.assertEqual(lines.count(f'failed_job={job}'), 1, excerpt)
+        self.assertEqual([line for line in lines if line.startswith('- ')],
+                         [f'- tests.test_plum.Tree.test_quokka_{number}'
+                          for number in range(tests)])
+        self.assertIn(f'failing_tests=9 left_out={9 - tests}', lines)
+
+    def test_every_failing_test_is_named_once_with_its_error(self):
+        excerpt = self.packet(self.text())
+        self.assert_named(excerpt)
+        for number in range(9):
+            self.assertEqual(excerpt.count(f'{number} plums are missing'), 1)
+
+    def test_the_end_of_a_log_is_cut_before_a_list(self):
+        text = self.text(others='y' * 3000 + '##[error]end')
+        self.assertGreater(len(text), review_repair.MAX_EXCERPT_CHARS - 5)
+        excerpt = self.packet(text)
+        self.assertEqual(len(excerpt), review_repair.MAX_EXCERPT_CHARS)
+        lists = text.partition('failed_job=build')[0]
+        self.assertIn(lists, excerpt)
+        self.assertTrue(excerpt.endswith('yyy##[error]end'))
+        # Then the error lines go, and the names last.
+        names = len(lists) - sum(len(line) + 1 for line in lists.splitlines()
+                                 if line.startswith('  '))
+        room = names + len('failed_job=build')
+        cut = review_repair._shorter_job_logs(text, room)
+        self.assert_named(cut)
+        self.assertEqual((len(cut), '  ' in cut), (room, False))
+        cut = review_repair._shorter_job_logs(text, room - 1)
+        self.assertLess(len(cut), room)
+        self.assert_named(cut, 8)
+
+    def test_long_error_lines_that_need_more_room_in_the_packet(self):
+        # Three-byte letters that need six bytes in the packet.
+        excerpt = self.packet(self.text('{} ' + '\u6885' * 900))
+        self.assert_named(excerpt)
+        for number in range(9):
+            self.assertIn(f'  AssertionError: {number} \u6885', excerpt)
+
+
 class GithubEntryStoreTests(local.StoreTests):
     """The entry of a Task with a pull request, in the real Task store."""
 
