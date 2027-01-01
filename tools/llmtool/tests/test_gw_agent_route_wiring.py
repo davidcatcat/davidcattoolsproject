@@ -39,6 +39,7 @@ from llmtool import task_store
 
 
 import _chain_gate_fixture
+from gateway_fake_server import FakeServer, reply, tool_call
 import review_trust_fixture
 import worker_policy_fixture
 
@@ -1578,12 +1579,6 @@ class GwAgentRealStoreTests(unittest.TestCase):
                         patch.object(tempfile, 'tempdir', str(scratch))):
             patcher.start()
             self.addCleanup(patcher.stop)
-        gateway_tests = GATEWAY_ROOT / 'tests'
-        sys.path.insert(0, str(gateway_tests))
-        try:
-            from helpers import FakeServer, reply, tool_call
-        finally:
-            sys.path.remove(str(gateway_tests))
         self.reply, self.tool_call = reply, tool_call
         self.server = FakeServer()
         self.addCleanup(self._close_server)
