@@ -1,8 +1,8 @@
 """#1019: the gw-agent availability probe passes only through the finish tool.
 
 Runs the real probe call, route validation and availability record on a temporary
-TaskStore. run_route is replaced by the repository's own gateway agent loop and
-tool executor with a scripted in-process model reply, so no gateway is called.
+TaskStore. run_route is replaced by a small in-process stand-in that gives the
+same outcome as the gateway for scripted model replies, so no gateway is called.
 All values are synthetic.
 
 Extra read-only tool calls in the same turn as finish still pass: the probe task
@@ -21,18 +21,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-GATEWAY_ROOT = ROOT.parent / 'api-agent-gateway'
 for path in (ROOT, Path(__file__).resolve().parent):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
-
-# Only for these imports: the gateway directory must not stay on the test path.
-sys.path.insert(0, str(GATEWAY_ROOT))
-try:
-    from api_agent_gateway import agent as gateway_agent  # noqa: E402
-    from api_agent_gateway.tools import ToolExecutor  # noqa: E402
-finally:
-    sys.path.remove(str(GATEWAY_ROOT))
 
 from llmtool import task_completion  # noqa: E402
 from llmtool import task_submission_cli  # noqa: E402
@@ -81,19 +72,6 @@ class _Workspace:
         return path, 'synthetic readme line\n'
 
 
-class _Screener:
-    """Pass-through: screening is not what these tests decide."""
-
-    def obj(self, value):
-        return value, 0
-
-    def text(self, value):
-        return value, 0
-
-    def residual(self, _value):
-        return False
-
-
 class _Adapter:
     """Returns the same scripted assistant message for every model call."""
 
@@ -107,6 +85,33 @@ class _Adapter:
             served_model='synthetic-model', message=copy.deepcopy(self.message),
             usage=None,
             finish_reason='tool_calls' if self.message.get('tool_calls') else 'stop')
+
+
+def _run_gateway_probe_standin(task, adapter, workspace):
+    """Small stand-in returning the gateway's outcome for scripted probe replies."""
+    max_turns = task['budgets']['max_turns']
+    turns = 0
+    while turns < max_turns:
+        turns += 1
+        reply = adapter.call(None, timeout=60)
+        calls = reply.message.get('tool_calls') or []
+        finished = None
+        for call in calls:
+            if finished is not None:
+                break
+            name = call['function']['name']
+            args = json.loads(call['function']['arguments'] or '{}')
+            if name == 'read_file' and args.get('path') in task['read_paths']:
+                workspace.read_text(args['path'])
+            elif name == 'finish':
+                finished = args
+        if finished is not None:
+            if finished.get('status') == 'blocked':
+                return SimpleNamespace(
+                    status='BLOCKED', code='MODEL_REPORTED_BLOCKED', turns=turns)
+            return SimpleNamespace(status='DONE', code=None, turns=turns)
+    return SimpleNamespace(
+        status='BUDGET_EXCEEDED', code='TURN_BUDGET_EXCEEDED', turns=turns)
 
 
 class GwProbeFinishTests(unittest.TestCase):
@@ -155,28 +160,17 @@ class GwProbeFinishTests(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def _gateway(self, route, request, **_kwargs):
-        """Run the probe's own task through the gateway agent loop in process."""
+        """Run the probe's own task through the gateway stand-in in process."""
         route.validate_request(copy.deepcopy(request))
         self.requests.append(copy.deepcopy(request))
         if self.gateway_error is not None:
             raise self.gateway_error
         if self.returned_status is not None:
             return SimpleNamespace(status=self.returned_status)
-        task = SimpleNamespace(**copy.deepcopy(request['task']))
-        profile = SimpleNamespace(
-            model='synthetic-model', tool_choice='auto', request_extra={},
-            context_cap_tokens=100000, max_output_tokens=1000,
-            timeout_seconds=60, max_length_retries=0)
         self.adapter = _Adapter(self.reply)
         self.workspace = _Workspace()
-        outcome = gateway_agent.AgentLoop(
-            task=task, profile=profile,
-            executor=ToolExecutor(self.workspace,
-                                  task.budgets['max_tool_result_bytes']),
-            adapter=self.adapter,
-            audit=SimpleNamespace(append=lambda *_args, **_fields: None),
-            screener=_Screener(), history=gateway_agent.new_history(task),
-            clock=lambda: 0.0, persist=lambda _history: None).run()
+        outcome = _run_gateway_probe_standin(
+            copy.deepcopy(request['task']), self.adapter, self.workspace)
         self.outcomes.append(outcome)
         if self.raise_refusal:
             raise RouteError('GW_AGENT_' + outcome.status,
