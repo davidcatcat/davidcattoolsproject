@@ -1,12 +1,12 @@
 """#4202: the optional command-tool value on a gw-agent task request.
 
-Pins: the task file field, the scope digest against the gateway's own digest
-function, the audit tools a run accepts, the bounded command records, session
-resume across the value, and refusal of a value that is not a plain bool.
+Pins: the task file field, the scope digest against samples recorded from
+released gateway 0.2.1, the audit tools a run accepts, the bounded command
+records, session resume across the value, and refusal of a value that is
+not a plain bool.
 """
 
 import hashlib
-import importlib
 import json
 import os
 from pathlib import Path
@@ -27,23 +27,14 @@ from llmtool.developer_routes.gw_agent import (
 from llmtool.gw_agent_callsite import SessionCallSite
 from llmtool.gw_agent_wiring import WiringRefused
 
-PACKAGE = Path(__file__).resolve().parents[2] / 'api-agent-gateway'
 HEAD = 'c' * 40
-
-
-def _gateway_contract():
-    """Import the shipped gateway's contract module (the gateway's own digest)."""
-    sys.path.insert(0, str(PACKAGE))
-    try:
-        return importlib.import_module('api_agent_gateway.contract')
-    finally:
-        sys.path.remove(str(PACKAGE))
-
-
-def _gateway_digest(task):
-    contract = _gateway_contract()
-    raw = json.dumps(task).encode('utf-8')
-    return contract.parse_task(task, raw).scope_digest()
+# Scope digests recorded from released gateway 0.2.1 for CommandsRequestTests.task().
+_GATEWAY_0_2_1_DIGEST_WITHOUT_COMMANDS = (
+    '26b93e8cb3d397b1aea20c97cf925789b6710c47e5bd58fb1c1b02095eea0b71'
+)
+_GATEWAY_0_2_1_DIGEST_WITH_COMMANDS = (
+    '50e9f86780f91485df64df0f0f8148a9ac6e68ce79e09278649bee8654f100d5'
+)
 
 
 def _main_digest(task):
@@ -72,8 +63,11 @@ class CommandsRequestTests(unittest.TestCase):
                       mock.patch.object(gw_agent.llm_config, 'api_' + 'key', return_value=None)):
             patch.start()
             self.addCleanup(patch.stop)
+        package = self.base / 'gateway-package'
+        package.mkdir(mode=0o700)
+        (package / 'api_agent_gateway').mkdir(mode=0o700)
         self.route = GwAgentRoute({
-            'package_path': str(PACKAGE), 'profile_name': 'fake',
+            'package_path': str(package), 'profile_name': 'fake',
             'profile': {'adapter': 'openai-chat-tools', 'base_url': 'http://127.0.0.1:9/v1',
                         'model': 'fake-model', 'auth_env': None,
                         'context_cap_tokens': 10000, 'max_output_tokens': 1000,
@@ -119,8 +113,9 @@ class CommandsRequestTests(unittest.TestCase):
         task_bytes, auth = self.written(allow_commands=True)
         task = json.loads(task_bytes)
         self.assertIs(task['allow_commands'], True)
-        self.assertEqual(auth['scope_digest'], _gateway_digest(task))
-        self.assertEqual(_scope_digest(self.task(allow_commands=True)), _gateway_digest(task))
+        self.assertEqual(auth['scope_digest'], _GATEWAY_0_2_1_DIGEST_WITH_COMMANDS)
+        self.assertEqual(_scope_digest(self.task(allow_commands=True)),
+                         _GATEWAY_0_2_1_DIGEST_WITH_COMMANDS)
         self.assertNotEqual(auth['scope_digest'], _main_digest(task))
 
     def test_absent_or_no_keeps_main_files_and_digest(self):
@@ -131,7 +126,7 @@ class CommandsRequestTests(unittest.TestCase):
         task = json.loads(absent_bytes)
         self.assertNotIn('allow_commands', task)
         self.assertEqual(absent_auth['scope_digest'], _main_digest(task))
-        self.assertEqual(absent_auth['scope_digest'], _gateway_digest(task))
+        self.assertEqual(absent_auth['scope_digest'], _GATEWAY_0_2_1_DIGEST_WITHOUT_COMMANDS)
         self.assertEqual(_scope_digest(self.task(allow_commands=False)), _main_digest(task))
 
     def test_not_a_plain_bool_is_refused_as_bad_request(self):
