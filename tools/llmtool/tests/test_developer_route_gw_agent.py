@@ -12,6 +12,7 @@ import unittest
 from unittest import mock
 
 from gateway_fake_server import FakeServer, reply, tool_call
+from released_gateway import GATEWAY_ROOT, audit as gateway_audit
 from llmtool import task_store
 from llmtool.developer_routes import GwAgentRoute, RouteError, for_platform, load_route_config
 from llmtool.developer_routes import gw_agent
@@ -67,9 +68,8 @@ class GwAgentRouteTests(unittest.TestCase):
         self.head = subprocess.check_output(
             ['/usr/bin/git', '-C', str(self.root), 'rev-parse', 'HEAD'], text=True).strip()
         self.credential = 'fixture-marker'
-        package = Path(__file__).resolve().parents[2] / 'api-agent-gateway'
         self.route = GwAgentRoute({
-            'package_path': str(package), 'profile_name': 'fake',
+            'package_path': str(GATEWAY_ROOT), 'profile_name': 'fake',
             'profile': {'adapter': 'openai-chat-tools', 'base_url': 'http://127.0.0.1:9/v1',
                         'model': 'fake-model', 'auth_env': 'GW_AGENT_API_KEY',
                         'context_cap_tokens': 10000, 'max_output_tokens': 1000,
@@ -482,14 +482,7 @@ class GwAgentRouteTests(unittest.TestCase):
         Path(path).write_text(json.dumps(value, sort_keys=True))
 
     def _write_valid_audit(self, path, status='DONE', code=None, changed_paths=1):
-        package = Path(self.route.package_path)
-        package_parent = str(package)
-        sys.path.insert(0, package_parent)
-        try:
-            from api_agent_gateway.audit import AuditLog
-        finally:
-            sys.path.remove(package_parent)
-        audit = AuditLog(str(path))
+        audit = gateway_audit.AuditLog(str(path))
         audit.append('header', run_id='a' * 24, command='run', task_id='task-001')
         audit.append('end', status=status, code=code, turns=1, changed_paths=changed_paths)
         digest = audit.last_sha256

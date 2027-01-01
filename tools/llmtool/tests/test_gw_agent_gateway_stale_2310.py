@@ -12,10 +12,10 @@ from unittest.mock import Mock, patch
 from llmtool.developer_routes import gw_agent
 from llmtool.errors import LLMToolError
 
+from released_gateway import GATEWAY_PACKAGE as SOURCE
 import test_gw_agent_route_wiring as wiring
 
 
-SOURCE = wiring.GATEWAY_PACKAGE
 PKG = SOURCE.name
 
 
@@ -30,12 +30,16 @@ class InstalledGatewayStaleTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name)
         self.install = self.base / 'install'
-        wiring.pin_checkout_gateway(self)
         _copy_source(self.install / PKG)
 
     def _stale(self, package_path=None):
         return gw_agent.installed_gateway_stale(
             str(self.install) if package_path is None else package_path)
+
+    def test_ci_installs_the_wheel_in_the_gateway_install_command(self):
+        requirements = Path(__file__).resolve().parents[1] / 'requirements-ci.txt'
+        wheel = shlex.split(gw_agent.gateway_install_command(str(self.install)))[-1]
+        self.assertIn(wheel, requirements.read_text(encoding='utf-8').splitlines())
 
     def test_identical_copy_is_not_stale(self):
         self.assertFalse(self._stale())
@@ -80,7 +84,7 @@ class GatewayStaleDelegateTests(unittest.TestCase):
     def setUp(self):
         self.harness = wiring.GwAgentRealStoreTests(methodName='_delegate')
         self.addCleanup(self.harness.doCleanups)
-        self.harness.setUp(checkout_gateway=False)
+        self.harness.setUp()
 
     def _assert_refusal(self, configured, expected):
         self.harness.gateway_root = configured
@@ -113,16 +117,15 @@ class GatewayStaleDelegateTests(unittest.TestCase):
 
     def test_replacing_old_install_preserves_spaces_with_other_owner(self):
         install = self.harness.base / 'gateway install'
-        _copy_source(install / PKG)
+        package = _copy_source(install / PKG)
+        (package / 'cli.py').write_text('# old\n', encoding='utf-8')
         with patch.object(gw_agent.github_identity, 'owner_login', return_value='other-owner') as lookup:
             self._assert_refusal(install, install)
         lookup.assert_not_called()
 
     def test_release_digest_is_accepted(self):
-        with patch.object(gw_agent, '_gateway_tree_digest', return_value=(
-                'fc9801cc0c5d9cb52848478b0a1a15ee706e8eb03b37e620e50a783b84e23d69')) as digest:
-            self.assertFalse(gw_agent.installed_gateway_stale(str(SOURCE.parent)))
-        digest.assert_called_once_with(SOURCE)
+        self.assertEqual(gw_agent._gateway_tree_digest(SOURCE), gw_agent.GATEWAY_DIGEST)
+        self.assertFalse(gw_agent.installed_gateway_stale(str(SOURCE.parent)))
 
     def test_previous_release_0_2_0_digest_is_refused(self):
         install = self.harness.base / 'install-0.2.0'
@@ -132,7 +135,6 @@ class GatewayStaleDelegateTests(unittest.TestCase):
             self._assert_refusal(install, install)
 
     def test_matching_install_delegates_as_before(self):
-        wiring.pin_checkout_gateway(self)
         code, task = self.harness._delegate('fresh-gateway.md')
         self.assertEqual(code, 0)
         self.assertEqual(task['developer']['state'], 'DEVELOPER_RESPONDED')
