@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from gateway_fake_server import FakeServer, reply, tool_call
 from llmtool import task_store
 from llmtool.developer_routes import GwAgentRoute, RouteError, for_platform, load_route_config
 from llmtool.developer_routes import gw_agent
@@ -65,7 +66,7 @@ class GwAgentRouteTests(unittest.TestCase):
             ['/usr/bin/git', '-C', str(self.root), 'branch', '--show-current'], text=True).strip()
         self.head = subprocess.check_output(
             ['/usr/bin/git', '-C', str(self.root), 'rev-parse', 'HEAD'], text=True).strip()
-        self.credential = 'sentinel-' + 'gw-agent-' + 'api-' + 'key-71a9'
+        self.credential = 'fixture-marker'
         package = Path(__file__).resolve().parents[2] / 'api-agent-gateway'
         self.route = GwAgentRoute({
             'package_path': str(package), 'profile_name': 'fake',
@@ -862,14 +863,7 @@ class GwAgentRouteTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, 'GW_AGENT_AUDIT_INVALID')
 
     def test_offline_gateway_subprocess_edits_only_authorized_file(self):
-        gateway_tests = Path(self.route.package_path) / 'tests'
-        sys.path.insert(0, str(gateway_tests))
-        try:
-            from helpers import FakeServer, reply, tool_call
-        finally:
-            sys.path.remove(str(gateway_tests))
-        server = FakeServer()
-        self.addCleanup(server.close)
+        server = self._fake_server()
         self.route.profile['base_url'] = f'http://127.0.0.1:{server.port}/v1'
 
         server.script.extend((reply(tool_call('apply_edit', path='source.py',
@@ -898,14 +892,7 @@ class GwAgentRouteTests(unittest.TestCase):
                             for record in audit_records))
 
     def test_pinned_served_model_mismatch_is_refused_by_run_route(self):
-        gateway_tests = Path(self.route.package_path) / 'tests'
-        sys.path.insert(0, str(gateway_tests))
-        try:
-            from helpers import FakeServer, reply, tool_call
-        finally:
-            sys.path.remove(str(gateway_tests))
-        server = FakeServer()
-        self.addCleanup(server.close)
+        server = self._fake_server()
         self.route.profile['base_url'] = f'http://127.0.0.1:{server.port}/v1'
         self.route.expected_served_model = 'fake-model'
         server.script.append(reply(tool_call('finish', summary='done'),
@@ -927,18 +914,12 @@ class GwAgentRouteTests(unittest.TestCase):
         return GwAgentRoute(config)
 
     def _fake_server(self):
-        gateway_tests = Path(self.route.package_path) / 'tests'
-        sys.path.insert(0, str(gateway_tests))
-        try:
-            from helpers import FakeServer, reply, tool_call
-        finally:
-            sys.path.remove(str(gateway_tests))
         server = FakeServer()
         self.addCleanup(server.close)
-        return server, reply, tool_call
+        return server
 
     def test_routing_alias_records_the_model_the_provider_really_served(self):
-        server, reply, tool_call = self._fake_server()
+        server = self._fake_server()
         route = self._alias_route(server.port)
         server.script.append(reply(tool_call('finish', summary='done'), model='qwen3.8-27b'))
         request = dict(self.request(), model='gw')
@@ -950,7 +931,7 @@ class GwAgentRouteTests(unittest.TestCase):
         self.assertEqual(result.model, 'qwen3.8-27b')
 
     def test_routing_alias_still_refuses_an_unknown_served_model(self):
-        server, reply, tool_call = self._fake_server()
+        server = self._fake_server()
         route = self._alias_route(server.port)
         unknown = reply(tool_call('finish', summary='done'))
         del unknown['model']
@@ -964,7 +945,7 @@ class GwAgentRouteTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 'GW_AGENT_MODEL_UNVERIFIED')
 
     def test_routing_alias_served_model_is_refused_as_unverified(self):
-        server, reply, tool_call = self._fake_server()
+        server = self._fake_server()
         route = self._alias_route(server.port)
         server.script.append(reply(tool_call('finish', summary='done'), model='gw'))
 
@@ -978,7 +959,7 @@ class GwAgentRouteTests(unittest.TestCase):
         self.assertIsNone(route.verified_model('', 'gw'))
 
     def test_blocked_run_keeps_the_tool_code_and_drops_the_model_summary(self):
-        server, reply, tool_call = self._fake_server()
+        server = self._fake_server()
         self.route.profile['base_url'] = f'http://127.0.0.1:{server.port}/v1'
         server.script.extend((
             reply(tool_call('apply_edit', path='other.py', new='x', create=True),
@@ -1000,7 +981,7 @@ class GwAgentRouteTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == 'darwin', 'requires real macOS sandbox-exec')
     def test_real_sandbox_creates_only_the_allowed_file_through_the_default_boundary(self):
         """The CLI passes a plain for_platform(); the route must still be able to write."""
-        server, reply, tool_call = self._fake_server()
+        server = self._fake_server()
         route = self._alias_route(server.port)
         target = 'gw-agent-synthetic.txt'
         server.script.extend((
