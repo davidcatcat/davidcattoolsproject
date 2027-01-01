@@ -9,7 +9,6 @@ import json
 import os
 import stat
 import subprocess
-import sys
 import tempfile
 import time
 import unittest
@@ -31,7 +30,7 @@ from llmtool import (
     worker_dispatch,
 )
 from llmtool.developer_routes import GwAgentRoute, RouteError, load_route_config
-from llmtool.developer_routes import base as base_module, gw_agent
+from llmtool.developer_routes import base as base_module
 from llmtool.developer_routes.gw_agent import cleanup_audit_copies
 from llmtool.errors import LLMToolError
 from llmtool.providers.cli_lifecycle import CLIHostTermination, _Cancelled
@@ -40,21 +39,9 @@ from llmtool import task_store
 
 import _chain_gate_fixture
 from gateway_fake_server import FakeServer, reply, tool_call
+from released_gateway import GATEWAY_ROOT, contract as gateway_contract
 import review_trust_fixture
 import worker_policy_fixture
-
-
-GATEWAY_ROOT = Path(__file__).resolve().parents[2] / 'api-agent-gateway'
-GATEWAY_PACKAGE = GATEWAY_ROOT / 'api_agent_gateway'
-
-
-def pin_checkout_gateway(case):
-    # This fixture runs the old checkout package against its own pins.
-    for module in (gw_agent, task_submission_cli):
-        pins = patch.multiple(module, GATEWAY_VERSION='0.1.0',
-                              GATEWAY_DIGEST='0b8cd30075cc418858cd5b6ff5b600541a58ab11687e0f891e9e11d429c6d32a')
-        pins.start()
-        case.addCleanup(pins.stop)
 
 
 def isolated_home(home):
@@ -85,7 +72,6 @@ class GwAgentRouteWiringTests(unittest.TestCase):
         # well-formed id of a known family is admitted; allowed_models is not a
         # gate). The default route config still lists the served model the fake
         # endpoint names. A test that patches load_route_config itself overrides this.
-        pin_checkout_gateway(self)
         real_load = task_submission_cli.load_route_config
 
         def listed_route_config(*args, **kwargs):
@@ -998,10 +984,6 @@ class GwAgentRouteWiringTests(unittest.TestCase):
             read_path=['src.py'], write_path=['src.py'])
         store = Store()
         self.addCleanup(store._temp.cleanup)
-        gateway_package = Path(tempfile.mkdtemp(prefix='gw-agent-gateway-'))
-        (gateway_package / 'api_agent_gateway').mkdir()
-        (gateway_package / 'api_agent_gateway' / '__init__.py').write_text('', encoding='utf-8')
-        self.addCleanup(lambda: __import__('shutil').rmtree(gateway_package, ignore_errors=True))
         config_home = Path(tempfile.mkdtemp(prefix='gw-agent-config-'))
         self.addCleanup(lambda: __import__('shutil').rmtree(config_home, ignore_errors=True))
         config_path = config_home / '.config' / 'llmtool' / 'config.yaml'
@@ -1029,7 +1011,7 @@ class GwAgentRouteWiringTests(unittest.TestCase):
         def make_route(config):
             seen['profile'] = copy.deepcopy(config['profile'])
             seen['route_model'] = config['default_model']
-            config['package_path'] = str(gateway_package)
+            config['package_path'] = str(GATEWAY_ROOT)
             seen['route'] = GwAgentRoute(config)
             return seen['route']
 
@@ -1043,26 +1025,11 @@ class GwAgentRouteWiringTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as temp:
                 with patch.object(_route, '_load_credential', return_value=None):
                     _route._prepare_files(temp, request)
-                prepared_task = json.loads((Path(temp) / 'task.json').read_text())
+                seen['task_bytes'] = (Path(temp) / 'task.json').read_bytes()
+                prepared_task = json.loads(seen['task_bytes'])
                 prepared_profile = json.loads((Path(temp) / 'profiles.json').read_text())
                 seen['prepared_task'] = prepared_task
                 seen['prepared_profile'] = prepared_profile['profiles']['llmtool-direct']
-            gateway_path = str(Path(__file__).resolve().parents[2] / 'api-agent-gateway')
-            sys.path.insert(0, gateway_path)
-            try:
-                from api_agent_gateway.adapters import OpenAIChatTools
-                from api_agent_gateway.contract import parse_profile, parse_task
-                adapter = OpenAIChatTools(
-                    SimpleNamespace(base_url=seen['prepared_profile']['base_url']), None)
-                seen['post_path'] = adapter._path
-                serialized = json.dumps(seen['prepared_task'], sort_keys=True,
-                                        separators=(',', ':')).encode('utf-8')
-                seen['parsed_task'] = parse_task(seen['prepared_task'], serialized)
-                parse_profile({'schema_version': 1, 'profiles': {
-                    'llmtool-direct': seen['prepared_profile']}},
-                    'llmtool-direct')
-            finally:
-                sys.path.remove(gateway_path)
             return result
 
         with patch.object(task_completion, 'validate_task_binding'), \
@@ -1125,7 +1092,10 @@ class GwAgentRouteWiringTests(unittest.TestCase):
         self.assertEqual(seen['prepared_task']['data_class'], 'synthetic')
         self.assertEqual(seen['prepared_profile']['base_url'],
                          'http://10.20.30.40:8080/v1')
-        self.assertEqual(seen['post_path'], '/v1/chat/completions')
+        # Parse outside the runner so a contract refusal retains its traceback.
+        gateway_contract.parse_task(seen['prepared_task'], seen['task_bytes'])
+        gateway_contract.parse_profile({'schema_version': 1, 'profiles': {
+            'llmtool-direct': seen['prepared_profile']}}, 'llmtool-direct')
         self.assertEqual(seen['prepared_profile']['http_allow_hosts'], ['10.20.30.40'])
         # #1817: the configured per-call timeout reaches the gateway profile.
         self.assertEqual(seen['profile']['timeout_seconds'], 10800)
@@ -1369,23 +1339,8 @@ class GwAgentProfileTimeoutTests(unittest.TestCase):
 
     def _gateway_parse(self, profile):
         """Parse a serialized profile with the real gateway contract parser."""
-        gateway_path = str(Path(__file__).resolve().parents[2] / 'api-agent-gateway')
-        sys.path.insert(0, gateway_path)
-        try:
-            from api_agent_gateway.contract import parse_profile
-            return parse_profile({'schema_version': 1, 'profiles': {'llmtool-direct': profile}},
-                                 'llmtool-direct')
-        finally:
-            sys.path.remove(gateway_path)
-
-    def _gateway_refusal(self):
-        gateway_path = str(Path(__file__).resolve().parents[2] / 'api-agent-gateway')
-        sys.path.insert(0, gateway_path)
-        try:
-            from api_agent_gateway.contract import POLICY_REFUSED, Refusal
-            return Refusal, POLICY_REFUSED
-        finally:
-            sys.path.remove(gateway_path)
+        return gateway_contract.parse_profile(
+            {'schema_version': 1, 'profiles': {'llmtool-direct': profile}}, 'llmtool-direct')
 
     def test_gateway_accepts_serialized_profile_at_owner_bounds(self):
         # #2281 (Owner 2026-11-19): the gateway accepts the route profile it is
@@ -1401,14 +1356,13 @@ class GwAgentProfileTimeoutTests(unittest.TestCase):
                 self.assertEqual(parsed.timeout_seconds, timeout)
 
     def test_gateway_refuses_profile_timeout_above_five_hours(self):
-        refusal, policy_refused = self._gateway_refusal()
         for timeout in (18001, 86400, 0, True, 10800.0):
             with self.subTest(timeout=timeout):
                 profile = self._serialized_profile(self._shipped_profile())
                 profile['timeout_seconds'] = timeout
-                with self.assertRaises(refusal) as raised:
+                with self.assertRaises(gateway_contract.Refusal) as raised:
                     self._gateway_parse(profile)
-                self.assertEqual(raised.exception.status, policy_refused)
+                self.assertEqual(raised.exception.status, gateway_contract.POLICY_REFUSED)
                 self.assertEqual(raised.exception.code, 'PROFILE_INVALID')
 
 
@@ -1565,10 +1519,8 @@ class GwAgentRealStoreTests(unittest.TestCase):
         self.server.close()
         self.server.thread.join(timeout=5)
 
-    def setUp(self, *, checkout_gateway=True):
+    def setUp(self):
         review_trust_fixture.install_for_case(self)
-        if checkout_gateway:
-            pin_checkout_gateway(self)
         self.gateway_root = GATEWAY_ROOT
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(self._cleanup_temp, temp)
@@ -2163,8 +2115,20 @@ class GwAgentRealStoreTests(unittest.TestCase):
 
     def test_docs_success_persists_and_reaches_the_active_pm(self):
         target = 'gw-agent-synthetic.md'
-        code, task = self._delegate(target)
+        # Check the installed gateway's POSTs without relying on adapter internals.
+        paths = []
+        handler = self.server.httpd.RequestHandlerClass
+        post = handler.do_POST
+
+        def record_post(request):
+            paths.append(request.path)
+            return post(request)
+
+        with patch.object(handler, 'do_POST', record_post):
+            code, task = self._delegate(target)
         self._assert_success_persisted(task, target)
+        self.assertTrue(paths)
+        self.assertEqual(set(paths), {'/v1/chat/completions'})
         callback = task['developer']['direct_result_callback']
         self.assertEqual((code, callback['state'], callback['missing_gates']),
                          (0, 'PM_EVIDENCE_READY', []))
@@ -2441,13 +2405,7 @@ class GwAgentRealStoreTests(unittest.TestCase):
                                  expected)
                 self.assertEqual(self._reloaded()['developer']['timeout_seconds'], expected)
                 # The gateway contract itself accepts the 5-hour wall budget.
-                gateway_path = str(Path(__file__).resolve().parents[2] / 'api-agent-gateway')
-                sys.path.insert(0, gateway_path)
-                try:
-                    from api_agent_gateway.contract import BUDGET_LIMITS
-                finally:
-                    sys.path.remove(gateway_path)
-                low, high = BUDGET_LIMITS['max_wall_seconds']
+                low, high = gateway_contract.BUDGET_LIMITS['max_wall_seconds']
                 self.assertTrue(low <= expected <= high)
 
     def test_delegate_above_five_hours_is_refused_before_the_gateway(self):
@@ -2538,8 +2496,16 @@ class GwAgentRealStoreTests(unittest.TestCase):
 
     def test_store_rejecting_a_sensitive_artifact_never_strands_the_task(self):
         target = 'gw-agent-sensitive.md'
-        with patch.object(task_submission_cli, 'run_task_direct_result_event') as callback:
-            code, task = self._delegate(target, content='password = synthetic-value-123456\n')
+        marker = 'synthetic store refusal'
+        screen = task_store._emitted_sensitive
+
+        def reject_artifact(text):
+            return text == marker or screen(text)
+
+        with patch.object(task_store, '_emitted_sensitive', side_effect=reject_artifact) as check, \
+             patch.object(task_submission_cli, 'run_task_direct_result_event') as callback:
+            code, task = self._delegate(target, content=marker + '\n')
+        check.assert_any_call(marker)
         callback.assert_not_called()
         self.assertEqual(code, 1)
         self._assert_failed(task, 'DEVELOPER_OUTCOME_UNKNOWN',
