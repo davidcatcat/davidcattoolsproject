@@ -25,6 +25,5 @@ _spec = util.spec_from_file_location('_released_gateway', GATEWAY_PACKAGE / '__i
 _package = util.module_from_spec(_spec)
 sys.modules[_spec.name] = _package
 _spec.loader.exec_module(_package)
-adapters = import_module('.adapters', _spec.name)
 audit = import_module('.audit', _spec.name)
 contract = import_module('.contract', _spec.name)

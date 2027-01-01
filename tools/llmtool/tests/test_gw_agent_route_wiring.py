@@ -39,7 +39,7 @@ from llmtool import task_store
 
 import _chain_gate_fixture
 from gateway_fake_server import FakeServer, reply, tool_call
-from released_gateway import GATEWAY_ROOT, adapters, contract as gateway_contract
+from released_gateway import GATEWAY_ROOT, contract as gateway_contract
 import review_trust_fixture
 import worker_policy_fixture
 
@@ -1025,19 +1025,11 @@ class GwAgentRouteWiringTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as temp:
                 with patch.object(_route, '_load_credential', return_value=None):
                     _route._prepare_files(temp, request)
-                prepared_task = json.loads((Path(temp) / 'task.json').read_text())
+                seen['task_bytes'] = (Path(temp) / 'task.json').read_bytes()
+                prepared_task = json.loads(seen['task_bytes'])
                 prepared_profile = json.loads((Path(temp) / 'profiles.json').read_text())
                 seen['prepared_task'] = prepared_task
                 seen['prepared_profile'] = prepared_profile['profiles']['llmtool-direct']
-            adapter = adapters.OpenAIChatTools(
-                SimpleNamespace(base_url=seen['prepared_profile']['base_url']), None)
-            seen['post_path'] = adapter._path
-            serialized = json.dumps(seen['prepared_task'], sort_keys=True,
-                                    separators=(',', ':')).encode('utf-8')
-            seen['parsed_task'] = gateway_contract.parse_task(seen['prepared_task'], serialized)
-            gateway_contract.parse_profile({'schema_version': 1, 'profiles': {
-                'llmtool-direct': seen['prepared_profile']}},
-                'llmtool-direct')
             return result
 
         with patch.object(task_completion, 'validate_task_binding'), \
@@ -1100,7 +1092,10 @@ class GwAgentRouteWiringTests(unittest.TestCase):
         self.assertEqual(seen['prepared_task']['data_class'], 'synthetic')
         self.assertEqual(seen['prepared_profile']['base_url'],
                          'http://10.20.30.40:8080/v1')
-        self.assertEqual(seen['post_path'], '/v1/chat/completions')
+        # Parse outside the runner so a contract refusal retains its traceback.
+        gateway_contract.parse_task(seen['prepared_task'], seen['task_bytes'])
+        gateway_contract.parse_profile({'schema_version': 1, 'profiles': {
+            'llmtool-direct': seen['prepared_profile']}}, 'llmtool-direct')
         self.assertEqual(seen['prepared_profile']['http_allow_hosts'], ['10.20.30.40'])
         # #1817: the configured per-call timeout reaches the gateway profile.
         self.assertEqual(seen['profile']['timeout_seconds'], 10800)
@@ -2120,8 +2115,20 @@ class GwAgentRealStoreTests(unittest.TestCase):
 
     def test_docs_success_persists_and_reaches_the_active_pm(self):
         target = 'gw-agent-synthetic.md'
-        code, task = self._delegate(target)
+        # Check the installed gateway's POSTs without relying on adapter internals.
+        paths = []
+        handler = self.server.httpd.RequestHandlerClass
+        post = handler.do_POST
+
+        def record_post(request):
+            paths.append(request.path)
+            return post(request)
+
+        with patch.object(handler, 'do_POST', record_post):
+            code, task = self._delegate(target)
         self._assert_success_persisted(task, target)
+        self.assertTrue(paths)
+        self.assertEqual(set(paths), {'/v1/chat/completions'})
         callback = task['developer']['direct_result_callback']
         self.assertEqual((code, callback['state'], callback['missing_gates']),
                          (0, 'PM_EVIDENCE_READY', []))
@@ -2489,8 +2496,16 @@ class GwAgentRealStoreTests(unittest.TestCase):
 
     def test_store_rejecting_a_sensitive_artifact_never_strands_the_task(self):
         target = 'gw-agent-sensitive.md'
-        with patch.object(task_submission_cli, 'run_task_direct_result_event') as callback:
-            code, task = self._delegate(target, content='password = synthetic-value-123456\n')
+        marker = 'synthetic store refusal'
+        screen = task_store._emitted_sensitive
+
+        def reject_artifact(text):
+            return text == marker or screen(text)
+
+        with patch.object(task_store, '_emitted_sensitive', side_effect=reject_artifact) as check, \
+             patch.object(task_submission_cli, 'run_task_direct_result_event') as callback:
+            code, task = self._delegate(target, content=marker + '\n')
+        check.assert_any_call(marker)
         callback.assert_not_called()
         self.assertEqual(code, 1)
         self._assert_failed(task, 'DEVELOPER_OUTCOME_UNKNOWN',
