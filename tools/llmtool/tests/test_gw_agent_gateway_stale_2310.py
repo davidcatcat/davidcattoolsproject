@@ -89,13 +89,13 @@ class GatewayStaleDelegateTests(unittest.TestCase):
             self.harness._delegate('stale-gateway.md', route_runner=runner)
         message, command = str(raised.exception).split('\n')
         self.assertTrue(message.startswith('DEVELOPER_GW_AGENT_GATEWAY_STALE: '), message)
-        self.assertIn('gateway version 0.2.0', message)
-        self.assertIn('f7324c01561154dcd443fd4169ca3f457565ff7884bbafdb6712ebe9f2f9720c', message)
+        self.assertIn('gateway version 0.2.1', message)
+        self.assertIn('fc9801cc0c5d9cb52848478b0a1a15ee706e8eb03b37e620e50a783b84e23d69', message)
         self.assertNotIn('rsync', message)
         self.assertNotIn(str(SOURCE), message)
-        wheel = ('https://github.com/davidcatcat/api-agent-gateway/releases/download/v0.2.0/'
-                 f'{PKG}-0.2.0-py3-none-any.whl'
-                 '#sha256=39f067b86bc9e443e94d5789c81a8a3773bf7579c58f2250af77d0f1bdaba799')
+        wheel = ('https://github.com/davidcatcat/api-agent-gateway/releases/download/v0.2.1/'
+                 f'{PKG}-0.2.1-py3-none-any.whl'
+                 '#sha256=6a1a92d0eec2ced7e84a1c2427668d18964809df00a8db27169322367b8f755d')
         self.assertEqual(shlex.split(command), [
             sys.executable, '-m', 'pip', 'install', '--upgrade', '--no-deps',
             '--target', str(expected), wheel])
@@ -120,9 +120,16 @@ class GatewayStaleDelegateTests(unittest.TestCase):
 
     def test_release_digest_is_accepted(self):
         with patch.object(gw_agent, '_gateway_tree_digest', return_value=(
-                'f7324c01561154dcd443fd4169ca3f457565ff7884bbafdb6712ebe9f2f9720c')) as digest:
+                'fc9801cc0c5d9cb52848478b0a1a15ee706e8eb03b37e620e50a783b84e23d69')) as digest:
             self.assertFalse(gw_agent.installed_gateway_stale(str(SOURCE.parent)))
         digest.assert_called_once_with(SOURCE)
+
+    def test_previous_release_0_2_0_digest_is_refused(self):
+        install = self.harness.base / 'install-0.2.0'
+        _copy_source(install / PKG)
+        with patch.object(gw_agent, '_gateway_tree_digest', return_value=(
+                'f7324c01561154dcd443fd4169ca3f457565ff7884bbafdb6712ebe9f2f9720c')):
+            self._assert_refusal(install, install)
 
     def test_matching_install_delegates_as_before(self):
         wiring.pin_checkout_gateway(self)

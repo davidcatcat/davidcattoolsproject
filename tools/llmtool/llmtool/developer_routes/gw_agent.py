@@ -214,12 +214,12 @@ def _scope_digest(task):
 
 
 # Pin the installed package tree separately from the wheel fetched by the PM.
-GATEWAY_VERSION = '0.2.0'
-GATEWAY_DIGEST = 'f7324c01561154dcd443fd4169ca3f457565ff7884bbafdb6712ebe9f2f9720c'
+GATEWAY_VERSION = '0.2.1'
+GATEWAY_DIGEST = 'fc9801cc0c5d9cb52848478b0a1a15ee706e8eb03b37e620e50a783b84e23d69'
 _GATEWAY_WHEEL_URL = (
     f'https://github.com/davidcatcat/api-agent-gateway/releases/download/v{GATEWAY_VERSION}/'
     f'api_agent_gateway-{GATEWAY_VERSION}-py3-none-any.whl'
-    '#sha256=39f067b86bc9e443e94d5789c81a8a3773bf7579c58f2250af77d0f1bdaba799'
+    '#sha256=6a1a92d0eec2ced7e84a1c2427668d18964809df00a8db27169322367b8f755d'
 )
 GATEWAY_STALE_CODE = 'DEVELOPER_GW_AGENT_GATEWAY_STALE'
 
