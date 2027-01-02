@@ -508,7 +508,7 @@ class CiTestShardsTests(unittest.TestCase):
                         result["gateway"],
                         result["ai_loop"],
                     ),
-                    ("true", "true", "true", "true"),
+                    ("true", "true", "false", "true"),
                 )
                 self.assertEqual(completed.stdout.count("::notice::"), 1)
                 self.assertIn("changed paths were unavailable", completed.stdout)

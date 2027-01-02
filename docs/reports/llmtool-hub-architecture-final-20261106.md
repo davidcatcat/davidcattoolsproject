@@ -76,7 +76,7 @@ PM 備援規則：
 
 ## 4. 公司 LLM 接入
 
-**目標：** 公司 LLM 做真實任務，透過 [API Agent Gateway](../../tools/api-agent-gateway/README.md)（`gw-agent`）在 worktree 裡工作，跟 Codex、Claude 一樣走完整流程。
+**目標：** 公司 LLM 做真實任務，透過 [API Agent Gateway](https://github.com/davidcatcat/api-agent-gateway)（`gw-agent`）在 worktree 裡工作，跟 Codex、Claude 一樣走完整流程。
 
 **現況（2026-11-06）：** gateway 仍是 Phase 1 離線 MVP，只有對假伺服器的測試證據，尚未有真實 provider 呼叫驗證；`gw-agent` 目前只授權 synthetic 測試內容。本節描述的是遷移第 6 步完成後的狀態，不是已完成的能力。
 

@@ -92,8 +92,7 @@
   "prefixes": [
     ".github/",
     "tools/ec2-runner/",
-    "tools/mac-runner/",
-    "tools/api-agent-gateway/api_agent_gateway/"
+    "tools/mac-runner/"
   ],
   "globs": [
     ".claude/skills/**",
