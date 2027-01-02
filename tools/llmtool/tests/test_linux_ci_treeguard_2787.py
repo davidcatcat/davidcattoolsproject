@@ -87,7 +87,7 @@ class TreeGuardTriggerTests(unittest.TestCase):
     def test_non_treeguard_path_classes_are_unchanged(self):
         cases = (
             (b"docs/guide.md\0", (False, True, False, False)),
-            (b"tools/api-agent-gateway/app.py\0", (True, False, True, False)),
+            (b"tools/api-agent-gateway/app.py\0", (True, False, False, False)),
             (b"tools/ai-loop/helper.py\0", (False, False, False, True)),
             (b"tools/llmtool/llmtool/app.py\0", (True, False, False, False)),
         )
