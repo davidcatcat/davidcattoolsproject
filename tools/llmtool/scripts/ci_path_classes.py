@@ -8,11 +8,11 @@ from pathlib import Path
 import sys
 
 
-PATH_CLASSES = ("docs", "runtime", "gateway", "ai-loop", "workflow", "other")
+PATH_CLASSES = ("docs", "runtime", "ai-loop", "workflow", "other")
+# The workflow and merge gate still read the third (gateway) flag.
 LINUX_CLASS_FLAGS = {
     "docs": (False, True, False, False),
     "runtime": (True, False, False, False),
-    "gateway": (True, False, True, False),
     "ai-loop": (False, False, False, True),
     "workflow": (True, False, False, False),
     "other": (True, False, False, False),
@@ -23,8 +23,6 @@ def classify_path(path: str) -> str:
     """Return one conservative CI class for a repository-relative path."""
     if path.startswith("tools/ai-loop/"):
         return "ai-loop"
-    if path.startswith("tools/api-agent-gateway/"):
-        return "gateway"
     if path.startswith(".github/workflows/"):
         return "workflow"
     if path.startswith("tools/llmtool/"):

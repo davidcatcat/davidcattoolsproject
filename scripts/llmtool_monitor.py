@@ -4375,8 +4375,6 @@ def _ci_path_class(path: str) -> str:
     not imported: the monitor runs on its own)."""
     if path.startswith("tools/ai-loop/"):
         return "ai-loop"
-    if path.startswith("tools/api-agent-gateway/"):
-        return "gateway"
     if path.startswith(".github/workflows/"):
         return "workflow"
     if path.startswith("tools/llmtool/"):
@@ -4424,7 +4422,7 @@ def required_checks(paths) -> frozenset:
     if any(_linux_ci_path(path) for path in paths):
         for path in paths:
             path_class = _ci_path_class(path)
-            if path_class in ("runtime", "gateway", "workflow", "other"):
+            if path_class in ("runtime", "workflow", "other"):
                 required.add("linux")
             if path_class == "docs" or path.endswith(".md"):
                 required.add("docs")

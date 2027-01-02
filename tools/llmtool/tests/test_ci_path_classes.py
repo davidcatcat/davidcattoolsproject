@@ -18,10 +18,11 @@ class CIPathClassTests(unittest.TestCase):
         self.assertEqual(
             ci_path_classes.classify_paths(
                 b"docs/guide.md\0tools/llmtool/docs/guide.md\0"
-                b"tools/api-agent-gateway/a.py\0tools/ai-loop/a.py\0"
+                b"tools/api-agent-gateway/a.py\0tools/api-agent-gateway/README.md\0"
+                b"tools/ai-loop/a.py\0"
                 b".github/workflows/ci.yml\0src/unknown.py\0"
             ),
-            ["docs", "runtime", "gateway", "ai-loop", "workflow", "other"],
+            ["docs", "runtime", "other", "docs", "ai-loop", "workflow", "other"],
         )
         self.assertEqual(ci_path_classes.classify_paths(b"bad-\xff.py\0"), ["other"])
         self.assertEqual(ci_path_classes.classify_paths(b""), [])
@@ -30,7 +31,9 @@ class CIPathClassTests(unittest.TestCase):
         cases = (
             ("docs", b"docs/guide.md\0", (False, True, False, False)),
             ("runtime", b"tools/llmtool/llmtool/app.py\0", (True, False, False, False)),
-            ("gateway", b"tools/api-agent-gateway/app.py\0", (True, False, True, False)),
+            ("gateway", b"tools/api-agent-gateway/app.py\0", (True, False, False, False)),
+            ("gateway Markdown", b"tools/api-agent-gateway/README.md\0",
+             (False, True, False, False)),
             ("ai-loop", b"tools/ai-loop/helper.py\0", (False, False, False, True)),
             ("workflow", b".github/workflows/ci.yml\0", (True, False, False, False)),
             ("other", b"src/unknown.py\0", (True, False, False, False)),
@@ -91,7 +94,7 @@ class CIPathClassTests(unittest.TestCase):
              (True, False, False, False)),
             ("mixed", ["docs/meetings/2026-11-02-llmtool-governance-and-ai-team-decisions.md", "tools/api-agent-gateway/main.py",
                        "tools/ai-loop/helper.py"],
-             (True, True, True, True)),
+             (True, True, False, True)),
             ("unknown", ["src/unknown.py"], (True, False, False, False)),
         )
         for label, paths, expected in cases:

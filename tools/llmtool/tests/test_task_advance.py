@@ -2010,15 +2010,13 @@ class TaskAdvanceCiFailRepairTests(_FormalReviewRequiredCase):
 
     def test_gateway_and_ai_loop_failures_before_review_call_repair(self):
         cases = (
-            ('gateway tests (Linux 3.14)', [{'filename': 'tools/api-agent-gateway/app.py'}]),
+            ('check (Linux 3.14)', [{'filename': 'tools/api-agent-gateway/app.py'}]),
             ('ai-loop helper tests (Python 3.14)', [{'filename': 'tools/ai-loop/loop.py'}]),
         )
         for check_name, files in cases:
             with self.subTest(check=check_name):
                 failed_run = check_run(3, name=check_name, conclusion='failure')
-                other_runs = [check_run(1, name='check (Linux 3.14)')] if 'gateway' in check_name else []
-                reply = ({'total_count': 1 + len(other_runs),
-                          'check_runs': [failed_run] + other_runs}, files)
+                reply = ({'total_count': 1, 'check_runs': [failed_run]}, files)
                 result, dispatched, calls, repaired, gh_calls = advance_with_ci_repair(reply)
                 self.assertEqual((result['step'], result['codes']), ('CI_FAILED', []))
                 self.assertEqual(dispatched, [])
@@ -5877,11 +5875,11 @@ class PrFilesPaginationAndAiLoopTests(_FormalReviewRequiredCase):
              docs_and_ai_loop),
             ('ai-loop to code', 'src/loop.py', 'tools/ai-loop/loop.py', code_and_ai_loop),
             ('gateway to code', 'src/app.py', 'tools/api-agent-gateway/app.py',
-             [self.LINUX, 'gateway tests (Linux 3.14)']),
+             [self.LINUX]),
             ('gateway to docs', 'docs/app.md', 'tools/api-agent-gateway/app.py',
-             [self.LINUX, 'check (docs)', 'gateway tests (Linux 3.14)']),
+             code_and_docs),
             ('ai-loop to gateway', 'tools/api-agent-gateway/loop.py', 'tools/ai-loop/loop.py',
-             [self.LINUX, 'gateway tests (Linux 3.14)', self.AI_LOOP]),
+             code_and_ai_loop),
             ('docs to docs', 'docs/new.md', 'docs/old.md', docs),
             ('ai-loop to ai-loop', 'tools/ai-loop/b.py', 'tools/ai-loop/a.py',
              [self.AI_LOOP]),
@@ -5980,15 +5978,15 @@ class RequiredLinuxChecksUnionTests(_FormalReviewRequiredCase):
     CASES = (
         ('code', [CODE_PATH], [LINUX]),
         ('docs', [DOCS_PATH], [DOCS]),
-        ('gateway', [GATEWAY_PATH], [LINUX, GATEWAY]),
-        ('gateway Markdown', ['tools/api-agent-gateway/README.md'], [LINUX, DOCS, GATEWAY]),
+        ('gateway', [GATEWAY_PATH], [LINUX]),
+        ('gateway Markdown', ['tools/api-agent-gateway/README.md'], [DOCS]),
         ('ai-loop', [AI_LOOP_PATH], [AI_LOOP]),
         ('code + docs', [CODE_PATH, DOCS_PATH], [LINUX, DOCS]),
-        ('code + gateway', [CODE_PATH, GATEWAY_PATH], [LINUX, GATEWAY]),
+        ('code + gateway', [CODE_PATH, GATEWAY_PATH], [LINUX]),
         ('code + ai-loop', [CODE_PATH, AI_LOOP_PATH], [LINUX, AI_LOOP]),
         ('docs + ai-loop', [DOCS_PATH, AI_LOOP_PATH], [DOCS, AI_LOOP]),
         ('all four', [CODE_PATH, DOCS_PATH, GATEWAY_PATH, AI_LOOP_PATH],
-         [LINUX, DOCS, GATEWAY, AI_LOOP]),
+         [LINUX, DOCS, AI_LOOP]),
     )
 
     @classmethod
@@ -6025,7 +6023,7 @@ class RequiredLinuxChecksUnionTests(_FormalReviewRequiredCase):
         cases = (
             ('code renamed to docs', self.DOCS_PATH, self.CODE_PATH, [self.LINUX, self.DOCS]),
             ('gateway renamed to ai-loop', self.AI_LOOP_PATH, self.GATEWAY_PATH,
-             [self.LINUX, self.GATEWAY, self.AI_LOOP]),
+             [self.LINUX, self.AI_LOOP]),
             ('ai-loop renamed to docs', self.DOCS_PATH, self.AI_LOOP_PATH,
              [self.DOCS, self.AI_LOOP]),
         )
@@ -6092,6 +6090,11 @@ class RequiredLinuxChecksUnionTests(_FormalReviewRequiredCase):
                 with patch.object(task_advance, '_ci_path_classes', return_value=Fake):
                     self.assertEqual(self.gates([self.CODE_PATH], runs), unavailable)
         self.assertEqual(self.gates(['src/a\0b.py'], runs), unavailable)
+
+    def test_removed_gateway_code_needs_only_linux(self):
+        files = [{'filename': self.GATEWAY_PATH, 'status': 'removed'}]
+        self.assertEqual(self.gates(files, [self.make_run(1, self.LINUX)]),
+                         (None, (None, None)))
 
     def test_all_required_checks_green_passes_both_gates(self):
         for label, paths, expected in self.CASES:
