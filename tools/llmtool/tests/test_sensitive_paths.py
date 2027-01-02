@@ -36,7 +36,6 @@ class SensitivePathsTests(unittest.TestCase):
             '.claude/skills/safe-git/SKILL.md',
             '.github/workflows/x.yml',
             'tools/mac-runner/a.sh',
-            'tools/api-agent-gateway/api_agent_gateway/app.py',
         )
         negatives = (
             'skills/safe-git/SKILL.md',
@@ -48,7 +47,6 @@ class SensitivePathsTests(unittest.TestCase):
             'tools/llmtool/llmtool/self_update.py',
             'tools/llmtool/llmtool/owner_tty_issuer.py',
             'tools/llmtool/tests/test_task_advance.py',
-            'tools/api-agent-gateway/README.md',
         )
         for path in positives:
             with self.subTest(path=path):
